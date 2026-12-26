@@ -1,0 +1,15 @@
+# Example rules file. A target repo keeps its own as `.cleaners.toml` at its root.
+
+[paths]
+allow = ["docs/**"]
+protected = ["AGENTS.md", ".claude/**", ".github/workflows/**", ".cleaners.toml"]
+
+[privacy]
+never_read = [".env*"]
+providers = ["claude"]
+
+[cleaners.docs-refs]
+enabled = true
+level = "report"
+schedule = "0 18 * * 1-5"
+outputs = { issue = 1 }

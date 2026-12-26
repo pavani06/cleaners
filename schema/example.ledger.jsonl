@@ -1,0 +1,2 @@
+{"ts": "2026-12-25T18:00:04-03:00", "cleaner": "docs-refs", "repo": "example/target", "version": "0000000", "level": "report", "outcome": "noop", "cost_usd": 0}
+{"ts": "2026-12-26T18:00:09-03:00", "cleaner": "docs-refs", "repo": "example/target", "version": "0000000", "level": "propose", "outcome": "proposed", "cost_usd": 0.42, "pr": 12}

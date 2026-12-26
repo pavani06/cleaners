@@ -1,0 +1,328 @@
+import contextlib
+import io
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import cleaner  # noqa: E402
+
+RULES = '[privacy]\nproviders = ["claude"]\nnever_read = {never}\n[cleaners.{name}]\nenabled = true\nlevel = "{level}"\n'
+CARD = 'problem = "x"\n[cases.a]\nexpected = ["README.md"]\nfiles = {"README.md" = "x"}\n' \
+       '[cases.b]\nexpected = []\nfiles = {"b.txt" = "x"}\n'
+
+# A detector that names each file it was given whose text is a secret.
+LEAK = "import pathlib\nfor p in pathlib.Path('.').rglob('*'):\n    if p.is_file() and 'secret' in p.read_text(): print(p)"
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = pathlib.Path(folder.name)
+        self.repo = self.folder / "target"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        for name in ("CLEANERS", "RUNS"):
+            patch = mock.patch.object(cleaner, name, self.folder / name.lower())
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True).stdout
+
+    def add(self, files):
+        for path, text in files.items():
+            file = self.repo / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(text, encoding="utf-8")
+        self.git("add", "-A", "-f")
+
+    def make(self, name, detector, card=CARD):
+        folder = cleaner.CLEANERS / name
+        folder.mkdir(parents=True)
+        (folder / "detect.py").write_text(detector, encoding="utf-8")
+        (folder / "cleaner.toml").write_text(card, encoding="utf-8")
+
+    def call(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = cleaner.main(["cleaner.py", *map(str, args)])
+        return code, out.getvalue()
+
+    def rules(self, name="look", level="shadow", never=()):
+        self.add({".cleaners.toml": RULES.format(name=name, level=level, never=json.dumps(list(never)))})
+
+    def ledger(self):
+        file = cleaner.RUNS / "ledger.jsonl"
+        text = file.read_text(encoding="utf-8") if file.exists() else ""
+        self.assertEqual(cleaner.validate.check_ledger(text), [])
+        return [json.loads(line) for line in text.splitlines()]
+
+
+class Factory(Base):
+    def test_new_makes_a_cleaner_that_does_not_pass_until_filled(self):
+        self.assertEqual(self.call("new", "todo-list")[0], 0)
+        code, out = self.call("test", "todo-list")
+        self.assertEqual(code, 1)
+        self.assertIn("write the problem", out)
+
+    def test_new_refuses_a_bad_id_and_an_existing_one(self):
+        self.assertEqual(self.call("new", "../out")[0], 1)
+        self.call("new", "one")
+        self.assertIn("already exists", self.call("new", "one")[1])
+
+    def test_a_wrong_detector_fails_its_cases(self):
+        self.make("silent", "")
+        code, out = self.call("test", "silent")
+        self.assertEqual(code, 1)
+        self.assertIn("silent / a: FAILED", out)
+        self.assertIn("silent / b: ok", out)
+
+    def test_a_case_without_a_problem_is_required(self):
+        self.make("one-case", "", CARD.split("[cases.b]")[0])
+        self.assertIn("a case without one", self.call("test", "one-case")[1])
+
+
+class Run(Base):
+    def test_notes_what_it_would_report_and_leaves_the_repo_as_it_was(self):
+        self.make("look", "print('found it'); open('new.txt', 'w').write('x')")
+        self.rules()
+        before = self.git("status", "--porcelain", "--ignored")
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.git("status", "--porcelain", "--ignored"), before)
+        entry, = self.ledger()
+        self.assertEqual((entry["outcome"], entry["level"], entry["repo"]), ("reported", "shadow", "local/target"))
+        self.assertEqual([p.read_text() for p in cleaner.RUNS.glob("*.txt")], ["found it\n"])
+        self.assertNotIn("found it", (cleaner.RUNS / "ledger.jsonl").read_text())
+
+    def test_nothing_to_do(self):
+        self.make("look", "")
+        self.rules()
+        self.assertEqual(self.call("run", self.repo)[0], 0)
+        self.assertEqual(self.ledger()[0]["outcome"], "noop")
+
+    def test_a_detector_that_breaks_is_a_failure_and_not_silence(self):
+        self.make("look", "print('half'); raise SystemExit('no idea')")
+        self.rules()
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 1)
+        self.assertIn("no idea", out)
+        self.assertEqual(self.ledger()[0]["outcome"], "failed")
+
+    def test_never_read_files_do_not_reach_the_detector(self):
+        self.make("look", "import pathlib\nfor p in pathlib.Path('.').rglob('*'):\n    if p.is_file(): print(p.as_posix())")
+        secret = [".env", "app/.ENV.local", "keys/a.pem", "a.pem", "private/deep/x.md", "app/private/y.md"]
+        self.add({path: "secret" for path in secret} | {"README.md": "x"})
+        (self.repo / "alias.md").symlink_to(self.repo / ".env")
+        self.rules(never=[".env*", "**/*.pem", "private/"])
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 0, out)
+        note, = cleaner.RUNS.glob("*.txt")
+        self.assertEqual(sorted(note.read_text().split()), [".cleaners.toml", "README.md"])
+
+    def test_a_folder_swapped_for_a_symlink_does_not_leak(self):
+        self.make("look", LEAK)
+        self.add({"docs/x.md": "x", "private/x.md": "secret"})
+        self.rules(never=["private"])
+        shutil.rmtree(self.repo / "docs")
+        (self.repo / "docs").symlink_to("private")
+        self.assertEqual(self.call("run", self.repo)[0], 0)
+        self.assertEqual(self.ledger()[0]["outcome"], "noop")
+
+    def test_never_read_patterns(self):
+        cases = [
+            (".env*", [".env", "a/.ENV.local", ".envs/x"], ["env", "a.env"]),
+            ("**/*.pem", ["a.pem", "a/b/c.PEM"], ["a.pem.txt"]),
+            ("private/", ["private/a/b.md", "a/private/c.md"], ["private.md", "my-private/x"]),
+            ("/docs/*.md", ["docs/a.md", "x/docs/a.md"], ["docs/a/b.md"]),
+            ("docs/**/x.md", ["docs/x.md", "docs/a/b/x.md"], ["docs/ax.md"]),
+            ("./keys/**", ["keys/a/b"], ["key/a"]),
+            ("a.b", ["a.b"], ["axb"]),
+            ("senhas-\u00e9.txt", ["SENHAS-\u00c9.txt", "senhas-e\u0301.txt"], ["senhas-a.txt"]),
+            ("senhas-e\u0301.txt", ["senhas-\u00e9.txt"], ["senhas-e.txt"]),
+            ("cart?o.txt", ["cart\u00e3o.txt", "carta\u0303o.txt"], ["carto.txt"]),
+            # Greek with its final sigma, and Turkish with its dotted and dotless i.
+            ("\u03a0\u0395\u039b\u0391\u03a4\u0395\u03a3.*", ["\u03a0\u0395\u039b\u0391\u03a4\u0395\u03a3.csv"], ["a.csv"]),
+            ("\u03c0\u03b5\u03bb\u03b1\u03c4\u03b5\u03c2.csv", ["\u03a0\u0395\u039b\u0391\u03a4\u0395\u03a3.csv"], ["a.csv"]),
+            ("isim.txt", ["\u0130S\u0130M.txt", "\u0131s\u0131m.txt"], ["asim.txt"]),
+            ("?sim.txt", ["\u0130S\u0130M.txt"], ["sim.txt"]),
+            # German: the capital of \u00df is SS.
+            ("Stra\u00dfenliste.csv", ["STRASSENLISTE.csv", "stra\u00dfenliste.csv"], ["strasenliste.csv"]),
+            ("masse/", ["Ma\u00dfe/a.csv", "MA\u1e9eE/a.csv"], ["mase/a.csv"]),
+            ("stra?e", ["stra\u00dfe"], ["strae"]),
+            ("copia (1).txt", ["copia (1).txt"], ["copia 1.txt"]),
+            ("docs/\u65e5\u672c", ["docs/\u65e5\u672c/a.md"], ["docs/a.md", "README.md"]),
+        ]
+        for glob, hidden, seen in cases:
+            hides = cleaner.never_read_filter([glob])
+            for path in hidden + seen:
+                with self.subTest(ascii((glob, path))):
+                    self.assertEqual(bool(hides(path)), path in hidden)
+
+    def test_a_never_read_pattern_it_does_not_know_is_refused(self):
+        self.make("look", LEAK)
+        self.add({".env": "secret"})
+        for glob in ("[.]env", "{.env,x}", "!.env", "\\.env", "/", ".", "*.@(env|key)", "+(.env)", "?(.env)", ".env|x"):
+            self.rules(never=[glob])
+            code, out = self.call("run", self.repo)
+            self.assertEqual(code, 1, glob)
+            self.assertIn("never_read", out)
+        self.assertEqual(self.ledger(), [])
+
+    def test_a_run_with_no_file_to_read_is_a_failure(self):
+        self.make("look", "")
+        self.rules(never=["*"])
+        self.assertEqual(self.call("run", self.repo)[0], 1)
+        self.assertEqual(self.ledger()[0]["outcome"], "failed")
+
+    def test_a_folder_it_may_not_open_is_a_failure(self):
+        self.make("look", "")
+        self.add({"docs/a.md": "x"})
+        self.rules()
+        (self.repo / "docs").chmod(0)
+        self.addCleanup((self.repo / "docs").chmod, 0o755)
+        self.assertEqual(self.call("run", self.repo)[0], 1)
+        self.assertEqual(self.ledger()[0]["outcome"], "failed")
+
+    def test_git_settings_of_the_shell_do_not_switch_never_read_off(self):
+        self.make("look", LEAK)
+        self.add({".env": "secret"})
+        self.rules(never=[".env*"])
+        with mock.patch.dict("os.environ", GIT_LITERAL_PATHSPECS="1"):
+            self.assertIn("nothing to do", self.call("run", self.repo)[1])
+
+    def test_an_unreadable_file_is_a_recorded_failure(self):
+        self.make("look", "")
+        self.rules()
+        with mock.patch.object(cleaner.shutil, "copyfile", side_effect=PermissionError("denied")):
+            code, out = self.call("run", self.repo)
+        self.assertEqual(code, 1)
+        self.assertIn("denied", out)
+        self.assertEqual(self.ledger()[0]["outcome"], "failed")
+
+    def test_git_dying_without_a_word_is_a_failure(self):
+        dead = subprocess.CompletedProcess([], -9, "", "")
+        with mock.patch.object(cleaner.subprocess, "run", return_value=dead):
+            with self.assertRaisesRegex(cleaner.Refused, "-9"):
+                cleaner.git(self.repo, "ls-files")
+
+    def test_refuses_a_target_that_holds_this_tool(self):
+        self.rules()
+        with mock.patch.object(cleaner, "ROOT", self.repo / "tools" / "cleaners"):
+            code, out = self.call("run", self.repo)
+        self.assertEqual(code, 1)
+        self.assertIn("outside", out)
+
+    def test_a_temp_folder_inside_the_target_is_refused_before_any_write(self):
+        self.make("look", "print('ran')")
+        self.rules()
+        inside = self.repo / "tmp"
+        inside.mkdir()
+        link = self.folder / "link"
+        link.symlink_to(inside)
+        for name, value in (("TMPDIR", inside), ("TEMP", inside), ("TMP", self.repo), ("TMPDIR", link)):
+            clean = {k: v for k, v in os.environ.items() if k not in ("TMPDIR", "TEMP", "TMP")}
+            before = [(p, p.stat().st_mtime_ns) for p in (self.repo, inside)]
+            with self.subTest(name=name, value=value), mock.patch.object(tempfile, "tempdir", None), \
+                    mock.patch.dict("os.environ", clean | {name: str(value)}, clear=True):
+                code, out = self.call("run", self.repo)
+                self.assertEqual(code, 1, out)
+                self.assertIn(name, out)
+            self.assertEqual([(p, p.stat().st_mtime_ns) for p in (self.repo, inside)], before)
+        self.assertEqual(self.ledger(), [])
+
+    def test_the_current_folder_is_never_the_temp_folder_of_last_resort(self):
+        self.make("look", "")
+        self.rules()
+        tried = []
+        with mock.patch.object(tempfile, "tempdir", None), contextlib.chdir(self.repo), \
+                mock.patch.object(tempfile, "gettempdir", side_effect=lambda: tried.append(os.getcwd()) or "/tmp"):
+            self.call("run", ".")
+        self.assertEqual(tried[0], str(cleaner.ROOT))
+
+    def test_a_relative_temp_folder_never_means_the_target(self):
+        self.make("look", "import os; print(os.getcwd())")
+        self.rules()
+        for name in ("TMPDIR", "TEMP", "TMP"):
+            clean = {k: v for k, v in os.environ.items() if k not in ("TMPDIR", "TEMP", "TMP")}
+            with self.subTest(name), mock.patch.object(tempfile, "tempdir", None), contextlib.chdir(self.repo), \
+                    mock.patch.dict("os.environ", clean | {name: "."}, clear=True):
+                before = self.repo.stat().st_mtime_ns
+                code, out = self.call("run", ".")
+                self.assertEqual(code, 0, out)
+                self.assertNotIn(str(self.repo.resolve()) + os.sep, out)
+                self.assertEqual(self.repo.stat().st_mtime_ns, before)
+
+    def test_a_run_writes_only_to_runs_in_the_tool_s_folder(self):
+        tool = self.folder / "tool"
+        for name in ("cleaner.py", "schema", "scripts", "cleaners"):
+            source = ROOT / name
+            if source.is_dir():
+                shutil.copytree(source, tool / name, ignore=shutil.ignore_patterns("__pycache__"))
+            else:
+                tool.mkdir(exist_ok=True)
+                shutil.copyfile(source, tool / name)
+        git = ["git", "-C", str(tool), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "x"]):
+            subprocess.run(git + args, check=True, capture_output=True)
+        os.utime(tool / "cleaner.py", (1, 1))  # git would refresh its index for this
+        self.rules(name="docs-refs")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+        files = lambda: {p.relative_to(tool).as_posix(): p.read_bytes() for p in tool.rglob("*") if p.is_file()}
+        before = files()
+        done = subprocess.run([sys.executable, str(tool / "cleaner.py"), "run", str(self.repo)], env=env,
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        after = files()
+        self.assertEqual({p for p in before.keys() | after.keys() if before.get(p) != after.get(p)}, {"runs/ledger.jsonl"})
+        commit = subprocess.run(git + ["rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        ledger = tool / "runs" / "ledger.jsonl"
+        self.assertEqual(json.loads(ledger.read_text())["version"], commit)
+        with open(tool / "cleaner.py", "a") as handle:
+            handle.write("# changed\n")
+        subprocess.run([sys.executable, str(tool / "cleaner.py"), "run", str(self.repo)], env=env, capture_output=True)
+        self.assertEqual(json.loads(ledger.read_text().splitlines()[-1])["version"], commit + "-dirty")
+
+    def test_the_environment_does_not_reach_the_detector(self):
+        self.make("look", "import os; print(os.environ.get('MY_TOKEN', 'absent'))")
+        self.rules()
+        with mock.patch.dict("os.environ", MY_TOKEN="secret"):
+            self.assertIn("absent", self.call("run", self.repo)[1])
+
+    def test_refusals_run_nothing(self):
+        self.make("look", "print('ran')")
+        self.assertIn("no .cleaners.toml", self.call("run", self.repo)[1])
+        self.rules(level="report")
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 1)
+        self.assertIn("runs only the level shadow", out)
+        self.rules(level="boss")
+        self.assertIn("is invalid", self.call("run", self.repo)[1])
+        self.assertEqual(self.ledger(), [])
+
+    def test_an_unknown_cleaner_fails(self):
+        self.rules(name="missing")
+        self.assertEqual(self.call("run", self.repo)[0], 1)
+        self.assertEqual(self.ledger()[0]["outcome"], "failed")
+
+
+class Shipped(unittest.TestCase):
+    def test_every_cleaner_passes_its_cases(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cleaner.main(["cleaner.py", "test"])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("docs-refs", out.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

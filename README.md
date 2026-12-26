@@ -1,0 +1,115 @@
+# cleaners
+
+English · [Português](README.pt-BR.md)
+
+Automatic repository maintenance. Each **cleaner** looks for one kind of problem, starts by only noting what it would do, and earns autonomy little by little, one repository at a time.
+
+The project has two parts:
+
+- **the factory**, which makes a new cleaner and tests whether it gets things right;
+- **the runner**, which runs cleaners on a repository of yours.
+
+**What works today:** cleaners made only of code, at the `shadow` level: they read the repository, note what they would report and write nothing in it. **What does not exist yet:** cleaners that use an AI model, opening issues or PRs, merging, and scheduling.
+
+You need Python 3.11 or newer and git. There is nothing to install.
+
+## Run the example cleaner
+
+`docs-refs` finds broken links in documentation.
+
+1. At the root of the repository you want to check, create the file `.cleaners.toml`:
+
+   ```toml
+   [privacy]
+   providers = ["claude"]
+   never_read = [".env*"]
+
+   [cleaners.docs-refs]
+   enabled = true
+   level = "shadow"
+   ```
+
+   `never_read` lists the files no cleaner receives. Each item is a file or folder name, at any depth, in any letter case; use `*` (any part of a name), `**` (any folder) and `?` (one letter). Other pattern symbols are refused. A few very rare letters, such as those of ancient Greek and the ligatures (`ﬁ`), are matched only when written as in the file name. `providers` says which AI companies may read the repository; the field is required, but nothing is sent to them today, because the current cleaners are only code.
+
+2. In this project's folder, which must be outside the repository you check, run:
+
+   ```sh
+   python3 cleaner.py run ../your-repo
+   ```
+
+   Replace `../your-repo` with the path of your repository.
+
+The result shows on the screen and is kept here, in `runs/`: a text file with the findings and a line in `runs/ledger.jsonl` with the date, the outcome and the cost. Git ignores that folder. The runner looks only at files your repository's git already tracks (`git add`).
+
+## Make your own cleaner
+
+Example: a cleaner that finds forgotten `FIXME` notes.
+
+1. Create the mold:
+
+   ```sh
+   python3 cleaner.py new fixme
+   ```
+
+2. Fill in the card, `cleaners/fixme/cleaner.toml`. It states the problem and holds test cases: small make-believe repositories and the exact lines the cleaner must print for each. It needs at least one case with a problem and one without.
+
+   ```toml
+   problem = "A FIXME note left in a file."
+
+   [cases.planted]
+   expected = ["app.py:2: FIXME left behind"]
+   [cases.planted.files]
+   "app.py" = "x = 1\n# FIXME: check this\n"
+
+   [cases.clean]
+   expected = []
+   [cases.clean.files]
+   "app.py" = "x = 1\n"
+   ```
+
+3. Write the detector, `cleaners/fixme/detect.py`. It prints one line per problem and stays silent when there is none:
+
+   ```python
+   import sys
+   from pathlib import Path
+
+   for path in sys.stdin.read().splitlines():
+       if not Path(path).is_file():
+           continue  # a never_read file: its name is listed, its content is not here
+       lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+       for number, line in enumerate(lines, 1):
+           if "FIXME" in line:
+               print(f"{path}:{number}: FIXME left behind")
+   ```
+
+4. Test it. Go on only when every case says `ok`:
+
+   ```sh
+   python3 cleaner.py test fixme
+   ```
+
+5. Turn it on in your repository's `.cleaners.toml` and run it as in the example above:
+
+   ```toml
+   [cleaners.fixme]
+   enabled = true
+   level = "shadow"
+   ```
+
+## What protects your repository
+
+- The detector runs in a temporary copy, without the `never_read` files and without symbolic links.
+- From your session's environment variables it receives only `PATH`, the list of folders where programs live. The others, where passwords and tokens often are, are not passed on.
+- If it breaks or takes more than five minutes, the run is recorded as failed, never as "nothing to do".
+
+This prevents accidents, but it is not a cage: a detector is an ordinary program, with the same access to the computer that you have. Read the code of someone else's cleaner before you run it.
+
+## Working on this project
+
+- Formats of `.cleaners.toml` and of the ledger, and the autonomy levels: [schema/README.md](schema/README.md)
+- Tests: `python3 -m unittest discover -s tests`
+- Rules for agents: [AGENTS.md](AGENTS.md)
+
+## License
+
+[MIT](LICENSE): use it, change it and share it, keeping the copyright notice.

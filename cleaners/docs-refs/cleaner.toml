@@ -1,0 +1,22 @@
+# What this cleaner looks for, in one sentence.
+problem = "A relative link in a Markdown file that names a file the repo does not have."
+
+[cases.broken]
+expected = [
+  "README.md:3: link to 'docs/old.md' names no tracked file",
+  "docs/guide.md:1: link to '../gone.png' names no tracked file",
+]
+[cases.broken.files]
+"README.md" = "# Demo\n\nSee [the guide](docs/guide.md) and [the old one](docs/old.md)."
+"docs/guide.md" = "![a picture](../gone.png)"
+
+[cases.clean]
+expected = []
+[cases.clean.files]
+"README.md" = """
+[file](docs/guide.md) [anchor](docs/guide.md#top) [folder](docs/) [root](/docs/guide.md) [here](#demo)
+[title](docs/guide.md "The guide") [spaces](docs/my%20file.md) [angle](<docs/my file.md>)
+[web](https://example.com/x.md) [issues](../../issues) `[in code](nope.md)`
+"""
+"docs/guide.md" = "[back](../README.md)"
+"docs/my file.md" = "Nothing."

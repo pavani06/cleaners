@@ -1,0 +1,49 @@
+# AGENTS.md: cleaners
+
+Automatic repository maintenance by agents: each cleaner does one kind of upkeep in its user's repos and earns autonomy per competence and per repo. Today `cleaner.py` makes, tests and runs script-only cleaners, at the level `shadow` alone: a run reads a target repo and writes nothing in it. The detector works in a temporary copy, deleted at the end, and the notes and the ledger line go to the git-ignored `runs/` here. `cleaners/docs-refs/` is the first one. The repo also holds the formats ([schema/README.md](schema/README.md)) with their validator.
+
+- Default branch: `main` · Stack: Python 3.11+ standard library only · Maintainer: @pavani06 · Docs start at: [README.md](README.md)
+
+## Build and test
+- Setup: nothing to install.
+- Test: `python3 -m unittest discover -s tests` (exit 0 before any PR leaves draft)
+- Cleaners' planted cases: `python3 cleaner.py test`
+- Lint / typecheck: none
+- Docs check: `python3 scripts/check_docs.py`
+- Lab: [docs/lab.md](docs/lab.md) lists the verification tools; a PR that adds, renames or retires one updates it.
+- CI: no required checks configured
+
+## Review path
+- Diff base for reviews: `origin/main` after `git fetch`.
+- A change that touches a surface below also gets a second review, by a model of another provider than the first.
+
+## Risk surfaces
+- external-effect: `schema/validate.py` (the gate every target repo's rules file and every ledger line must pass; a check it loses lets a cleaner run with a rule nobody approved)
+- external-effect: `.agent-kit.toml` (settings the maintainer's merge tool reads, shell lines it runs before and after a merge among them; the file does not exist today)
+
+## Privacy
+- Reviewers and subagents get tracked files only (`git ls-files`). Git-ignored data is never opened, pasted or sent to any model or provider.
+- Sensitive data in this repo: none, and none enters it, a PR or an issue.
+- A run ledger line holds metadata only ([schema/README.md](schema/README.md)): no text, path or secret from a target repo.
+- A fact only a git-ignored file could answer is asked of the person you work for, not looked up.
+
+## Domain language and decisions
+- Glossary: `GLOSSARY.md` (language: en) · ADRs: `docs/adr/` (language: en). Neither exists yet; create each with its first entry.
+- The level names in [schema/README.md](schema/README.md) are the terms for a cleaner's autonomy: use them exactly.
+
+## Branches and worktrees
+- Branch names: `issue/<N>-<slug>` (`task/<slug>` without an issue)
+- Worktrees: `../cleaners-worktrees/`
+- Commits: free-form, `Refs #N` in the footer when there is an issue
+
+## Merge
+- Method: squash
+- A PR that touches `## Protected` below, or changes that list or the risk surfaces, merges only with the maintainer's word for its exact commit. Any other PR merges once its checks and reviews pass at its head and GitHub's test merge of it is current.
+
+## Protected
+- gate: `schema/**` (the formats and the validator that decide which rules a cleaner runs under)
+- merge-guard: `.agent-kit.toml` (shell lines the maintainer's merge tool would run)
+
+## Constraints
+- Python standard library only; a new dependency needs the maintainer's word.
+- A format changes in [schema/README.md](schema/README.md), `schema/validate.py`, the examples and the tests in the same PR.

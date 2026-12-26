@@ -1,0 +1,45 @@
+# Formats
+
+Two formats, both checked by `python3 schema/validate.py rules|ledger <file>` (exit 0 and silent when valid, exit 1 with one line per fault). A key the format does not name is a fault, so a typo never passes as a rule.
+
+## Rules file
+
+A target repo opts in with `.cleaners.toml` at its root: which cleaners run there, at which level, and what they may touch. Example: `example.cleaners.toml`.
+
+| Key | Required | Value |
+|---|---|---|
+| `paths.allow` | no | Globs a cleaner may write. |
+| `paths.protected` | no | Globs that always need the owner, whatever the level. |
+| `privacy.providers` | yes | Which model providers may read the repo: a non-empty list from `claude`, `codex`. Required so that nobody runs a cleaner on a repo before this is decided. |
+| `privacy.never_read` | no | Globs no cleaner opens or sends to a provider. |
+| `cleaners.<id>.enabled` | yes | `true` or `false`. `<id>` is lowercase letters, digits and hyphens. |
+| `cleaners.<id>.level` | yes | The cleaner's level in this repo (below). |
+| `cleaners.<id>.schedule` | no | A cron line or an event name. |
+| `cleaners.<id>.outputs` | no | What one run may write, and how many: `issue`, `comment`, `label`, `pr`, each a count. |
+
+### Levels
+
+A level belongs to one cleaner in one repo. It changes only by a PR to that repo's rules file, which the owner merges.
+
+| Level | The cleaner | Outputs the validator allows |
+|---|---|---|
+| `shadow` | records what it would have done | none |
+| `report` | opens an issue or joins a digest | all but `pr` |
+| `propose` | opens a PR the owner merges | any |
+| `merge-delayed` | merges a narrow class of change after its gates and a wait | any |
+| `merge-silent` | merges; the owner sees the digest and the failures | any |
+
+## Ledger
+
+One JSON object per line, appended once per run, metadata only: no text from a target repo. Example: `example.ledger.jsonl`.
+
+| Key | Required | Value |
+|---|---|---|
+| `ts` | yes | When the run ended, ISO 8601 with its offset. |
+| `cleaner` | yes | The cleaner's id. |
+| `repo` | yes | `owner/name`. |
+| `version` | yes | The cleaners commit that ran. |
+| `level` | yes | The level the run had. |
+| `outcome` | yes | `noop` (nothing to do), `reported`, `proposed`, `merged`, `blocked` (a gate refused the result) or `failed` (the run could not check). |
+| `cost_usd` | yes | Model cost of the run; 0 when the detector ended it. |
+| `pr` | no | The pull request the run opened or merged. |
