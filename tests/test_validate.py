@@ -21,6 +21,27 @@ class Rules(unittest.TestCase):
     def test_example_is_valid(self):
         self.assertEqual(rules(EXAMPLE), [])
 
+    def test_issue_metadata_needs_report_and_explicit_budgets(self):
+        base = '[privacy]\nproviders=["claude"]\n[cleaners.a]\nenabled=true\nlevel="report"\n'
+        note = 'issue_note = "Maintenance"\n'
+        label = 'issue_label = "maintenance"\n'
+        self.assertEqual(rules(base + note + 'outputs={issue=1}'), [])
+        self.assertEqual(rules(base + label + 'outputs={issue=1,label=1}'), [])
+        for settings, reason in [(note, "outputs.issue"), (label + 'outputs={issue=0,label=1}', "outputs.issue"),
+                                 (label + 'outputs={issue=1}', "outputs.label"),
+                                 (label + 'outputs={issue=1,label=0}', "outputs.label"),
+                                 (label + 'outputs={issue=1,label=true}', ".outputs: must be")]:
+            with self.subTest(settings):
+                self.assertIn(reason, str(rules(base + settings)))
+        for level in ("shadow", "propose", "merge-delayed", "merge-silent"):
+            with self.subTest(level):
+                self.assertIn("only in report", str(rules(base.replace("report", level) + note)))
+        for key, values in [("issue_note", ['" "', 'false', '"a\\u0000b"']),
+                            ("issue_label", ['""', '["one"]', '"a/b"', '"a,b"', '".."'])]:
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    self.assertIn(key + ": must be", str(rules(base + f"{key}={value}\noutputs={{issue=1,label=1}}")))
+
     def test_faults(self):
         cases = {
             "unknown level": (EXAMPLE.replace('"report"', '"boss"'), "cleaners.docs-refs.level"),

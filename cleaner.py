@@ -337,7 +337,15 @@ def issue_number(issue):
     return number
 
 
-def open_issue(name, target, found, commit):
+def check_issue_label(issue, label, url):
+    if not label:
+        return
+    labels = issue.get("labels")
+    if not isinstance(labels, list) or not any(isinstance(item, dict) and item.get("name") == label for item in labels):
+        raise Undelivered(f"could not confirm the required label on {url}; check the issue before retrying")
+
+
+def open_issue(name, target, found, commit, rule):
     """(URL, True when new) of the one open issue in target that holds found. Raises Refused when there is none."""
     slug = re.fullmatch(r"github\.com/([A-Za-z0-9][A-Za-z0-9_-]{0,38}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100})", target)
     if not slug:
@@ -348,9 +356,11 @@ def open_issue(name, target, found, commit):
     # In indented code no Markdown, mention or link works. Invisible characters are written as escapes.
     lines = ["    " + "".join(c if c.isprintable() else ascii(c)[1:-1] for c in item) for item in sorted(found)]
     title = f"Cleaner {name}: findings"
-    body = f"The cleaner `{name}` found {len(found)}:\n\n" + "\n".join(lines)
+    report = f"The cleaner `{name}` found {len(found)}:\n\n" + "\n".join(lines)
+    note, label = rule.get("issue_note", "").strip(), rule.get("issue_label")
+    body = f"{note}\n\n{report}" if note else report
     if len(body) > ISSUE_LIMIT:
-        raise Refused(f"the findings take {len(body)} characters and the limit is {ISSUE_LIMIT}; nothing was sent")
+        raise Refused(f"the report takes {len(body)} characters and the limit is {ISSUE_LIMIT}; nothing was sent")
     # Without a ref the list starts at the default branch. A local branch cannot grant itself permission.
     latest = github("GET", f"/repos/{slug[1]}/commits?per_page=1", token)
     if not isinstance(latest, list) or not latest or not isinstance(latest[0], dict) or not latest[0].get("sha"):
@@ -367,18 +377,38 @@ def open_issue(name, target, found, commit):
             if not isinstance(issue.get("title"), str) or not isinstance(issue.get("body", False), (str, type(None))):
                 raise Undelivered("GitHub returned an unreadable issue; nothing was sent")
             # GitHub's web editor saves CRLF line ends.
-            if ("pull_request" not in issue and issue.get("title") == title
-                    and (issue["body"] or "").replace("\r\n", "\n").strip() == body.strip()):
-                return f"https://github.com/{slug[1]}/issues/{number}", False
+            if "pull_request" in issue or issue.get("title") != title:
+                continue
+            existing = (issue["body"] or "").replace("\r\n", "\n").strip()
+            url = f"https://github.com/{slug[1]}/issues/{number}"
+            if existing == body.strip():
+                check_issue_label(issue, label, url)
+                return url, False
+            if existing == report.strip() or existing.endswith("\n\n" + report.strip()):
+                raise Refused(f"same findings with a different note at {url}; check the issue before retrying")
         if len(issues) < 100:
             break
         page += 1
-    number = issue_number(github("POST", path, token, {"title": title, "body": body}))
-    return f"https://github.com/{slug[1]}/issues/{number}", True
+    payload = {"title": title, "body": body}
+    if label:
+        # GitHub can silently drop labels for callers without push access.
+        repo = github("GET", f"/repos/{slug[1]}", token)
+        permissions = repo.get("permissions") if isinstance(repo, dict) else None
+        if not isinstance(permissions, dict) or permissions.get("push") is not True:
+            raise Refused("cannot confirm push access for issue labels; nothing was sent")
+        current = github("GET", f"/repos/{slug[1]}/labels/{label}", token)
+        if not isinstance(current, dict) or current.get("name") != label or current.get("archived_at") is not None:
+            raise Refused("cannot confirm an active issue label; nothing was sent")
+        payload["labels"] = [label]
+    created = github("POST", path, token, payload)
+    url = f"https://github.com/{slug[1]}/issues/{issue_number(created)}"
+    check_issue_label(created, label, url)
+    return url, True
 
 
-def run_one(name, repo, hidden, level, rules):
+def run_one(name, repo, hidden, rule, rules):
     """Run one cleaner in shadow or report and record the run. True when it could check and, in report, tell."""
+    level = rule["level"]
     problem, found = None, []
     try:
         if wrong := [case for case, expected, found in run_cases(name) if found != expected]:
@@ -413,7 +443,7 @@ def run_one(name, repo, hidden, level, rules):
             print("  " + item.encode("utf-8", "replace").decode("utf-8"))
         if level == "report":
             try:
-                url, is_new = open_issue(name, target, found, revision)
+                url, is_new = open_issue(name, target, found, revision, rule)
                 print(f"{name}: {'opened' if is_new else 'already reported in'} {url}")
             except Refused as error:
                 problem, entry["outcome"] = str(error), "failed" if isinstance(error, Undelivered) else "blocked"
@@ -597,7 +627,7 @@ def run(target):
             print(f"{name}: REFUSED, the level report needs outputs.issue of 1 or more in .cleaners.toml")
             ok = False
         else:
-            ok &= run_one(name, repo, hidden, level, source)
+            ok &= run_one(name, repo, hidden, rule, source)
     return ok
 
 

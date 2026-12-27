@@ -29,6 +29,10 @@ def _texts(v):
     return isinstance(v, list) and all(_text(x) for x in v)
 
 
+def _issue_note(v):
+    return _text(v) and v.strip() and all(c == "\n" or c.isprintable() for c in v)
+
+
 def never_read_glob(glob):
     """True when the runner can read glob. Only *, ** and ? are special: another symbol read wrongly would show a file."""
     name = glob.removeprefix("./").strip("/")
@@ -95,6 +99,9 @@ def check_rules(data):
         checks = {"enabled": (lambda v: isinstance(v, bool), "true or false"),
                   "level": (_one_of(LEVELS), f"one of {LEVELS}"),
                   "schedule": (_text, "a cron line or an event name"),
+                  "issue_note": (_issue_note, "nonblank printable text with optional line breaks"),
+                  "issue_label": (lambda v: _text(v) and re.fullmatch(r"[A-Za-z0-9_-]+", v),
+                                  "one label name using A-Z, a-z, digits, _ or -"),
                   "outputs": outputs}
         if not _fields(errors, where, cleaner, checks, ["enabled", "level"]):
             continue
@@ -104,6 +111,13 @@ def check_rules(data):
             errors.append(f"{where}.outputs: a shadow cleaner writes nothing in the repo")
         if cleaner.get("level") == "report" and "pr" in written:
             errors.append(f"{where}.outputs: a report cleaner opens no pr")
+        if "issue_note" in cleaner or "issue_label" in cleaner:
+            if cleaner.get("level") != "report":
+                errors.append(f"{where}: issue_note and issue_label are allowed only in report")
+            if "issue" not in written:
+                errors.append(f"{where}: issue metadata needs a positive outputs.issue")
+            if "issue_label" in cleaner and "label" not in written:
+                errors.append(f"{where}.issue_label: needs a positive outputs.label")
     return errors
 
 
