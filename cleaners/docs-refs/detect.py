@@ -1,4 +1,5 @@
 """Print each relative link in a tracked Markdown file that names no tracked file or folder."""
+import re
 import sys
 from pathlib import Path
 from posixpath import dirname, join, normpath
@@ -18,6 +19,9 @@ for doc in sorted(p for p in paths if p.endswith(".md") and Path(p).is_file()):
         if SCHEME.match(link.lower()):  # <https://a.b> and HTTPS://a.b, which links() takes for paths
             continue
         link = unquote(link.split("#")[0].split("?")[0])
+        # A line reference under a user's home points to a local file, not the repo root.
+        if re.fullmatch(r"/home/[^/]+/.+:[0-9]+", link):
+            continue
         path = normpath(link.lstrip("/") or "." if link.startswith("/") else join(dirname(doc), link))
         # shortcut: a link out of the repo (GitHub's ../../issues) or with a parenthesis in its path is not checked.
         if not link or path == ".." or path.startswith("../") or "(" in link:
