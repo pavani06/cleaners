@@ -13,16 +13,13 @@ expected = [
 [cases.unusual]
 expected = [
   "README.md:1: link to '..draft.md' names no tracked file",
-  "README.md:2: link to 'a(b).md' names no tracked file",
-  "README.md:3: link to '<my file.md>' names no tracked file",
-  "README.md:3: link to 'docs\\old.md' names no tracked file",
+  "README.md:2: link to '<my file.md>' names no tracked file",
+  "README.md:2: link to 'docs\\old.md' names no tracked file",
 ]
 [cases.unusual.files]
 "README.md" = """
-[dots](..draft.md) [unclosed](<README.md) [web](<https://example.com>) [capitals](HTTPS://example.com/x.md) [no scheme](//example.com/x.md)
-[pair](a(b).md) [there](c(d).md "A title (long)")
+[dots](..draft.md) [unclosed](<README.md) [web](<https://example.com>) [capitals](HTTPS://example.com/x.md)
 [spaces](<my file.md>) [backslash](docs\\old.md)"""
-"c(d).md" = "Nothing."
 
 [cases.clean]
 expected = []

@@ -156,6 +156,15 @@ class Run(Base):
                 self.git("remote", "set-url", "origin", url)
                 self.assertEqual(cleaner.repo_name(self.repo), name)
 
+    def test_a_long_address_does_not_stop_the_notes(self):
+        self.make("look", "print('found it')")
+        self.rules()
+        self.git("remote", "add", "origin", "https://git.example.org/" + "grupo-\u00e9/" * 60 + "r.git")
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 0, out)
+        self.assertIn("found it", out)
+        self.assertTrue(self.ledger()[0]["repo"].endswith("/r"))
+
     def test_only_a_committed_cleaner_in_a_repo_with_a_host_is_evidence(self):
         commit, host = "a" * 40, "github.com/o/r"
         for args, evidence in ((("docs-refs", host, commit), True), (("docs-refs", "local/r", commit), False),
