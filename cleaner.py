@@ -194,8 +194,8 @@ def version():
     if not (ROOT / ".git").exists():
         return "unknown"  # a downloaded archive has no git history
     try:
-        # Not `describe --dirty`: it rewrites .git/index here.
-        changed = git(ROOT, "status", "--porcelain", "--untracked-files=no")
+        # Not `describe --dirty`: it rewrites .git/index here. Untracked files count: a new cleaner is one.
+        changed = git(ROOT, "status", "--porcelain")
         return git(ROOT, "rev-parse", "HEAD").strip() + ("-dirty" if changed else "")
     except Refused:
         return "unknown"

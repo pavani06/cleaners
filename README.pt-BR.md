@@ -29,7 +29,7 @@ O `docs-refs` acha links quebrados na documentação.
    level = "shadow"
    ```
 
-   `never_read` lista os arquivos que nenhum cleaner recebe. Cada item é um nome de arquivo ou pasta, em qualquer nível, sem diferenciar maiúsculas; use `*` (qualquer trecho do nome), `**` (qualquer pasta) e `?` (uma letra). Outros símbolos de padrão são recusados. Algumas letras muito raras, como as do grego antigo e as ligaduras (`ﬁ`), só são reconhecidas se escritas como no nome do arquivo. `providers` diz quais empresas de IA podem ler o repositório; o campo é obrigatório, mas nada é enviado a elas hoje, porque os cleaners atuais são só código.
+   `never_read` lista os arquivos cujo conteúdo nenhum cleaner recebe; o nome deles ainda chega, na lista de arquivos do repositório. Cada item é um nome de arquivo ou pasta, em qualquer nível, sem diferenciar maiúsculas; use `*` (qualquer trecho do nome), `**` (qualquer pasta) e `?` (uma letra). Outros símbolos de padrão são recusados. Algumas letras muito raras, como as do grego antigo e as ligaduras (`ﬁ`), só são reconhecidas se escritas como no nome do arquivo. `providers` diz quais empresas de IA podem ler o repositório; o campo é obrigatório, mas nada é enviado a elas hoje, porque os cleaners atuais são só código.
 
 2. Na pasta deste projeto, que precisa ficar fora do repositório verificado, rode:
 
@@ -99,7 +99,7 @@ Exemplo: um cleaner que acha anotações `FIXME` esquecidas.
 ## O que protege o seu repositório
 
 - O detector roda em uma cópia temporária, sem os arquivos de `never_read` e sem links simbólicos.
-- Das variáveis de ambiente da sua sessão, ele recebe só o `PATH`, a lista de pastas dos programas. As outras, onde costumam ficar senhas e tokens, não são repassadas.
+- Das variáveis de ambiente da sua sessão, ele recebe só o `PATH`, a lista de pastas dos programas, e duas configurações fixas do Python (`PYTHONUTF8` e `PYTHONDONTWRITEBYTECODE`), que não guardam nada seu. As outras, onde costumam ficar senhas e tokens, não são repassadas.
 - Se ele quebra ou demora mais de cinco minutos, a rodada é registrada como falha, nunca como "nada a fazer".
 
 Isso evita acidentes, mas não é uma prisão: um detector é um programa comum, com o mesmo acesso que você tem ao computador. Leia o código de um cleaner de outra pessoa antes de rodá-lo.

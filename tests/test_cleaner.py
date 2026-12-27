@@ -264,7 +264,7 @@ class Run(Base):
 
     def test_a_run_writes_only_to_runs_in_the_tool_s_folder(self):
         tool = self.folder / "tool"
-        for name in ("cleaner.py", "schema", "scripts", "cleaners"):
+        for name in (".gitignore", "cleaner.py", "schema", "scripts", "cleaners"):
             source = ROOT / name
             if source.is_dir():
                 shutil.copytree(source, tool / name, ignore=shutil.ignore_patterns("__pycache__"))
@@ -287,6 +287,17 @@ class Run(Base):
         commit = subprocess.run(git + ["rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
         ledger = tool / "runs" / "ledger.jsonl"
         self.assertEqual(json.loads(ledger.read_text())["version"], commit)
+        run = lambda: subprocess.run([sys.executable, str(tool / "cleaner.py"), "run", str(self.repo)], env=env,
+                                     capture_output=True)
+        version = lambda: json.loads(ledger.read_text().splitlines()[-1])["version"]
+        fresh = tool / "cleaners" / "fresh"  # a cleaner not yet in git runs code no commit holds
+        fresh.mkdir()
+        (fresh / "detect.py").write_text("")
+        run()
+        self.assertEqual(version(), commit + "-dirty")
+        shutil.rmtree(fresh)
+        run()
+        self.assertEqual(version(), commit)  # runs/ itself, ignored by git, does not count
         with open(tool / "cleaner.py", "a") as handle:
             handle.write("# changed\n")
         subprocess.run([sys.executable, str(tool / "cleaner.py"), "run", str(self.repo)], env=env, capture_output=True)

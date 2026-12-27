@@ -29,7 +29,7 @@ You need Python 3.11 or newer and git. There is nothing to install.
    level = "shadow"
    ```
 
-   `never_read` lists the files no cleaner receives. Each item is a file or folder name, at any depth, in any letter case; use `*` (any part of a name), `**` (any folder) and `?` (one letter). Other pattern symbols are refused. A few very rare letters, such as those of ancient Greek and the ligatures (`ﬁ`), are matched only when written as in the file name. `providers` says which AI companies may read the repository; the field is required, but nothing is sent to them today, because the current cleaners are only code.
+   `never_read` lists the files whose content no cleaner receives; their names still reach it, in the list of the repository's files. Each item is a file or folder name, at any depth, in any letter case; use `*` (any part of a name), `**` (any folder) and `?` (one letter). Other pattern symbols are refused. A few very rare letters, such as those of ancient Greek and the ligatures (`ﬁ`), are matched only when written as in the file name. `providers` says which AI companies may read the repository; the field is required, but nothing is sent to them today, because the current cleaners are only code.
 
 2. In this project's folder, which must be outside the repository you check, run:
 
@@ -99,7 +99,7 @@ Example: a cleaner that finds forgotten `FIXME` notes.
 ## What protects your repository
 
 - The detector runs in a temporary copy, without the `never_read` files and without symbolic links.
-- From your session's environment variables it receives only `PATH`, the list of folders where programs live. The others, where passwords and tokens often are, are not passed on.
+- From your session's environment variables it receives only `PATH`, the list of folders where programs live, plus two fixed Python settings (`PYTHONUTF8` and `PYTHONDONTWRITEBYTECODE`) that hold nothing of yours. The others, where passwords and tokens often are, are not passed on.
 - If it breaks or takes more than five minutes, the run is recorded as failed, never as "nothing to do".
 
 This prevents accidents, but it is not a cage: a detector is an ordinary program, with the same access to the computer that you have. Read the code of someone else's cleaner before you run it.
