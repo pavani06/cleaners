@@ -3,12 +3,14 @@ import io
 import multiprocessing
 import os
 import pathlib
+import shutil
 import signal
 import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -44,6 +46,21 @@ def contend(state, repo, log, barrier):
 
 def die(state, repo):
     routine.run_due(state, repo, "docs-refs", at(28), lambda pair, when: os.kill(os.getpid(), signal.SIGKILL))
+
+
+def die_writing(state, _):
+    """Die in a transaction too big for the cache, so part of it is in the database and its undo is in the journal."""
+    with routine._write(state) as db:
+        db.execute("PRAGMA cache_size = 1")
+        db.execute("UPDATE pairs SET paused = 1")
+        db.executemany("INSERT INTO slots (pair, slot, state) VALUES (1, ?, 'noop')", [(n,) for n in range(2000)])
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
+def die_enrolling(state, repo):
+    def clock():
+        os.kill(os.getpid(), signal.SIGKILL)
+    routine.enroll(state, repo, "docs-refs", EXAMPLE, clock)
 
 
 def linger(state, repo, entered, leave):
@@ -104,10 +121,13 @@ class Base(unittest.TestCase):
 
     spawn = multiprocessing.get_context("spawn")
 
-    def crash(self):
-        process = self.process(die, self.state, self.repo)
+    def crash(self, target=die):
+        process = self.process(target, self.state, self.repo)
         process.join(30)
         self.assertEqual(process.exitcode, -signal.SIGKILL)
+
+    def files(self):
+        return {file.name: file.read_bytes() for file in self.state.iterdir()}
 
     def database(self, statement):
         with contextlib.closing(sqlite3.connect(self.state / "routine.db")) as db, db:
@@ -209,11 +229,11 @@ class Missed(Base):
         self.enroll()
         self.assertIsNone(self.status(at(25, "17:59"))["last_expected"])
         self.assertEqual(self.status(at(25))["last_expected"]["state"], "due")
-        before = {file.name: file.read_bytes() for file in self.state.iterdir()}
+        before = self.files()
         never = self.status(at(28, "18:01"))
         self.assertEqual((never["last_expected"]["slot"], never["last_expected"]["state"]), (slot(28), "missed"))
         self.assertIsNone(never["last_observed"])
-        self.assertEqual({file.name: file.read_bytes() for file in self.state.iterdir()}, before)
+        self.assertEqual(self.files(), before)
         self.run_due(at(28))
         later = self.status(at(29, "19:00"))
         self.assertEqual((later["last_expected"]["slot"], later["last_expected"]["state"]), (slot(29), "missed"))
@@ -225,6 +245,82 @@ class Missed(Base):
         pair = self.status(at(28))
         self.assertEqual(pair["last_observed"]["state"], "interrupted")
         self.assertTrue(pair["held"])
+
+    def test_a03_status_reads_past_a_killed_write_and_leaves_it_as_it_was(self):
+        self.enroll()
+        self.run_due(at(25))
+        expected = routine.status(self.state, at(28))
+        clean = self.files()["routine.db"]
+        self.crash(die_writing)
+        before = self.files()
+        self.assertIn("routine.db-journal", before)
+        self.assertNotEqual(before["routine.db"], clean)
+        self.assertEqual(routine.status(self.state, at(28)), expected)
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.run_due(at(28))["state"], "noop")  # the next writer recovers the original
+        self.assertEqual(self.states(at(28)), {slot(25): "noop", slot(28): "noop"})
+
+    def test_a03_a_killed_first_enrollment_reads_as_no_state(self):
+        self.crash(die_enrolling)
+        with self.assertRaisesRegex(routine.Refused, "no routine state"):
+            routine.status(self.state, at(28))
+        for file in self.state.glob("routine.db*"):  # it can also die earlier, with only the lock file made
+            file.unlink()
+        with self.assertRaisesRegex(routine.Refused, "no routine state"):
+            routine.status(self.state, at(28))
+        self.enroll()
+        self.assertEqual(self.states(at(25)), {slot(25): "due"})
+
+    def test_a03_status_is_one_moment_while_a_slot_is_resolved_and_the_next_starts(self):
+        self.enroll()
+        self.crash()
+        entered, leave, live, threads = threading.Event(), threading.Event(), routine._live, []
+
+        def callback(pair, when):
+            entered.set()
+            leave.wait(30)
+            return "noop"
+
+        def go_on():
+            self.resolve(slot(28), "failed")
+            routine.run_due(self.state, self.repo, "docs-refs", at(29), callback)
+
+        def probe(state, pair):
+            alive = live(state, pair)
+            if not threads:  # right after the status looked at the dead attempt
+                threads.append(threading.Thread(target=go_on))
+                threads[0].start()
+                entered.wait(1)
+            return alive
+
+        self.addCleanup(lambda: [thread.join(30) for thread in threads])
+        self.addCleanup(leave.set)
+        with mock.patch.object(routine, "_live", probe):
+            self.assertEqual(self.states(at(29)), {slot(25): "missed", slot(28): "interrupted", slot(29): "due"})
+        self.assertTrue(entered.wait(30))
+        self.assertEqual(self.states(at(29)), {slot(25): "missed", slot(28): "interrupted", slot(29): "running"})
+
+    def test_a03_an_attempt_that_ends_during_a_status_is_not_called_interrupted(self):
+        self.enroll()
+        entered, leave, live = threading.Event(), threading.Event(), routine._live
+
+        def callback(pair, when):
+            entered.set()
+            leave.wait(30)
+            return "noop"
+
+        def probe(state, pair):
+            leave.set()
+            thread.join(1)  # with the status looking, the end cannot be recorded yet
+            return live(state, pair)
+
+        thread = threading.Thread(target=routine.run_due, args=(self.state, self.repo, "docs-refs", at(28), callback))
+        thread.start()
+        self.assertTrue(entered.wait(30))
+        with mock.patch.object(routine, "_live", probe):
+            self.assertEqual(self.states(at(28))[slot(28)], "running")
+        thread.join(30)
+        self.assertEqual(self.states(at(28))[slot(28)], "noop")
 
     def test_a03_status_without_state_says_so_and_creates_nothing(self):
         with self.assertRaisesRegex(routine.Refused, "no routine state"):
@@ -246,16 +342,86 @@ class Authorization(Base):
                 (lambda: self.rules(more="unknown = 1\n"), "invalid rules file"),
                 (lambda: file.write_text("["), "the rules file is not TOML"),
                 (lambda: file.write_text('[privacy]\nproviders = ["claude"]\n'), "the rules do not name this cleaner"),
-                (file.unlink, "no rules file")):
+                (file.unlink, "no rules file"),
+                (lambda: shutil.rmtree(self.repo / ".git"), "not the root of a git repository")):
             with self.subTest(reason):
                 change()
                 self.database(f"DELETE FROM slots WHERE slot = '{slot(28)}'")
                 self.assertEqual(self.run_due(at(28)), {"slot": slot(28), "state": "blocked", "reason": reason})
         self.assertEqual(len(self.calls), 1)
+        subprocess.run(["git", "-C", str(self.repo), "init", "-q"], check=True)
         self.rules()
         self.assertIsNone(self.run_due(at(28)))  # allowed again within the minute: the refused slot is not replayed
         self.assertEqual(self.run_due(at(29))["state"], "noop")
         self.assertEqual([when for _, when in self.calls], [slot(25), slot(29)])
+
+    def test_a04_unreadable_rules_block(self):
+        self.enroll()
+        with mock.patch.object(pathlib.Path, "read_text", side_effect=PermissionError):
+            self.assertEqual(self.run_due(at(28)), {"slot": slot(28), "state": "blocked", "reason": "unreadable rules file"})
+        self.assertEqual(self.calls, [])
+
+    def test_a04_a_nested_repo_that_is_gone_does_not_run_inside_its_parent(self):
+        nested = self.target("one/nested")
+        self.enroll(nested)
+        self.assertEqual(self.run_due(at(25), nested)["state"], "noop")
+        shutil.rmtree(nested / ".git")
+        (nested / ".git").mkdir()  # git ignores an empty one and finds the parent
+        self.assertEqual(self.run_due(at(28), nested)["reason"], "not the root of a git repository")
+        self.assertEqual(len(self.calls), 1)
+        with self.assertRaisesRegex(routine.Refused, "not the root"):
+            routine.enroll(self.folder / "other", nested, "docs-refs", EXAMPLE, at(25))
+
+    def test_a04_a_start_whose_record_took_too_long_checks_the_clock_and_the_rules_again(self):
+        def pass_the_minute():
+            now[0] = at(28, "18:01")()
+
+        for change, state, reason in ((pass_the_minute, "missed", "the minute ended before the start"),
+                                      (lambda: self.rules(enabled="false"), "blocked", "disabled in the rules")):
+            with self.subTest(reason):
+                self.rules()
+                self.enroll()
+                self.database("DELETE FROM slots")
+                now, recorded, record = [at(28)()], threading.Event(), routine._record
+
+                def record_start(*args, **more):
+                    record(*args, **more)
+                    recorded.set()
+
+                reader = sqlite3.connect(self.state / "routine.db", isolation_level=None, check_same_thread=False)
+                self.addCleanup(reader.close)
+                reader.execute("BEGIN")
+                reader.execute("SELECT * FROM slots").fetchall()  # the start cannot reach the disk until this ends
+
+                def release():
+                    recorded.wait(30)
+                    change()
+                    reader.execute("ROLLBACK")
+
+                thread = threading.Thread(target=release)
+                thread.start()
+                with mock.patch.object(routine, "_record", record_start):
+                    result = self.run_due(lambda: now[0])
+                thread.join(30)
+                self.assertEqual(self.calls, [])
+                self.assertEqual(result, {"slot": slot(28), "state": state, "reason": reason})
+                self.assertEqual(self.states(at(28))[slot(28)], state)
+                self.assertFalse(self.status(at(28))["held"])
+                self.assertIsNone(self.run_due(at(28)))
+
+    def test_a04_a_pause_right_after_the_start_was_recorded_stops_it(self):
+        self.enroll()
+        write, writes = routine._write, []
+
+        def pause_before_the_second(*args):
+            writes.append(args)
+            if len(writes) == 2:
+                routine.pause(self.state, self.repo, "docs-refs")
+            return write(*args)
+
+        with mock.patch.object(routine, "_write", pause_before_the_second):
+            self.assertEqual(self.run_due(at(28)), {"slot": slot(28), "state": "blocked", "reason": "paused"})
+        self.assertEqual(self.calls, [])
 
     def test_a04_report_with_a_budget_is_allowed(self):
         self.rules(level="report", more="outputs = { issue = 1 }\n")
@@ -355,6 +521,29 @@ class Enrollment(Base):
         self.assertEqual(self.run_due(at(29, "19:00"))["state"], "noop")
         self.assertEqual(self.states(at(29, "19:00")), {slot(25): "missed", slot(28): "missed", slot(28, "19:00"): "missed",
                                                         slot(29, "19:00"): "noop"})
+
+    def test_a06_a_slot_due_in_both_schedules_survives_the_change(self):
+        for second in (0, 30):
+            with self.subTest(second):
+                clock = lambda: at(28)().replace(second=second)  # noqa: E731
+                self.rules()
+                self.enroll()
+                self.rules(schedule="0 18 * * *")
+                self.enroll(schedule="0 18 * * *", clock=clock)
+                self.assertEqual(self.states(clock), {slot(25): "missed", slot(28): "due"})
+                self.assertEqual(self.run_due(clock)["state"], "noop")
+                self.rules()
+                self.enroll(clock=clock)  # and back: a used slot is not due again
+                self.assertIsNone(self.run_due(clock))
+                self.database("DELETE FROM slots")
+                self.database("DELETE FROM pairs")
+        self.assertEqual([when for _, when in self.calls], [slot(28), slot(28)])
+
+    def test_a06_a_slot_due_only_in_the_old_schedule_is_missed(self):
+        self.enroll()
+        self.rules(schedule="0 19 * * 1-5")
+        self.enroll(schedule="0 19 * * 1-5", clock=at(28))
+        self.assertEqual(self.states(at(28)), {slot(25): "missed", slot(28): "missed"})
 
     def test_a06_state_stays_outside_the_target_whose_files_do_not_change(self):
         inner = self.repo / "docs"

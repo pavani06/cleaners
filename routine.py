@@ -8,8 +8,11 @@ resolve() records what happened.
 import contextlib
 import fcntl
 import re
+import shutil
 import sqlite3
 import sys
+import tempfile
+import time
 import tomllib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,6 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "schema"))
 import validate  # noqa: E402
 
 DISPOSITIONS = ("noop", "local_only", "created", "reused", "blocked", "failed", "uncertain")
+WAIT = 30  # seconds one call may wait for another to leave the state
+NO_STATE = "no routine state in this folder; enroll a pair first"
 HOLDS = ("blocked", "uncertain")  # what a callback may answer that stops the pair until a resolution
 
 TABLES = ("CREATE TABLE IF NOT EXISTS pairs (id INTEGER PRIMARY KEY, repo TEXT NOT NULL, cleaner TEXT NOT NULL,"
@@ -56,23 +61,61 @@ def _now(clock):
     return now.astimezone(timezone.utc)
 
 
-def _connect(state, mode):
-    file = Path(state).resolve() / "routine.db"
-    if mode != "rwc" and not file.exists():
-        raise Refused(f"no routine state in {state}; enroll a pair first")
-    db = sqlite3.connect(f"{file.as_uri()}?mode={mode}", uri=True, timeout=30, isolation_level=None)
-    db.row_factory = sqlite3.Row
-    return db
+@contextlib.contextmanager
+def _locked(state, how, create=False):
+    """Hold the state alone (LOCK_EX), as every writer does, or against writers (LOCK_SH)."""
+    try:
+        lock = open(Path(state) / "routine.lock", "ab" if create else "rb")
+    except FileNotFoundError:
+        raise Refused(NO_STATE) from None
+    with lock:
+        deadline = time.monotonic() + WAIT
+        while True:
+            try:
+                fcntl.flock(lock, how | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise Refused(f"the routine state in {state} stayed busy for {WAIT} seconds") from None
+                time.sleep(0.01)
+        yield
+
+
+def _connect(folder, mode):
+    file = Path(folder).resolve() / "routine.db"
+    if mode == "rwc" or file.exists():
+        db = sqlite3.connect(f"{file.as_uri()}?mode={mode}", uri=True, timeout=WAIT, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        if mode == "rwc" or db.execute("SELECT 1 FROM sqlite_master WHERE name = 'slots'").fetchone():
+            return db
+        db.close()
+    raise Refused(NO_STATE)  # the first enrollment can die before its tables are on disk
 
 
 @contextlib.contextmanager
-def _write(state, mode="rw"):
-    """One transaction, alone among writers. It is on disk when the block ends, and undone when the block raises."""
-    with contextlib.closing(_connect(state, mode)) as db:
+def _write(state, create=False):
+    """One transaction, alone. It is on disk when the block ends, and undone when the block raises."""
+    with _locked(state, fcntl.LOCK_EX, create), contextlib.closing(_connect(state, "rwc" if create else "rw")) as db:
         db.execute("PRAGMA synchronous = EXTRA")  # a power cut must not forget that an attempt started
-        db.execute("BEGIN IMMEDIATE")
+        db.execute("BEGIN")
+        if create:
+            for table in TABLES:
+                db.execute(table)
         yield db
         db.execute("COMMIT")
+
+
+@contextlib.contextmanager
+def _read(state):
+    """The state at one moment, without a write in its folder."""
+    with _locked(state, fcntl.LOCK_SH), contextlib.ExitStack() as opened:
+        folder, mode = Path(state), "ro"
+        if (folder / "routine.db-journal").exists():
+            # A writer died half way. SQLite reads only after undoing that write, so it does that in a copy.
+            folder, mode = opened.enter_context(tempfile.TemporaryDirectory()), "rw"
+            for name in ("routine.db", "routine.db-journal"):
+                shutil.copyfile(Path(state) / name, Path(folder) / name)
+        yield opened.enter_context(contextlib.closing(_connect(folder, mode)))
 
 
 def _pair(db, repo, cleaner):
@@ -115,6 +158,12 @@ def _live(state, pair):
 
 def _refusal(repo, cleaner, schedule):
     """Why the repo's rules, as they are now, do not allow this pair; empty when they do. Never quotes the rules."""
+    import cleaner as runner  # here, because cleaner.py will import this module
+    try:
+        if runner.git(repo, "rev-parse", "--show-toplevel").removesuffix("\n") != str(repo):
+            return "not the root of a git repository"
+    except (runner.Refused, OSError):
+        return "not the root of a git repository"
     file = Path(repo) / ".cleaners.toml"
     try:
         if not file.is_file():
@@ -145,24 +194,26 @@ def enroll(state, repo, cleaner, schedule, clock):
     """Let this pair run at this exact schedule, from now on. A new schedule replaces the old one and keeps its history."""
     _parse(schedule)
     repo, state = Path(repo).resolve(), Path(state).resolve()
-    if not (repo / ".git").exists():
-        raise Refused(f"{repo} is not the root of a git repository")
     if state.is_relative_to(repo):
         raise Refused(f"keep the routine state outside {repo}")
     if reason := _refusal(repo, cleaner, schedule):
         raise Refused(f"cannot enroll {cleaner} for {repo}: {reason}")
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with _write(state, "rwc") as db:
-        for table in TABLES:
-            db.execute(table)
+    with _write(state, create=True) as db:
         now, pair = _now(clock), _pair(db, repo, cleaner)
         if pair and pair["schedule"] == schedule:
             return
+        enrolled = now.isoformat()
         if pair:
-            _mark_missed(db, pair, _expected(pair["schedule"], pair["enrolled"], now))
+            minute = now.replace(second=0, microsecond=0).isoformat()
+            old = list(_expected(pair["schedule"], pair["enrolled"], now))
+            if minute in old and minute in _expected(schedule, minute, now):
+                enrolled = minute  # due in both schedules, so the change does not use it up
+                old.remove(minute)
+            _mark_missed(db, pair, old)
         db.execute("INSERT INTO pairs (repo, cleaner, schedule, enrolled) VALUES (?, ?, ?, ?) ON CONFLICT (repo, cleaner)"
                    " DO UPDATE SET schedule = excluded.schedule, enrolled = excluded.enrolled",
-                   (str(repo), cleaner, schedule, now.isoformat()))
+                   (str(repo), cleaner, schedule, enrolled))
 
 
 def _set_paused(state, repo, cleaner, paused):
@@ -198,15 +249,24 @@ def run_due(state, repo, cleaner, clock, callback):
             if slot not in slots or db.execute("SELECT 1 FROM slots WHERE pair = ? AND slot = ?",
                                                (pair["id"], slot)).fetchone():
                 return None
-            held = db.execute("SELECT 1 FROM slots WHERE pair = ? AND hold", (pair["id"],)).fetchone()
-            reason = ("paused" if pair["paused"] else "an earlier slot is unresolved" if held
-                      else _refusal(pair["repo"], cleaner, pair["schedule"]))
-            if reason:
+            if db.execute("SELECT 1 FROM slots WHERE pair = ? AND hold", (pair["id"],)).fetchone():
+                reason = "an earlier slot is unresolved"
                 _record(db, pair, slot, "blocked", reason)
                 return {"slot": slot, "state": "blocked", "reason": reason}
             # Locked before "started" is on disk and until the answer is, so started without the lock means interrupted.
             fcntl.flock(attempt.enter_context(open(_lock_file(state, pair), "ab")), fcntl.LOCK_EX)
             _record(db, pair, slot, "started", hold=1)
+        # Writing the start may take long, so permission and the clock are read after it, right before the callback.
+        with _write(state) as db:
+            reason = ("paused" if _enrolled(db, pair["repo"], cleaner)["paused"]
+                      else _refusal(pair["repo"], cleaner, pair["schedule"]))
+            late = _now(clock).replace(second=0, microsecond=0).isoformat() != slot
+            if reason or late:
+                result = {"slot": slot, "state": "blocked" if reason else "missed",
+                          "reason": reason or "the minute ended before the start"}
+                db.execute("UPDATE slots SET state = ?, reason = ?, hold = 0 WHERE pair = ? AND slot = ?",
+                           (result["state"], result["reason"], pair["id"], slot))
+                return result
         answer = callback((pair["repo"], cleaner), slot)
         if answer not in DISPOSITIONS:
             raise ValueError(f"the callback answered {answer!r}, not one of {DISPOSITIONS}")
@@ -237,25 +297,22 @@ def status(state, clock):
     """Every enrolled pair with its slots, oldest first. Writes nothing, so a slot nobody recorded is worked out here.
 
     A slot's state is a disposition, missed, due (this minute, not started yet), running or interrupted.
-    last_observed is the last slot a run_due call handled, or None when none ever did.
+    last_observed is the last slot that is neither missed nor due, or None when there is none.
     """
-    with contextlib.closing(_connect(state, "ro")) as db:
+    with _read(state) as db:
         now, pairs = _now(clock), []
         minute = now.replace(second=0, microsecond=0).isoformat()
         for pair in db.execute("SELECT * FROM pairs ORDER BY repo, cleaner").fetchall():
-            def read():
-                return {row["slot"]: dict(row) for row in db.execute(
-                    "SELECT slot, state, reason, hold, resolution FROM slots WHERE pair = ?", (pair["id"],))}
-            slots, open_state = read(), "running"
-            if any(row["state"] == "started" for row in slots.values()) and not _live(state, pair):
-                slots, open_state = read(), "interrupted"  # read again: it may have ended between the two looks
+            slots = {row["slot"]: dict(row) for row in db.execute(
+                "SELECT slot, state, reason, hold, resolution FROM slots WHERE pair = ?", (pair["id"],))}
             for slot in _expected(pair["schedule"], pair["enrolled"], now):
                 slots.setdefault(slot, {"slot": slot, "state": "due" if slot == minute else "missed", "reason": "",
                                         "hold": 0, "resolution": None})
             slots = [slots[slot] for slot in sorted(slots)]
             for row in slots:
                 row["hold"] = bool(row["hold"])
-                row["state"] = open_state if row["state"] == "started" else row["state"]
+                if row["state"] == "started":  # _read keeps writers out, so the attempt cannot end before this look
+                    row["state"] = "running" if _live(state, pair) else "interrupted"
             observed = [row for row in slots if row["state"] not in ("missed", "due")]
             pairs.append({"repo": pair["repo"], "cleaner": pair["cleaner"], "schedule": pair["schedule"],
                           "paused": bool(pair["paused"]), "held": any(row["hold"] for row in slots),
