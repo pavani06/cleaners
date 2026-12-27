@@ -9,7 +9,7 @@ Este projeto tem duas partes:
 - **a fábrica**, que cria um cleaner novo e testa se ele acerta;
 - **o motor**, que roda os cleaners em um repositório seu.
 
-**O que já funciona:** cleaners feitos só de código, no nível `shadow`: eles leem o repositório, anotam o que relatariam e não escrevem nada nele. **O que ainda não existe:** cleaners que usam um modelo de IA, abrir issues ou PRs, merge e agendamento.
+**O que já funciona:** cleaners feitos só de código, no nível `shadow`: eles leem o repositório, anotam o que relatariam e não escrevem nada nele. **O que ainda não existe:** cleaners que usam um modelo de IA, abertura de issues ou PRs por um cleaner, merge e agendamento.
 
 Você precisa de Python 3.11 ou mais novo e de git. Não há nada para instalar.
 
@@ -17,7 +17,15 @@ Você precisa de Python 3.11 ou mais novo e de git. Não há nada para instalar.
 
 O `docs-refs` acha links quebrados na documentação.
 
-1. Na raiz do repositório que você quer verificar, crie o arquivo `.cleaners.toml`:
+1. Na pasta deste projeto, rode o comando abaixo. Troque `../your-repo` pelo caminho do repositório que você quer configurar.
+
+   ```sh
+   python3 cleaner.py init ../your-repo
+   ```
+
+   O comando usa os nomes dos arquivos acompanhados pelo Git para identificar linguagens, documentação e possíveis verificadores. Se houver Markdown disponível, ele sugere o `docs-refs` em `shadow`. Escolha quais provedores poderão ler o projeto (`claude`, `codex` ou `both` para ambos). Enter cancela. O comando valida e cria `.cleaners.toml` na raiz, sem substituir um arquivo existente, fazer commit ou acessar a rede. A criação local requer um sistema com suporte à criação de arquivos relativa a um diretório aberto, como Linux ou macOS.
+
+   Revise as exclusões antes de rodar. Elas cobrem nomes comuns, como `.env*`, `*.pem` e pastas `secrets`, e podem deixar de fora dados sensíveis com outros nomes. Se preferir criar o arquivo à mão, este é um exemplo mínimo com Claude:
 
    ```toml
    [privacy]
@@ -40,6 +48,19 @@ O `docs-refs` acha links quebrados na documentação.
    Troque `../your-repo` pelo caminho do seu repositório.
 
 O resultado aparece na tela e fica guardado aqui, em `runs/`: um arquivo de texto com os achados e uma linha em `runs/ledger.jsonl` com data, resultado, custo e se a rodada conta como prova para subir de nível. Só conta a rodada de um cleaner salvo no git, sem nada mudado ou novo nesta pasta, em um repositório com endereço remoto. O git ignora essa pasta. O motor olha só arquivos que o git do seu repositório já acompanha (`git add`).
+
+## Propor a configuração no GitHub
+
+Para abrir um PR de configuração no GitHub.com, disponibilize `GH_TOKEN` ou `GITHUB_TOKEN` no ambiente com acesso aos repositórios escolhidos e permissão de escrita em Contents e Pull requests. Escolha um dos comandos:
+
+```sh
+python3 cleaner.py init ../your-repo --pr
+python3 cleaner.py onboard --owner pavani06
+```
+
+O primeiro usa o `origin` do projeto local. O segundo percorre os repositórios do dono indicado aos quais a conta tem acesso de escrita, pulando os arquivados ou desativados. Ambos consultam os nomes de arquivos da branch padrão no GitHub. Não enviam arquivos locais. Projetos que já têm `.cleaners.toml` ou sem Markdown disponível são pulados.
+
+Cada projeto pede sua própria escolha de provedores. Leia a proposta e digite o nome completo `dono/repositório` para criar a branch `task/cleaners-init` e abrir um PR só com a configuração. Enter pula esse projeto. Confira as exclusões no PR antes de aprovar. Se uma etapa falhar, o lote continua e o comando retorna erro ao final. Uma branch já criada permanece para conferência e o comando não a substitui. Nenhum desses comandos faz merge, agenda ou executa cleaners.
 
 ## Criar o seu cleaner
 

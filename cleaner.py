@@ -3,10 +3,13 @@
 
     python3 cleaner.py new <id>        start a cleaner in cleaners/<id>/
     python3 cleaner.py test [<id>]     run the planted cases of one cleaner, or of all
+    python3 cleaner.py init <repo>     write a first .cleaners.toml in a repo, asking which providers may read it
+    python3 cleaner.py init <repo> --pr   propose rules for the GitHub origin instead of writing locally
+    python3 cleaner.py onboard --owner <name>   review GitHub repositories and open selected configuration PRs
     python3 cleaner.py run <repo>      run the cleaners a repo's .cleaners.toml enables, in shadow
 
 A shadow run writes nothing in the target repo: its notes and its ledger line go to runs/ here.
-Exit 0 when everything ran, 1 when something failed or was refused, 2 on wrong usage.
+Exit 0 when everything ran or you cancelled setup, 1 when something failed or was refused, 2 on wrong usage.
 """
 import contextlib
 import json
@@ -18,7 +21,9 @@ import sys
 import tempfile
 import tomllib
 import unicodedata
+from collections import Counter
 from datetime import datetime
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -29,6 +34,20 @@ import validate  # noqa: E402
 CLEANERS = ROOT / "cleaners"
 RUNS = ROOT / "runs"
 TIMEOUT = 300  # seconds one detector may take
+RULES = ".cleaners.toml"
+
+# What init writes. never_read ignores letter case and holds at any depth.
+NEVER_READ = (".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.ppk", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*",
+              "secrets/", ".secrets/", "secret/", ".ssh/", ".aws/", ".gnupg/", ".netrc", ".npmrc", ".pypirc",
+              "credentials.json")
+PROVIDER_CHOICES = {"claude": ["claude"], "codex": ["codex"], "both": ["claude", "codex"]}
+
+LANGUAGES = {".py": "Python", ".js": "JavaScript", ".jsx": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript",
+             ".ts": "TypeScript", ".tsx": "TypeScript", ".go": "Go", ".rs": "Rust", ".java": "Java", ".kt": "Kotlin",
+             ".rb": "Ruby", ".php": "PHP", ".cs": "C#", ".c": "C", ".h": "C/C++ headers", ".cpp": "C++", ".cc": "C++",
+             ".hpp": "C/C++ headers", ".swift": "Swift", ".sh": "Shell", ".sql": "SQL"}
+DOCS_CHECKS = {".markdownlint*": "markdownlint", "lychee.toml": "lychee", ".lychee.toml": "lychee", ".vale.ini": "Vale",
+               ".markdown-link-check.json": "markdown-link-check", ".remarkrc*": "remark", "check_docs.py": "check_docs.py"}
 
 CARD = '''# What this cleaner looks for, in one sentence.
 problem = ""
@@ -65,11 +84,11 @@ class Refused(Exception):
 def git(repo, *args):
     # A GIT_* setting of the person's shell can point git at another repo; optional locks would write in the target's .git.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | {"GIT_OPTIONAL_LOCKS": "0"}
-    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8",
-                          errors="surrogateescape", env=env)
+    # Text mode translates carriage returns, which can silently select a different repository.
+    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=env)
     if done.returncode:
-        raise Refused(done.stderr.strip() or f"git ended with {done.returncode}")
-    return done.stdout
+        raise Refused(os.fsdecode(done.stderr).strip() or f"git ended with {done.returncode}")
+    return os.fsdecode(done.stdout)
 
 
 def detect(cleaner, folder, paths):
@@ -180,20 +199,33 @@ def never_read_filter(globs):
     return lambda path: pattern.fullmatch(fold(path))
 
 
+def tracked(repo):
+    """Every path git tracks in repo."""
+    return checked_paths([p for p in git(repo, "ls-files", "-z").split("\0") if p])
+
+
+def checked_paths(paths):
+    if broken := next((p for p in paths if p.splitlines() != [p]), None):
+        raise Refused(f"a tracked file has a line break in its name, so its path cannot be listed: {ascii(broken)}")
+    return paths
+
+
+def is_plain_file(repo, path):
+    source = repo / path
+    try:
+        source.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False  # tracked but gone from the working tree
+    # A symlink, the file or a folder above it, could lead to what never_read names.
+    return source.is_file() and source.resolve() == source
+
+
 def copy_readable(repo, paths, hidden, folder):
     copied = 0
     for path in paths:
-        if hidden(path):
-            continue
-        source = repo / path
-        try:
-            source.lstat()
-        except (FileNotFoundError, NotADirectoryError):
-            continue  # tracked but gone from the working tree
-        # A symlink, the file or a folder above it, could lead to what never_read names.
-        if source.is_file() and source.resolve() == source:
+        if not hidden(path) and is_plain_file(repo, path):
             Path(folder, path).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, Path(folder, path))
+            shutil.copyfile(repo / path, Path(folder, path))
             copied += 1
     if not copied:
         raise Refused("the repo has no tracked file it may read")
@@ -238,9 +270,7 @@ def shadow(name, repo, hidden):
             raise Refused(f"it fails its own cases ({', '.join(wrong)}); see: python3 cleaner.py test {name}")
         # shortcut: copies every readable file on each run; hand over a git worktree if a repo is too big for that.
         with tempfile.TemporaryDirectory() as folder:
-            paths = [p for p in git(repo, "ls-files", "-z").split("\0") if p]
-            if broken := [p for p in paths if p.splitlines() != [p]]:
-                raise Refused(f"a tracked file has a line break in its name, so its path cannot be listed: {ascii(broken[0])}")
+            paths = tracked(repo)
             copy_readable(repo, paths, hidden, folder)
             found = detect(name, folder, paths)
     except (Refused, OSError) as error:
@@ -280,10 +310,136 @@ def refuse_temp_inside(repo):
         tempfile.tempdir = os.path.abspath(tempfile.gettempdir())  # tempfile keeps "." as it is
 
 
-def run(target):
-    repo = Path(git(target, "rev-parse", "--show-toplevel").rstrip("\n")).resolve()
+def target_repo(target):
+    root = git(target, "rev-parse", "--show-toplevel").removesuffix("\n")
+    if root.splitlines() != [root]:
+        raise Refused("the repository root has a line break in its name")
+    repo = Path(root).resolve()
     if ROOT.is_relative_to(repo):
         raise Refused(f"keep this tool outside {repo}: a run writes its notes beside the tool")
+    return repo
+
+
+def summarize(paths):
+    """What the names of a repo's tracked files say about it, as text. Raises Refused when no cleaner could run there."""
+    hidden = never_read_filter(NEVER_READ)
+    seen, excluded = [], []
+    for path in paths:
+        (excluded if hidden(path) else seen).append(path)
+    markdown = sum(p.endswith(".md") for p in seen)  # the names docs-refs reads
+    if not markdown:
+        raise Refused("the repo has no tracked .md file a cleaner may read, so there is nothing to set up")
+    languages = Counter(LANGUAGES[end] for p in seen if (end := os.path.splitext(p)[1].lower()) in LANGUAGES)
+    names = {p.rsplit("/", 1)[-1] for p in seen}
+    checks = {tool for pattern, tool in DOCS_CHECKS.items() if any(fnmatchcase(name, pattern) for name in names)}
+    private = [glob for glob in NEVER_READ if excluded and any(map(never_read_filter([glob]), excluded))]
+    return "\n".join((
+        f"Markdown files: {markdown}",
+        "Languages: " + (", ".join(f"{name} ({count})" for name, count in languages.most_common()) or "none known"),
+        "Docs checks: " + (", ".join(sorted(checks)) or "none known"),
+        f"Excluded files: {len(excluded)}" + (f", matched by {', '.join(private)}" if private else "")))
+
+
+def ask(prompt):
+    try:
+        return input(prompt).strip()
+    except KeyboardInterrupt:
+        raise EOFError from None
+
+
+def choose_rules(summary):
+    print(summary)
+    print("Recommended: docs-refs (shadow, read-only).")
+    choice = ask("Allow which providers to read this repo: claude, codex or both? (blank skips) ").lower()
+    if not choice:
+        print("Cancelled, nothing was written.")
+        return None
+    if choice not in PROVIDER_CHOICES:
+        raise Refused(f"the providers must be one of: {', '.join(PROVIDER_CHOICES)}")
+    # A JSON list of plain text is a TOML list too.
+    text = (f"[privacy]\nproviders = {json.dumps(PROVIDER_CHOICES[choice])}\nnever_read = {json.dumps(NEVER_READ)}\n\n"
+            '[cleaners.docs-refs]\nenabled = true\nlevel = "shadow"\n')
+    if errors := validate.check_rules(tomllib.loads(text)):
+        raise Refused(f"{RULES} would be invalid:\n  " + "\n  ".join(errors))
+    print(f"\n{text}")
+    return text
+
+
+def init(target):
+    """Write a first rules file in target only after an explicit provider choice."""
+    repo = target_repo(target)
+    file = repo / RULES
+    # Keep the write anchored to this directory even if the path changes while waiting for input.
+    if os.open not in os.supports_dir_fd:
+        raise Refused("local init needs directory-relative file creation. Use init --pr or create the rules by hand.")
+    directory = os.open(repo, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        paths = tracked(repo)
+        if RULES in paths or os.path.lexists(file):
+            raise Refused(f"{repo} already has a {RULES}, in git or in the folder; init never replaces one")
+        hidden = never_read_filter(NEVER_READ)
+        names = []
+        for path in sorted(set(paths)):
+            if hidden(path):
+                names.append(path)  # count exclusions without accessing the files behind them
+            elif is_plain_file(repo, path):
+                if not os.access(repo / path, os.R_OK):
+                    raise Refused(f"cannot read a tracked file: {ascii(path)}")
+                names.append(path)
+        print(f"Preparing {file}")
+        text = choose_rules(summarize(names))
+        if not text:
+            return
+        if not os.path.samestat(repo.stat(), os.fstat(directory)):
+            raise Refused("the repository changed during setup")
+        with open(RULES, "x", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, dir_fd=directory)) as handle:
+            handle.write(text)
+    except FileExistsError:
+        raise Refused(f"{file} appeared meanwhile; init never replaces one") from None
+    finally:
+        os.close(directory)
+    print(f"Created {file}. Review and commit it, then: python3 cleaner.py run <repo>")
+
+
+def onboard(repos):
+    import onboarding
+
+    ok = True
+    found = False
+    for repo in repos:
+        name = repo["full_name"]
+        found = True
+        print(f"\n{name}")
+        try:
+            snapshot = onboarding.snapshot(repo)
+            if snapshot is None:
+                print(f"Skipped: already has {RULES}.")
+                continue
+            sha, paths = snapshot
+            paths = checked_paths(paths)
+            try:
+                summary = summarize(paths)
+            except Refused as error:
+                print(f"Skipped: {error}")
+                continue
+            text = choose_rules(summary)
+            if text and ask(f"Type {name} to create a branch and open a PR, or Enter to skip: ") == name:
+                onboarding.propose(repo, sha, text)
+            elif text:
+                print("Skipped, nothing was written.")
+        except EOFError:
+            print("Cancelled.")
+            return ok
+        except (Refused, OSError) as error:
+            print(f"{name}: {error}", file=sys.stderr)
+            ok = False
+    if not found:
+        print("No writable repositories found for this owner.")
+    return ok
+
+
+def run(target):
+    repo = target_repo(target)
     refuse_temp_inside(repo)
     try:
         rules = tomllib.loads((repo / ".cleaners.toml").read_text(encoding="utf-8"))
@@ -317,8 +473,24 @@ def main(argv):
                 return 0 if test(name) else 1
             case ["test"]:
                 return 0 if all([test(p.parent.name) for p in sorted(CLEANERS.glob("*/cleaner.toml"))]) else 1
+            case ["init", target]:
+                init(target)
+                return 0
+            case ["init", target, "--pr"]:
+                import onboarding
+                name = repo_name(target_repo(target))
+                if not re.fullmatch(r"github[.]com/[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+", name) or name.endswith(("/.", "/..")):
+                    raise Refused("init --pr needs a github.com origin")
+                repo = onboarding.request("GET", "/repos/" + name.removeprefix("github.com/"))
+                return 0 if onboard([repo]) else 1
+            case ["onboard", "--owner", owner]:
+                import onboarding
+                return 0 if onboard(onboarding.repositories(owner)) else 1
             case ["run", target]:
                 return 0 if run(target) else 1
+    except EOFError:
+        print("Cancelled.")
+        return 0
     except (Refused, OSError) as error:
         print(error, file=sys.stderr)
         return 1
