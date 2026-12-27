@@ -400,6 +400,23 @@ class Authorization(Base):
             self.assertEqual(self.run_due(at(28)), {"slot": slot(28), "state": "blocked", "reason": "unreadable rules file"})
         self.assertEqual(self.calls, [])
 
+    def test_a04_rules_nested_too_deep_block_one_slot_and_corrected_rules_run_the_next(self):
+        self.enroll()
+        file = self.repo / ".cleaners.toml"
+        file.write_text(f"deep = {'[' * 1500}{']' * 1500}\n" + file.read_text(encoding="utf-8"), encoding="utf-8")
+        reason = "the rules file is nested too deep"
+        self.assertEqual(self.run_due(at(25)), {"slot": slot(25), "state": "blocked", "reason": reason})
+        self.assertFalse(self.status(at(25))["held"])
+        self.rules()
+        self.assertIsNone(self.run_due(at(25)))
+        self.assertEqual(self.calls, [])
+        log, barrier = self.folder / "log", self.spawn.Barrier(2)  # new processes know only what is on disk
+        for process in [self.process(contend, self.state, self.repo, log, barrier) for _ in range(2)]:
+            process.join(60)
+            self.assertEqual(process.exitcode, 0)
+        self.assertEqual(log.read_text(encoding="utf-8"), f"docs-refs {slot(28)}\n")
+        self.assertEqual(self.states(at(28)), {slot(25): "blocked", slot(28): "noop"})
+
     def test_a04_a_nested_repo_that_is_gone_does_not_run_inside_its_parent(self):
         nested = self.target("one/nested")
         self.enroll(nested)
@@ -533,7 +550,8 @@ class Unresolved(Base):
         self.assertEqual(self.run_due(at(30))["state"], "noop")
 
     def test_a05_an_exception_or_an_unknown_answer_holds_the_pair(self):
-        for bad in (mock.Mock(side_effect=RuntimeError("lost")), lambda pair, when: "ok", lambda pair, when: None):
+        for bad in (mock.Mock(side_effect=RuntimeError("lost")), mock.Mock(side_effect=RecursionError("deep")),
+                    lambda pair, when: "ok", lambda pair, when: None):
             with self.subTest(bad):
                 self.enroll()
                 with self.assertRaises((RuntimeError, ValueError)):

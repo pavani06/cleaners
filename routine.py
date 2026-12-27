@@ -174,6 +174,8 @@ def _refusal(repo, cleaner, schedule):
         return "unreadable rules file"
     except ValueError:
         return "the rules file is not TOML"
+    except RecursionError:
+        return "the rules file is nested too deep"
     if validate.check_rules(rules):
         return "invalid rules file"
     rule = rules.get("cleaners", {}).get(cleaner)
