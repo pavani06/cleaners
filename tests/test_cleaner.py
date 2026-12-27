@@ -164,6 +164,8 @@ class Run(Base):
         self.assertEqual(code, 0, out)
         self.assertIn("found it", out)
         self.assertTrue(self.ledger()[0]["repo"].endswith("/r"))
+        note, = cleaner.RUNS.glob("*.txt")
+        self.assertEqual(note.name.split("-", 1)[1], "grupo-\u00e9-r-look.txt")
 
     def test_only_a_committed_cleaner_in_a_repo_with_a_host_is_evidence(self):
         commit, host = "a" * 40, "github.com/o/r"

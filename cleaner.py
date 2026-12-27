@@ -254,8 +254,8 @@ def shadow(name, repo, hidden):
         raise Refused(f"the ledger line is invalid: {errors}")
     RUNS.mkdir(exist_ok=True)
     if found:
-        # The end of the address only: a long one makes a file name the disk refuses.
-        notes = RUNS / f"{now:%Y%m%dT%H%M%S%f}-{target.replace('/', '-')[-40:]}-{name}.txt"
+        # Only owner and name: a whole address can make a file name the disk refuses.
+        notes = RUNS / f"{now:%Y%m%dT%H%M%S%f}-{'-'.join(target.split('/')[-2:])}-{name}.txt"
         notes.write_text("\n".join(found) + "\n", encoding="utf-8", errors="surrogateescape")
         print(f"{name}: would report {len(found)}, noted in {notes}")
         for item in found:
