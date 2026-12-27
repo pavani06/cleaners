@@ -1,0 +1,348 @@
+import copy
+import json
+import os
+import pathlib
+import sys
+import unittest
+from unittest import mock
+from urllib.parse import parse_qs, urlsplit
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from test_cleaner import PASSES, RULES, Base  # noqa: E402
+import cleaner  # noqa: E402
+import delivery  # noqa: E402
+
+REPO = "/repos/team/project"
+URL = "https://github.com/team/project/issues/"
+NOTE = "Maintenance\nDone when: links work."
+FINDINGS = "README.md:2: missing\n``` @someone\n"
+BODY = f"{NOTE}\n\nThe cleaner `look` found 2:\n\n    README.md:2: missing\n    ``` @someone"
+LISTS = [("GET", f"{REPO}/commits"), ("GET", f"{REPO}/issues")]
+CREATES = [*LISTS, ("GET", REPO), ("GET", f"{REPO}/labels/maintenance"), ("POST", f"{REPO}/issues")]
+
+
+class FakeGitHub:
+    """A destination with its own state. It stands in for http.client's connection, so cleaner.github really runs."""
+
+    def __init__(self, tip):
+        self.tip, self.push = tip, True
+        self.labels = {"maintenance": {"name": "maintenance", "archived_at": None}}
+        self.issues, self.requests = [], []
+        self.on_post = None  # None, or what goes wrong with a creation
+
+    def __call__(self, host, timeout):
+        assert host == "api.github.com", host
+        return self
+
+    def close(self):
+        pass
+
+    def request(self, method, path, body, headers):
+        url = urlsplit(path)
+        self.requests.append((method, url.path))
+        self.answer = self.reply(method, url.path, parse_qs(url.query), json.loads(body) if body else None)
+
+    def getresponse(self):
+        status, data = self.answer
+        if status is None:
+            raise TimeoutError("no reply")
+        return mock.Mock(status=status, read=lambda: json.dumps(data).encode())
+
+    def add(self, title, body, labels=()):
+        number = len(self.issues) + 1
+        self.issues.append({"number": number, "title": title, "body": body, "state": "open",
+                            "labels": [{"name": name} for name in labels]})
+        return self.issues[-1]
+
+    def reply(self, method, path, query, payload):
+        if method == "POST" and path == f"{REPO}/issues":
+            if self.on_post == "never arrives":
+                return None, None
+            labels = [] if self.on_post == "drops label" else payload.get("labels", [])
+            made = self.add(payload["title"], payload["body"], labels)
+            faults = {"lost reply": (None, None), "server error": (502, {}), "no number": (201, {})}
+            return faults.get(self.on_post, (201, made))
+        if method != "GET":
+            return 405, {}
+        if path == f"{REPO}/commits":
+            return 200, [{"sha": self.tip}]
+        if path == f"{REPO}/issues":
+            page, listed = int(query["page"][0]), [i for i in self.issues if i["state"] == query["state"][0]]
+            return 200, listed[::-1][(page - 1) * 100:page * 100]
+        if path == REPO:
+            return 200, {"permissions": {"push": self.push}}
+        label = self.labels.get(path.removeprefix(f"{REPO}/labels/"))
+        return (200, label) if label else (404, {})
+
+
+class Delivery(Base):
+    def setUp(self):
+        super().setUp()
+        self.git("remote", "add", "origin", "git@github.com:team/project.git")
+        self.make("look", PASSES + "print(open('README.md').read(), end='')")
+        self.hub = FakeGitHub(None)
+        self.configure()
+        transport = delivery.recording(cleaner.github, lambda expected: self.sent.append(expected))
+        for patch in (mock.patch.dict(os.environ, GH_TOKEN="test-token", GITHUB_TOKEN=""),
+                      mock.patch("http.client.HTTPSConnection", self.hub),
+                      mock.patch.object(cleaner, "github", transport)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def configure(self, findings=FINDINGS, level="report", extra=None):
+        """Commit the target's rules and README, and make that commit the default branch tip."""
+        if extra is None:
+            extra = f'outputs = {{ issue = 1, label = 1 }}\nissue_note = """{NOTE}"""\nissue_label = "maintenance"\n'
+        self.add({".cleaners.toml": RULES.format(name="look", level=level, never="[]") + extra, "README.md": findings})
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x", "--allow-empty")
+        self.hub.tip = self.git("rev-parse", "HEAD").strip()
+
+    def deliver(self):
+        """Run the real command once. Returns its receipt; self.sent and hub.requests hold this run's writes and requests."""
+        self.sent, self.hub.requests, urls = [], [], []
+
+        def spy(*args):
+            url, is_new = publish(*args)
+            urls.append(url)
+            return url, is_new
+
+        publish, before = cleaner.open_issue, len(self.ledger())
+        with mock.patch.object(cleaner, "open_issue", spy):
+            self.code, self.out = self.call("run", self.repo)
+        entry, = self.ledger()[before:]
+        return delivery.settle(entry, bool(self.sent), urls[0] if urls else None, simulated=True)
+
+    def reconcile(self, expected=None):
+        self.hub.requests = []
+        get = lambda path: cleaner.github("GET", path, "test-token")
+        # Through JSON, as after a restart from disk.
+        return delivery.reconcile(json.loads(json.dumps(expected or self.sent[0])), get, simulated=True)
+
+    def assert_receipt(self, got, disposition, url=None):
+        self.assertEqual((got["disposition"], got["url"], got["simulated"]), (disposition, url, True), got)
+        self.assertEqual(got["reason"] is not None, disposition == "uncertain")
+
+    def assert_no_write(self, before):
+        self.assertEqual({method for method, _ in self.hub.requests} - {"GET"}, set())
+        self.assertEqual(self.hub.issues, before)
+
+    # B01
+
+    def test_b01_the_remote_issue_holds_the_grouped_findings_the_note_and_the_label(self):
+        self.assert_receipt(self.deliver(), "created", URL + "1")
+        self.assertEqual(self.hub.requests, CREATES)
+        self.assertEqual(self.hub.issues, [{"number": 1, "title": "Cleaner look: findings", "body": BODY, "state": "open",
+                                            "labels": [{"name": "maintenance"}]}])
+        self.assertEqual(self.sent, [{"path": f"{REPO}/issues", "title": "Cleaner look: findings", "body": BODY,
+                                      "labels": ["maintenance"]}])
+        self.assert_receipt(self.reconcile(), "created", URL + "1")
+
+    def test_b01_a_sender_that_claims_success_does_not_make_a_confirmation(self):
+        self.deliver()
+        self.hub.issues.clear()
+        self.assertEqual(self.code, 0)
+        self.assert_receipt(self.reconcile(), "uncertain")
+
+    def test_b01_without_a_requested_label_none_is_sent_or_expected(self):
+        self.configure(extra="outputs = { issue = 1 }\n")
+        self.assert_receipt(self.deliver(), "created", URL + "1")
+        self.assertEqual(self.hub.requests, [*LISTS, CREATES[-1]])
+        self.assertEqual(self.hub.issues[0]["labels"], [])
+        self.assert_receipt(self.reconcile(), "created", URL + "1")
+
+    def test_b01_nothing_is_sent_when_the_report_cannot_be_recorded_first(self):
+        def full(_):
+            raise cleaner.Refused("no space left")
+        with mock.patch.object(cleaner, "github", delivery.recording(cleaner.github, full)):
+            self.assert_receipt(self.deliver(), "blocked")
+        self.assertEqual(self.hub.requests, CREATES[:-1])
+        self.assertEqual(self.hub.issues, [])
+
+    # B02
+
+    def test_b02_identical_findings_reuse_the_issue_with_two_reads(self):
+        self.deliver()
+        self.hub.issues[0]["body"] = BODY.replace("\n", "\r\n")  # as GitHub's web editor saves it
+        before = copy.deepcopy(self.hub.issues)
+        for _ in range(2):
+            self.assert_receipt(self.deliver(), "reused", URL + "1")
+            self.assertEqual(self.hub.requests, LISTS)
+            self.assertEqual(self.hub.issues, before)
+
+    def test_b02_a_conflict_never_replaces_or_edits(self):
+        def change(**fields):
+            issue = {"title": "Cleaner look: findings", "body": BODY, "labels": ["maintenance"]} | fields
+            return lambda: self.hub.add(**issue)
+
+        # The refusal that must stop each one, and how many requests come before it.
+        cases = {
+            "note conflict": (change(body=BODY.replace("Maintenance", "Old note")), "blocked", "different note", 2),
+            "issue without the label": (change(labels=[]), "failed", "could not confirm the required label", 2),
+            "label missing": (lambda: self.hub.labels.clear(), "failed", "GET with status 404", 4),
+            "label archived": (lambda: self.hub.labels["maintenance"].update(archived_at="2025-01-01T00:00:00Z"),
+                               "blocked", "active issue label", 4),
+            "permission absent": (lambda: setattr(self.hub, "push", False), "blocked", "push access", 3),
+            "stale revision": (lambda: setattr(self.hub, "tip", "0" * 40), "blocked", "current default branch", 1),
+        }
+        fresh = copy.deepcopy(vars(self.hub))
+        for name, (prepare, disposition, why, count) in cases.items():
+            with self.subTest(name):
+                vars(self.hub).update(copy.deepcopy(fresh))
+                prepare()
+                before = copy.deepcopy(self.hub.issues)
+                self.assert_receipt(self.deliver(), disposition)
+                self.assertIn(why, self.out)
+                self.assertEqual(self.hub.requests, CREATES[:count])
+                self.assert_no_write(before)
+
+    # B03
+
+    def test_b03_a_lost_reply_is_reconciled_to_the_one_issue_by_reading(self):
+        for fault in ("lost reply", "server error", "no number"):
+            with self.subTest(fault):
+                self.hub.issues, self.hub.on_post = [], fault
+                self.assert_receipt(self.deliver(), "uncertain")
+                self.assertEqual(self.hub.requests, CREATES)
+                before = copy.deepcopy(self.hub.issues)
+                self.assertEqual(len(before), 1)
+                self.hub.tip = "0" * 40  # the default branch may move before the restart
+                for _ in range(2):
+                    self.assert_receipt(self.reconcile(), "created", URL + "1")
+                    self.assertEqual(self.hub.requests, [LISTS[1]])
+                    self.assert_no_write(before)
+                self.hub.tip = self.git("rev-parse", "HEAD").strip()
+
+    def test_b03_an_absent_issue_stays_on_hold_until_the_destination_shows_it(self):
+        self.hub.on_post = "never arrives"
+        self.assert_receipt(self.deliver(), "uncertain")
+        got = self.reconcile()
+        self.assert_receipt(got, "uncertain")
+        self.assertIn("0 open issues", got["reason"])
+        self.assertEqual(self.hub.requests, [LISTS[1]])
+        self.assert_no_write([])
+        self.hub.add(self.sent[0]["title"], self.sent[0]["body"].replace("\n", "\r\n"), self.sent[0]["labels"])
+        self.assert_receipt(self.reconcile(), "created", URL + "1")
+
+    def test_b03_unreachable_ambiguous_or_inconsistent_keeps_the_hold(self):
+        self.hub.on_post = "lost reply"
+        self.deliver()
+        issue, expected = copy.deepcopy(self.hub.issues[0]), self.sent[0]
+        cases = {
+            "two exact issues": ([issue, dict(issue, number=2)], "2 open issues"),
+            "label lost": ([dict(issue, labels=[])], "required label"),
+            "note edited": ([dict(issue, body=BODY.replace("Maintenance", "Edited"))], "0 open issues"),
+            "title edited": ([dict(issue, title="Other")], "0 open issues"),
+            "closed": ([dict(issue, state="closed")], "0 open issues"),
+            "pull request": ([dict(issue, pull_request={})], "0 open issues"),
+            "unreadable body": ([issue, dict(issue, number=2, body=[])], "unreadable"),
+            "unreadable title": ([issue, dict(issue, number=2, title=None)], "unreadable"),
+            "no number": ([issue, dict(issue, number=None)], "no number"),
+        }
+        for name, (issues, why) in cases.items():
+            with self.subTest(name):
+                self.hub.issues = copy.deepcopy(issues)
+                got = self.reconcile(expected)
+                self.assert_receipt(got, "uncertain")
+                self.assertIn(why, got["reason"])
+                self.assertEqual(self.hub.requests, [LISTS[1]])
+                self.assert_no_write(issues)
+        self.hub.issues = [issue]
+        for answer, why in (((None, None), "no usable answer"), ((503, {}), "status 503"), ((200, {}), "malformed")):
+            with self.subTest(answer), mock.patch.object(self.hub, "reply", return_value=answer):
+                got = self.reconcile(expected)
+                self.assert_receipt(got, "uncertain")
+                self.assertIn(why, got["reason"])
+                self.assertEqual(self.hub.requests, [LISTS[1]])
+
+    def test_b03_any_other_error_while_reading_keeps_the_hold(self):
+        def get(_):
+            raise RuntimeError("from another copy of the runner")
+        expected = {"path": f"{REPO}/issues", "title": "t", "body": "b"}
+        self.assert_receipt(delivery.reconcile(expected, get, simulated=True), "uncertain")
+        self.assert_receipt(delivery.reconcile({}, lambda path: [], simulated=True), "uncertain")
+
+    def test_b03_every_page_is_read_and_an_issue_that_moves_between_pages_counts_once(self):
+        self.hub.on_post = "lost reply"
+        self.deliver()
+        ours = self.hub.issues[0]
+        others = [self.hub.add(f"Other {n}", None) for n in range(100)]
+        self.assert_receipt(self.reconcile(), "created", URL + "1")
+        self.assertEqual(self.hub.requests, [LISTS[1]] * 2)
+        pages = [[*others[1:], ours], [ours]]
+        got = delivery.reconcile(self.sent[0], lambda path: pages.pop(0), simulated=True)
+        self.assert_receipt(got, "created", URL + "1")
+        twin = dict(ours, number=200)
+        pages = [[*others[1:], ours], [twin]]
+        self.assert_receipt(delivery.reconcile(self.sent[0], lambda path: pages.pop(0), simulated=True), "uncertain")
+
+    # B04
+
+    def test_b04_clean_shadow_and_failed_runs_contact_nobody_and_deliver_nothing(self):
+        broken = PASSES + "raise SystemExit('no idea')"
+        cases = (("noop", "report", None, "print(end='')"), ("local_only", "shadow", "", None),
+                 ("failed", "report", None, broken))
+        # A run that counts as evidence still delivers nothing by itself.
+        with mock.patch.object(cleaner, "is_evidence", return_value=True), \
+                mock.patch.object(cleaner, "version", return_value="a" * 40):
+            for disposition, level, extra, detector in cases:
+                with self.subTest(disposition):
+                    self.configure(level=level, extra=extra)
+                    if detector:
+                        text = detector if detector is broken else PASSES + detector
+                        with mock.patch.object(cleaner, "CLEANERS", self.folder / disposition):
+                            self.make("look", text)
+                            got = self.deliver()
+                    else:
+                        got = self.deliver()
+                    self.assert_receipt(got, disposition)
+                    self.assertIs(self.ledger()[-1]["evidence"], True)
+                    self.assertEqual((self.hub.requests, self.sent, self.hub.issues), ([], [], []))
+
+    def test_b04_disabled_or_unbudgeted_rules_contact_nobody(self):
+        label = 'outputs = { issue = 1 }\nissue_label = "maintenance"\n'
+        for name, extra, code, why in (("no budget", "", 1, "outputs.issue"),
+                                       ("zero", "outputs = { issue = 0 }\n", 1, "outputs.issue"),
+                                       ("label budget", label, 1, "outputs.label"),
+                                       ("disabled", None, 0, "No cleaner is enabled")):
+            with self.subTest(name):
+                self.configure(extra=extra)
+                if name == "disabled":
+                    text = (self.repo / ".cleaners.toml").read_text()
+                    self.add({".cleaners.toml": text.replace("enabled = true", "enabled = false")})
+                got, out = self.call("run", self.repo)
+                self.assertEqual(got, code, out)
+                self.assertIn(why, out)
+                self.assertEqual((self.hub.requests, self.hub.issues, self.ledger()), ([], [], []))
+
+    # B05
+
+    def test_b05_changed_findings_open_a_new_issue_and_a_retry_does_not(self):
+        self.deliver()
+        first = copy.deepcopy(self.hub.issues[0])
+        self.assert_receipt(self.deliver(), "reused", URL + "1")
+        self.configure(findings="README.md:9: other\n")
+        self.assert_receipt(self.deliver(), "created", URL + "2")
+        self.assertEqual(self.hub.requests, CREATES)
+        self.assertEqual(self.hub.issues[0], first)
+        self.assertIn("    README.md:9: other", self.hub.issues[1]["body"])
+        self.assert_receipt(self.deliver(), "reused", URL + "2")
+        self.assertEqual(self.hub.requests, LISTS)
+
+    def test_b05_a_failure_before_the_write_is_failed_and_after_it_is_uncertain(self):
+        with mock.patch.object(self.hub, "reply", return_value=(503, {})):
+            self.assert_receipt(self.deliver(), "failed")
+        self.assertEqual(self.hub.requests, LISTS[:1])
+        self.hub.on_post = "drops label"
+        self.assert_receipt(self.deliver(), "uncertain")
+        self.assertEqual(self.ledger()[-1]["outcome"], "failed")  # the ledger alone cannot tell the two apart
+        got = self.reconcile()
+        self.assert_receipt(got, "uncertain")
+        self.assertIn("required label", got["reason"])
+
+    def test_b05_a_reported_run_without_an_issue_url_is_uncertain(self):
+        entry = {"outcome": "reported", "level": "report"}
+        self.assert_receipt(delivery.settle(entry, False, None, simulated=True), "uncertain")
+
+
+if __name__ == "__main__":
+    unittest.main()
