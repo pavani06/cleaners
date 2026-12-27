@@ -9,7 +9,7 @@ The project has two parts:
 - **the factory**, which makes a new cleaner and tests whether it gets things right;
 - **the runner**, which runs cleaners on a repository of yours.
 
-Script-only cleaners run in `shadow` (local notes) or `report` (GitHub issues). Neither edits the target checkout. AI models, digests, pull requests, merging and scheduling are not implemented yet.
+Script-only cleaners run in `shadow` (local notes) or `report` (GitHub issues). Neither edits the target checkout. Cleaners do not use AI models, send digests, open fix PRs, merge or run on a schedule yet.
 
 You need Python 3.11 or newer and git. There is nothing to install.
 
@@ -73,7 +73,7 @@ level = "report"
 outputs = { issue = 1 }
 ```
 
-Run the same command from above with the target checked out at the tip of its default branch on GitHub.com. Its `origin` determines where the issue goes. Set `GH_TOKEN` or `GITHUB_TOKEN` in the environment with access to that repository only, with Contents read and Issues read/write. Never put the token in the rules file.
+Run `python3 cleaner.py run ../your-repo` with the target checked out at the tip of its default branch on GitHub.com. Its `origin` determines where the issue goes. Set `GH_TOKEN` or `GITHUB_TOKEN` in the environment with access to that repository only, with Contents read and Issues read/write. Never put the token in the rules file.
 
 The runner checks committed files, ignoring local edits. Local rules must match the commit. With no findings the runner makes no GitHub request. Otherwise it confirms the commit against GitHub and sends **all the lines the detector prints** to one issue. Use only trusted detectors whose output everyone with access to the issues may see. File names covered by `never_read` still reach the detector.
 

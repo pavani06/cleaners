@@ -9,7 +9,7 @@ Este projeto tem duas partes:
 - **a fábrica**, que cria um cleaner novo e testa se ele acerta;
 - **o motor**, que roda os cleaners em um repositório seu.
 
-Cleaners feitos só de código rodam em `shadow` (anotações locais) ou `report` (issues no GitHub). Nenhum dos dois altera a pasta do repositório verificado. Ainda não há modelos de IA, resumos, PRs, merge ou agendamento.
+Cleaners feitos só de código rodam em `shadow` (anotações locais) ou `report` (issues no GitHub). Nenhum dos dois altera a pasta do repositório verificado. Os cleaners ainda não usam modelos de IA, enviam resumos, abrem PRs de correção, fazem merge ou rodam por agendamento.
 
 Você precisa de Python 3.11 ou mais novo e de git. Não há nada para instalar.
 
@@ -73,7 +73,7 @@ level = "report"
 outputs = { issue = 1 }
 ```
 
-Use o mesmo comando de antes, com o repositório verificado na versão mais recente da branch padrão no GitHub.com. O endereço de `origin` define onde abrir a issue. Configure `GH_TOKEN` ou `GITHUB_TOKEN` no ambiente com acesso apenas a esse repositório, leitura de Contents e leitura e escrita de Issues. Nunca coloque o token no arquivo de regras.
+Use `python3 cleaner.py run ../your-repo`, com o repositório verificado na versão mais recente da branch padrão no GitHub.com. O endereço de `origin` define onde abrir a issue. Configure `GH_TOKEN` ou `GITHUB_TOKEN` no ambiente com acesso apenas a esse repositório, leitura de Contents e leitura e escrita de Issues. Nunca coloque o token no arquivo de regras.
 
 O motor verifica os arquivos do commit e ignora edições locais. As regras locais precisam coincidir com as do commit. Sem achados, o motor não consulta o GitHub. Com achados, confirma a versão no GitHub e envia **todas as linhas que o detector imprimir** para uma issue. Use apenas detectores confiáveis cuja saída possa ser vista por todos com acesso às issues. Os nomes dos arquivos cobertos por `never_read` ainda chegam ao detector.
 
