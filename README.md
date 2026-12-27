@@ -9,7 +9,7 @@ The project has two parts:
 - **the factory**, which makes a new cleaner and tests whether it gets things right;
 - **the runner**, which runs cleaners on a repository of yours.
 
-**What works today:** cleaners made only of code, at the `shadow` level: they read the repository, note what they would report and write nothing in it. **What does not exist yet:** cleaners that use an AI model, cleaners that open issues or PRs, merging, and scheduling.
+Script-only cleaners run in `shadow` (local notes) or `report` (GitHub issues). Neither edits the target checkout. Cleaners do not use AI models, send digests, open fix PRs, merge or run on a schedule yet.
 
 You need Python 3.11 or newer and git. There is nothing to install.
 
@@ -61,6 +61,25 @@ python3 cleaner.py onboard --owner pavani06
 The first uses the local project's `origin`. The second walks the named owner's repositories the account can push to, skipping archived and disabled repositories. Both inspect file names on GitHub's default branch. They upload no local files. They skip repositories with an existing `.cleaners.toml` or no readable Markdown.
 
 Each project gets its own provider choice. Read the proposal and type the full `owner/repository` name to create the `task/cleaners-init` branch and open a configuration-only PR. Enter skips that project. Check the exclusions in the PR before approving. If a step fails, the batch continues and exits with an error at the end. A branch already created remains for inspection and is never replaced. None of these commands merge, schedule or run cleaners.
+
+## Report findings on GitHub
+
+After reviewing the local findings, the owner can merge a PR in the target repository that replaces the cleaner section in `.cleaners.toml` with the following. Keep the privacy section. A missing or zero issue allowance refuses the run.
+
+```toml
+[cleaners.docs-refs]
+enabled = true
+level = "report"
+outputs = { issue = 1 }
+```
+
+Run `python3 cleaner.py run ../your-repo` with the target checked out at the tip of its default branch on GitHub.com. Its `origin` determines where the issue goes. Set `GH_TOKEN` or `GITHUB_TOKEN` in the environment with access to that repository only, with Contents read and Issues read/write. Never put the token in the rules file.
+
+The runner checks committed files, ignoring local edits. Local rules must match the commit. With no findings the runner makes no GitHub request. Otherwise it confirms the commit against GitHub and sends **all the lines the detector prints** to one issue. Use only trusted detectors whose output everyone with access to the issues may see. File names covered by `never_read` still reach the detector.
+
+The runner prints the issue URL. It reuses an open issue with the same title and findings. Changed findings can open a new issue. Old issues stay as they were. Run one copy at a time to avoid duplicates. A report above 65,536 characters stays local. A refusal or delivery failure exits with an error. If a request timed out, check the target before rerunning because GitHub may have created the issue.
+
+Use a clone with the needed files already downloaded. Missing Git objects fail the run. A run excluded from promotion evidence can still publish. To return to local notes, set the level to `shadow` and remove `outputs` in the same rules change.
 
 ## Make your own cleaner
 

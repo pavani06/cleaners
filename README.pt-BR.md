@@ -9,7 +9,7 @@ Este projeto tem duas partes:
 - **a fábrica**, que cria um cleaner novo e testa se ele acerta;
 - **o motor**, que roda os cleaners em um repositório seu.
 
-**O que já funciona:** cleaners feitos só de código, no nível `shadow`: eles leem o repositório, anotam o que relatariam e não escrevem nada nele. **O que ainda não existe:** cleaners que usam um modelo de IA, abertura de issues ou PRs por um cleaner, merge e agendamento.
+Cleaners feitos só de código rodam em `shadow` (anotações locais) ou `report` (issues no GitHub). Nenhum dos dois altera a pasta do repositório verificado. Os cleaners ainda não usam modelos de IA, enviam resumos, abrem PRs de correção, fazem merge ou rodam por agendamento.
 
 Você precisa de Python 3.11 ou mais novo e de git. Não há nada para instalar.
 
@@ -61,6 +61,25 @@ python3 cleaner.py onboard --owner pavani06
 O primeiro usa o `origin` do projeto local. O segundo percorre os repositórios do dono indicado aos quais a conta tem acesso de escrita, pulando os arquivados ou desativados. Ambos consultam os nomes de arquivos da branch padrão no GitHub. Não enviam arquivos locais. Projetos que já têm `.cleaners.toml` ou sem Markdown disponível são pulados.
 
 Cada projeto pede sua própria escolha de provedores. Leia a proposta e digite o nome completo `dono/repositório` para criar a branch `task/cleaners-init` e abrir um PR só com a configuração. Enter pula esse projeto. Confira as exclusões no PR antes de aprovar. Se uma etapa falhar, o lote continua e o comando retorna erro ao final. Uma branch já criada permanece para conferência e o comando não a substitui. Nenhum desses comandos faz merge, agenda ou executa cleaners.
+
+## Publicar achados no GitHub
+
+Depois de revisar as anotações locais, o dono pode aprovar e integrar um PR no repositório verificado que substitua a seção do cleaner em `.cleaners.toml` pelo trecho abaixo. Mantenha a seção de privacidade. Se o limite de issues estiver ausente ou for zero, o motor recusa a execução.
+
+```toml
+[cleaners.docs-refs]
+enabled = true
+level = "report"
+outputs = { issue = 1 }
+```
+
+Use `python3 cleaner.py run ../your-repo`, com o repositório verificado na versão mais recente da branch padrão no GitHub.com. O endereço de `origin` define onde abrir a issue. Configure `GH_TOKEN` ou `GITHUB_TOKEN` no ambiente com acesso apenas a esse repositório, leitura de Contents e leitura e escrita de Issues. Nunca coloque o token no arquivo de regras.
+
+O motor verifica os arquivos do commit e ignora edições locais. As regras locais precisam coincidir com as do commit. Sem achados, o motor não consulta o GitHub. Com achados, confirma a versão no GitHub e envia **todas as linhas que o detector imprimir** para uma issue. Use apenas detectores confiáveis cuja saída possa ser vista por todos com acesso às issues. Os nomes dos arquivos cobertos por `never_read` ainda chegam ao detector.
+
+O motor mostra o endereço da issue e reutiliza uma issue aberta com o mesmo título e os mesmos achados. Se os achados mudarem, pode abrir outra. As anteriores ficam como estão. Rode uma cópia por vez para evitar duplicatas. Um relatório com mais de 65.536 caracteres fica só na máquina. Se houver recusa ou falha na entrega, o comando termina com erro. Se a resposta demorar além do limite, confira o repositório antes de repetir porque o GitHub pode já ter criado a issue.
+
+Use uma cópia com os arquivos necessários já baixados. Se faltarem objetos do Git, a execução falha. Mesmo uma rodada que não conta para promoção pode publicar. Para voltar às anotações locais, troque o nível para `shadow` e remova `outputs` na mesma alteração das regras.
 
 ## Criar o seu cleaner
 

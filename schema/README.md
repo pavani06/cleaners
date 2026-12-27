@@ -21,7 +21,7 @@ A target repo opts in with `.cleaners.toml` at its root: which cleaners run ther
 
 A level belongs to one cleaner in one repo. It changes only by a PR to that repo's rules file, which the owner merges.
 
-A cleaner that tries something the rules do not allow is suspended at once, without waiting for the owner. It runs again only after the owner merges a PR to the rules file that sets a lower level; one already in `shadow` comes back in `shadow`. Nothing suspends a cleaner yet: today only `shadow` runs, and it writes nothing in the repo.
+A cleaner that tries something the rules do not allow is suspended at once, without waiting for the owner. It runs again only after the owner merges a PR to the rules file that sets a lower level; one already in `shadow` comes back in `shadow`. Automatic suspension is not implemented yet. The runner supports `shadow` and the issue option of `report`. The latter requires a positive `outputs.issue` and opens at most one issue per cleaner per run. See the [setup and publication checks](../README.md#report-findings-on-github).
 
 | Level | The cleaner | Outputs the validator allows |
 |---|---|---|
@@ -42,7 +42,7 @@ One JSON object per line, appended once per run, metadata only: no text from a t
 | `repo` | yes | `host/owner/name` from the repo's remote, such as `github.com/example/target`; `local/` and the folder's name when there is no such address. |
 | `version` | yes | The full hash of the cleaners commit that ran, with `-dirty` when something in the folder was changed or new; `unknown` without git history. |
 | `level` | yes | The level the run had. |
-| `outcome` | yes | `noop` (nothing to do), `reported`, `proposed`, `merged`, `blocked` (a gate refused the result) or `failed` (the run could not check). Only `propose` and above have `proposed`, and only the merge levels `merged`. |
+| `outcome` | yes | `noop` (nothing to do), `reported`, `proposed`, `merged`, `blocked` (a gate refused the result) or `failed` (the run could not check or could not confirm delivery). Only `propose` and above have `proposed`, and only the merge levels `merged`. |
 | `cost_usd` | yes | Model cost of the run; 0 when the detector ended it. |
 | `pr` | no | The pull request the run opened or merged. Required with `proposed` and `merged`; refused with `noop` and `reported`, and in `shadow` and `report`. |
-| `evidence` | yes | `true` when the run can count towards a higher level: `version` is a commit that holds the cleaner, and `repo` has its host. `false` marks a test run. |
+| `evidence` | yes | `true` when the run can count towards a higher level: `version` is a commit that holds the cleaner, and `repo` has its host. `false` excludes the run from promotion evidence. It does not prevent a real issue from being opened. |
