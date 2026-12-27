@@ -491,6 +491,41 @@ class Init(Base):
         self.assertEqual((self.init()[0], self.asked), (1, False))
         self.assertFalse(self.config().exists())
 
+    def test_root_with_a_line_break_never_selects_a_sibling(self):
+        self.add({"README.md": "x"})
+        other = self.repo
+        for suffix in ("\n", "\r", "\r\n"):
+            self.repo = self.folder / ("target" + suffix)
+            self.repo.mkdir()
+            self.git("init", "-q")
+            self.add({"README.md": "x"})
+            self.assertEqual(self.init()[0], 1)
+            self.assertFalse((other / ".cleaners.toml").exists())
+
+    def test_replacing_the_repo_during_the_prompt_cannot_redirect_the_write(self):
+        self.add({"README.md": "x"})
+        outside = self.folder / "outside"
+        outside.mkdir()
+
+        def switch(_):
+            self.repo.rename(self.folder / "moved")
+            self.repo.symlink_to(outside, target_is_directory=True)
+            return "codex"
+
+        with mock.patch("builtins.input", side_effect=switch):
+            self.assertEqual(self.call("init", self.repo)[0], 1)
+        self.assertFalse((outside / ".cleaners.toml").exists())
+
+    def test_init_respects_file_access_and_skips_hidden_folders(self):
+        self.add({"README.md": "x", "secrets/note.md": "x"})
+        for name in ("README.md", "secrets"):
+            path = self.repo / name
+            path.chmod(0)
+            self.addCleanup(path.chmod, 0o755)
+        self.assertIn("cannot read", self.init()[1])
+        (self.repo / "README.md").chmod(0o644)
+        self.assertEqual(self.init()[0], 0)
+
     def test_it_follows_no_link(self):
         self.add({"README.md": "x"})
         outside = self.folder / "outside.toml"

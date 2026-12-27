@@ -23,7 +23,7 @@ You need Python 3.11 or newer and git. There is nothing to install.
    python3 cleaner.py init ../your-repo
    ```
 
-   The command uses Git-tracked names to identify languages, documentation and possible docs checks. If readable Markdown exists, it recommends `docs-refs` in `shadow`. Choose which providers may read the project (`claude`, `codex` or `both`). Enter cancels. It validates and creates `.cleaners.toml` at the root without replacing an existing file, committing or using the network.
+   The command uses Git-tracked names to identify languages, documentation and possible docs checks. If readable Markdown exists, it recommends `docs-refs` in `shadow`. Choose which providers may read the project (`claude`, `codex` or `both`). Enter cancels. It validates and creates `.cleaners.toml` at the root without replacing an existing file, committing or using the network. Local creation needs a system with directory-relative file creation, such as Linux or macOS.
 
    Review the exclusions before running. They cover common names such as `.env*`, `*.pem` and `secrets` folders and can miss sensitive data with other names. To set up the file by hand, here is a minimal example with Claude:
 

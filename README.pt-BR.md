@@ -23,7 +23,7 @@ O `docs-refs` acha links quebrados na documentação.
    python3 cleaner.py init ../your-repo
    ```
 
-   O comando usa os nomes dos arquivos acompanhados pelo Git para identificar linguagens, documentação e possíveis verificadores. Se houver Markdown disponível, ele sugere o `docs-refs` em `shadow`. Escolha quais provedores poderão ler o projeto (`claude`, `codex` ou `both` para ambos). Enter cancela. O comando valida e cria `.cleaners.toml` na raiz, sem substituir um arquivo existente, fazer commit ou acessar a rede.
+   O comando usa os nomes dos arquivos acompanhados pelo Git para identificar linguagens, documentação e possíveis verificadores. Se houver Markdown disponível, ele sugere o `docs-refs` em `shadow`. Escolha quais provedores poderão ler o projeto (`claude`, `codex` ou `both` para ambos). Enter cancela. O comando valida e cria `.cleaners.toml` na raiz, sem substituir um arquivo existente, fazer commit ou acessar a rede. A criação local requer um sistema com suporte à criação de arquivos relativa a um diretório aberto, como Linux ou macOS.
 
    Revise as exclusões antes de rodar. Elas cobrem nomes comuns, como `.env*`, `*.pem` e pastas `secrets`, e podem deixar de fora dados sensíveis com outros nomes. Se preferir criar o arquivo à mão, este é um exemplo mínimo com Claude:
 

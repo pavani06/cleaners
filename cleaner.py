@@ -84,11 +84,11 @@ class Refused(Exception):
 def git(repo, *args):
     # A GIT_* setting of the person's shell can point git at another repo; optional locks would write in the target's .git.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | {"GIT_OPTIONAL_LOCKS": "0"}
-    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8",
-                          errors="surrogateescape", env=env)
+    # Text mode translates carriage returns, which can silently select a different repository.
+    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=env)
     if done.returncode:
-        raise Refused(done.stderr.strip() or f"git ended with {done.returncode}")
-    return done.stdout
+        raise Refused(os.fsdecode(done.stderr).strip() or f"git ended with {done.returncode}")
+    return os.fsdecode(done.stdout)
 
 
 def detect(cleaner, folder, paths):
@@ -311,7 +311,10 @@ def refuse_temp_inside(repo):
 
 
 def target_repo(target):
-    repo = Path(git(target, "rev-parse", "--show-toplevel").rstrip("\n")).resolve()
+    root = git(target, "rev-parse", "--show-toplevel").removesuffix("\n")
+    if root.splitlines() != [root]:
+        raise Refused("the repository root has a line break in its name")
+    repo = Path(root).resolve()
     if ROOT.is_relative_to(repo):
         raise Refused(f"keep this tool outside {repo}: a run writes its notes beside the tool")
     return repo
@@ -365,19 +368,36 @@ def choose_rules(summary):
 def init(target):
     """Write a first rules file in target only after an explicit provider choice."""
     repo = target_repo(target)
-    file, paths = repo / RULES, tracked(repo)
-    if RULES in paths or os.path.lexists(file):
-        raise Refused(f"{repo} already has a {RULES}, in git or in the folder; init never replaces one")
-    paths = sorted({p for p in paths if is_plain_file(repo, p)})  # a set: git lists a file in conflict more than once
-    print(f"Preparing {file}")
-    text = choose_rules(summarize(paths))
-    if not text:
-        return None
+    file = repo / RULES
+    # Keep the write anchored to this directory even if the path changes while waiting for input.
+    if os.open not in os.supports_dir_fd:
+        raise Refused("local init needs directory-relative file creation. Use init --pr or create the rules by hand.")
+    directory = os.open(repo, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        with open(file, "x", encoding="utf-8") as handle:  # "x" follows no symlink and replaces nothing
+        paths = tracked(repo)
+        if RULES in paths or os.path.lexists(file):
+            raise Refused(f"{repo} already has a {RULES}, in git or in the folder; init never replaces one")
+        hidden = never_read_filter(NEVER_READ)
+        names = []
+        for path in sorted(set(paths)):
+            if hidden(path):
+                names.append(path)  # count exclusions without accessing the files behind them
+            elif is_plain_file(repo, path):
+                if not os.access(repo / path, os.R_OK):
+                    raise Refused(f"cannot read a tracked file: {ascii(path)}")
+                names.append(path)
+        print(f"Preparing {file}")
+        text = choose_rules(summarize(names))
+        if not text:
+            return
+        if not os.path.samestat(repo.stat(), os.fstat(directory)):
+            raise Refused("the repository changed during setup")
+        with open(RULES, "x", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, dir_fd=directory)) as handle:
             handle.write(text)
     except FileExistsError:
         raise Refused(f"{file} appeared meanwhile; init never replaces one") from None
+    finally:
+        os.close(directory)
     print(f"Created {file}. Review and commit it, then: python3 cleaner.py run <repo>")
 
 
