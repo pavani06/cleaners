@@ -17,7 +17,7 @@ A target repo opts in with `.cleaners.toml` at its root: which cleaners run ther
 | `cleaners.<id>.schedule` | no | A cron line or an event name. |
 | `cleaners.<id>.outputs` | no | What one run may write, and how many: `issue`, `comment`, `label`, `pr`, each a count. |
 | `cleaners.<id>.issue_note` | no | Nonblank printable text with optional line feeds. The runner trims the ends and places it before the findings as GitHub Markdown. |
-| `cleaners.<id>.issue_label` | no | One existing label, with the exact name drawn from `A-Z`, `a-z`, digits, `_` and `-`. Requires a positive `outputs.label`. |
+| `cleaners.<id>.issue_label` | no | One existing, active label, with the exact name drawn from `A-Z`, `a-z`, digits, `_` and `-`. Requires a positive `outputs.label`. |
 
 Both fields are optional and allowed only at `report` with a positive `outputs.issue`. An allowance alone selects no label. A run requests at most one label on a new issue. It never creates labels or changes an existing issue.
 

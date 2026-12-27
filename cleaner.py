@@ -397,8 +397,8 @@ def open_issue(name, target, found, commit, rule):
         if not isinstance(permissions, dict) or permissions.get("push") is not True:
             raise Refused("cannot confirm push access for issue labels; nothing was sent")
         current = github("GET", f"/repos/{slug[1]}/labels/{label}", token)
-        if not isinstance(current, dict) or current.get("name") != label:
-            raise Refused("cannot confirm the existing issue label; nothing was sent")
+        if not isinstance(current, dict) or current.get("name") != label or current.get("archived_at") is not None:
+            raise Refused("cannot confirm an active issue label; nothing was sent")
         payload["labels"] = [label]
     created = github("POST", path, token, payload)
     url = f"https://github.com/{slug[1]}/issues/{issue_number(created)}"

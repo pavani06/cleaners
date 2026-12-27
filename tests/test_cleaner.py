@@ -645,7 +645,8 @@ class Report(Base):
                                    (dict(issue, body=issue["body"].replace("Maintenance", "Old note")), 1)]:
             with self.subTest(existing):
                 self.http.request.reset_mock()
-                self.replies((200, [existing]))
+                self.replies((200, [existing]), (200, {"permissions": {"push": True}}), (200, label),
+                             (201, {"number": 8, "labels": [label]}))
                 code, out = self.call("run", self.repo)
                 self.assertEqual(code, expected, out)
                 self.assertIn("issues/7", out)
@@ -657,10 +658,13 @@ class Report(Base):
         label = (200, {"name": "maintenance"})
         for replies in [[(200, {"permissions": {"push": False}})], [(200, {})],
                         [allowed, (404, {})], [allowed, (200, {"name": "other"})],
+                        [allowed, (200, {"name": "maintenance", "archived_at": "2025-01-01T00:00:00Z"})],
                         [allowed, label, (201, {"number": 7, "labels": []})]]:
             with self.subTest(replies):
                 self.http.request.reset_mock()
-                self.replies((200, []), *replies)
+                # A missed refusal would reach a successful creation, not an exhausted mock.
+                success = [allowed, label, (201, {"number": 7, "labels": [label[1]]})]
+                self.replies((200, []), *replies, *success[len(replies):])
                 code, out = self.call("run", self.repo)
                 self.assertEqual(code, 1, out)
                 methods = [c.args[0] for c in self.http.request.call_args_list]
