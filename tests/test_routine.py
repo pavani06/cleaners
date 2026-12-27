@@ -1,0 +1,405 @@
+import contextlib
+import io
+import multiprocessing
+import os
+import pathlib
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import cleaner  # noqa: E402
+import routine  # noqa: E402
+
+EXAMPLE = "0 18 * * 1-5"  # schema/example.cleaners.toml
+RULES = '[privacy]\nproviders = ["claude"]\n[cleaners.docs-refs]\nenabled = {enabled}\nlevel = "{level}"\n{more}'
+
+
+def at(day, clock="18:00"):
+    """A fixed clock in December 2026. The 25th is a Friday, the 28th a Monday."""
+    hour, minute = map(int, clock.split(":"))
+    return lambda: datetime(2026, 12, day, hour, minute, 30, tzinfo=timezone.utc)
+
+
+def slot(day, clock="18:00"):
+    return f"2026-12-{day:02}T{clock}:00+00:00"
+
+
+def contend(state, repo, log, barrier):
+    """A second process: it starts with the others and appends one line per execution."""
+    def callback(pair, when):
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(f"{pair[1]} {when}\n")
+        return "noop"
+    barrier.wait(30)
+    routine.run_due(state, repo, "docs-refs", at(28), callback)
+
+
+def die(state, repo):
+    routine.run_due(state, repo, "docs-refs", at(28), lambda pair, when: os.kill(os.getpid(), signal.SIGKILL))
+
+
+def linger(state, repo, entered, leave):
+    def callback(pair, when):
+        entered.set()
+        leave.wait(30)
+        return "noop"
+    routine.run_due(state, repo, "docs-refs", at(28), callback)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = pathlib.Path(folder.name).resolve()
+        self.state = self.folder / "state"
+        self.calls = []
+        self.answer = "noop"
+        self.repo = self.target("one")
+
+    def target(self, name, schedule=EXAMPLE):
+        repo = self.folder / name
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        self.rules(repo, schedule=schedule)
+        return repo
+
+    def rules(self, repo=None, enabled="true", level="shadow", schedule=EXAMPLE, more=""):
+        more += f'schedule = "{schedule}"\n' if schedule else ""
+        (repo or self.repo).joinpath(".cleaners.toml").write_text(
+            RULES.format(enabled=enabled, level=level, more=more), encoding="utf-8")
+
+    def enroll(self, repo=None, schedule=EXAMPLE, clock=at(24, "19:00")):
+        routine.enroll(self.state, repo or self.repo, "docs-refs", schedule, clock)
+
+    def spy(self, pair, when):
+        self.calls.append((pair, when))
+        return self.answer
+
+    def run_due(self, clock, repo=None):
+        return routine.run_due(self.state, repo or self.repo, "docs-refs", clock, self.spy)
+
+    def status(self, clock, repo=None):
+        return next(p for p in routine.status(self.state, clock) if p["repo"] == str(repo or self.repo))
+
+    def states(self, clock, repo=None):
+        return {row["slot"]: row["state"] for row in self.status(clock, repo)["slots"]}
+
+    def resolve(self, when, disposition):
+        routine.resolve(self.state, self.repo, "docs-refs", when, disposition)
+
+    def process(self, target, *args):
+        process = self.spawn.Process(target=target, args=args)
+        process.start()
+        self.addCleanup(process.join, 5)
+        self.addCleanup(process.kill)
+        return process
+
+    spawn = multiprocessing.get_context("spawn")
+
+    def crash(self):
+        process = self.process(die, self.state, self.repo)
+        process.join(30)
+        self.assertEqual(process.exitcode, -signal.SIGKILL)
+
+    def database(self, statement):
+        with contextlib.closing(sqlite3.connect(self.state / "routine.db")) as db, db:
+            db.execute(statement)
+
+
+class Schedule(Base):
+    def test_a01_the_example_runs_only_in_its_minute_on_weekdays(self):
+        self.assertIn(f'schedule = "{EXAMPLE}"', (ROOT / "schema/example.cleaners.toml").read_text(encoding="utf-8"))
+        self.enroll()
+        for clock in (at(25, "17:59"), at(25, "18:01"), at(26), at(27), at(28, "17:59")):
+            self.assertIsNone(self.run_due(clock))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.run_due(at(28)), {"slot": slot(28), "state": "noop", "reason": ""})
+        self.assertEqual(self.calls, [((str(self.repo), "docs-refs"), slot(28))])
+
+    def test_a01_a_daily_schedule_runs_at_the_weekend(self):
+        self.rules(schedule="5 7 * * *")
+        self.enroll(schedule="5 7 * * *")
+        self.assertEqual(self.run_due(at(26, "07:05"))["state"], "noop")
+        self.assertEqual(self.run_due(at(27, "07:05"))["state"], "noop")
+
+    def test_a01_a_local_clock_is_read_as_utc_and_one_without_offset_refused(self):
+        self.enroll()
+        self.assertEqual(self.run_due(lambda: at(28)().astimezone(timezone(timedelta(hours=-3))))["slot"], slot(28))
+        with self.assertRaisesRegex(ValueError, "offset"):
+            self.run_due(lambda: datetime(2026, 12, 29, 18))
+
+    def test_a01_no_schedule_runs_nothing(self):
+        self.rules(schedule=None)
+        with self.assertRaisesRegex(routine.Refused, "unsupported schedule"):
+            self.enroll(schedule=None)
+        self.assertFalse(self.state.exists())
+
+    def test_a01_unsupported_expressions_are_refused_and_manual_runs_go_on(self):
+        for schedule in ("*/5 * * * *", "0 18 1 * *", "0 18 * 1 *", "0 18 * * 1", "0 18 * * MON-FRI", "0,30 18 * * *",
+                         "60 18 * * *", "0 24 * * *", "0 18 * *", "0 18 * * *\n", "١ 18 * * *", "push", "@daily"):
+            with self.subTest(schedule), self.assertRaisesRegex(routine.Refused, "unsupported schedule"):
+                self.enroll(schedule=schedule)
+        self.assertFalse(self.state.exists())
+        self.rules(schedule="*/5 * * * *")
+        (self.repo / "README.md").write_text("[x](gone.md)\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "-A"], check=True)
+        out = io.StringIO()
+        with mock.patch.object(cleaner, "RUNS", self.folder / "runs"), contextlib.redirect_stdout(out):
+            self.assertEqual(cleaner.main(["cleaner.py", "run", str(self.repo)]), 0)
+        self.assertIn("would report 1", out.getvalue())
+
+
+class Once(Base):
+    def test_a02_simultaneous_processes_run_a_slot_once_and_another_pair_runs_too(self):
+        two = self.target("two")
+        self.enroll()
+        self.enroll(two)
+        barrier = self.spawn.Barrier(6)
+        logs = [self.folder / "one.log", self.folder / "two.log"]
+        processes = [self.process(contend, self.state, repo, log, barrier)
+                     for repo, log in zip((self.repo, two), logs) for _ in range(3)]
+        for process in processes:
+            process.join(60)
+            self.assertEqual(process.exitcode, 0)
+        self.assertEqual([log.read_text(encoding="utf-8") for log in logs], [f"docs-refs {slot(28)}\n"] * 2)
+
+    def test_a02_a_repeat_or_an_earlier_clock_does_not_run_a_slot_again(self):
+        self.enroll()
+        self.run_due(at(28))
+        self.assertIsNone(self.run_due(at(28)))
+        self.run_due(at(29))
+        self.assertIsNone(self.run_due(at(28)))
+        self.assertEqual([when for _, when in self.calls], [slot(28), slot(29)])
+
+    def test_a02_a_running_pair_leaves_another_free_and_cannot_be_resolved(self):
+        two = self.target("two")
+        self.enroll()
+        self.enroll(two)
+        entered, leave = self.spawn.Event(), self.spawn.Event()
+        process = self.process(linger, self.state, self.repo, entered, leave)
+        self.assertTrue(entered.wait(30))
+        self.assertEqual(self.states(at(28))[slot(28)], "running")
+        self.assertIsNone(self.run_due(at(28)))
+        with self.assertRaisesRegex(routine.Refused, "still running"):
+            self.resolve(slot(28), "failed")
+        self.assertEqual(self.run_due(at(28), two)["state"], "noop")
+        leave.set()
+        process.join(30)
+        self.assertEqual(self.states(at(28))[slot(28)], "noop")
+
+
+class Missed(Base):
+    def test_a03_downtime_marks_missed_slots_and_starts_only_the_current_one(self):
+        self.enroll()
+        self.run_due(at(25))
+        self.assertEqual(self.run_due(at(30))["slot"], slot(30))
+        self.assertEqual([when for _, when in self.calls], [slot(25), slot(30)])
+        self.database("UPDATE pairs SET enrolled = '2026-12-30T18:00:30+00:00'")  # so the rows alone answer
+        self.assertEqual(self.states(at(30)), {slot(25): "noop", slot(28): "missed", slot(29): "missed", slot(30): "noop"})
+
+    def test_a03_status_tells_expected_from_observed_and_writes_nothing(self):
+        self.enroll()
+        self.assertIsNone(self.status(at(25, "17:59"))["last_expected"])
+        self.assertEqual(self.status(at(25))["last_expected"]["state"], "due")
+        before = {file.name: file.read_bytes() for file in self.state.iterdir()}
+        never = self.status(at(28, "18:01"))
+        self.assertEqual((never["last_expected"]["slot"], never["last_expected"]["state"]), (slot(28), "missed"))
+        self.assertIsNone(never["last_observed"])
+        self.assertEqual({file.name: file.read_bytes() for file in self.state.iterdir()}, before)
+        self.run_due(at(28))
+        later = self.status(at(29, "19:00"))
+        self.assertEqual((later["last_expected"]["slot"], later["last_expected"]["state"]), (slot(29), "missed"))
+        self.assertEqual((later["last_observed"]["slot"], later["last_observed"]["state"]), (slot(28), "noop"))
+
+    def test_a03_status_shows_an_interrupted_slot(self):
+        self.enroll()
+        self.crash()
+        pair = self.status(at(28))
+        self.assertEqual(pair["last_observed"]["state"], "interrupted")
+        self.assertTrue(pair["held"])
+
+    def test_a03_status_without_state_says_so_and_creates_nothing(self):
+        with self.assertRaisesRegex(routine.Refused, "no routine state"):
+            routine.status(self.state, at(28))
+        self.assertFalse(self.state.exists())
+
+
+class Authorization(Base):
+    def test_a04_rules_are_read_again_at_each_slot(self):
+        self.enroll()
+        self.run_due(at(25))
+        file = self.repo / ".cleaners.toml"
+        for change, reason in (
+                (lambda: self.rules(enabled="false"), "disabled in the rules"),
+                (lambda: self.rules(level="propose"), "unsupported level"),
+                (lambda: self.rules(level="report"), "report without an issue budget"),
+                (lambda: self.rules(schedule="0 19 * * 1-5"), "the schedule in the rules is not the enrolled one"),
+                (lambda: self.rules(schedule=None), "the schedule in the rules is not the enrolled one"),
+                (lambda: self.rules(more="unknown = 1\n"), "invalid rules file"),
+                (lambda: file.write_text("["), "the rules file is not TOML"),
+                (lambda: file.write_text('[privacy]\nproviders = ["claude"]\n'), "the rules do not name this cleaner"),
+                (file.unlink, "no rules file")):
+            with self.subTest(reason):
+                change()
+                self.database(f"DELETE FROM slots WHERE slot = '{slot(28)}'")
+                self.assertEqual(self.run_due(at(28)), {"slot": slot(28), "state": "blocked", "reason": reason})
+        self.assertEqual(len(self.calls), 1)
+        self.rules()
+        self.assertIsNone(self.run_due(at(28)))  # allowed again within the minute: the refused slot is not replayed
+        self.assertEqual(self.run_due(at(29))["state"], "noop")
+        self.assertEqual([when for _, when in self.calls], [slot(25), slot(29)])
+
+    def test_a04_report_with_a_budget_is_allowed(self):
+        self.rules(level="report", more="outputs = { issue = 1 }\n")
+        self.enroll()
+        self.assertEqual(self.run_due(at(28))["state"], "noop")
+
+    def test_a04_a_pause_blocks_one_pair_and_resuming_replays_nothing(self):
+        two = self.target("two")
+        self.enroll()
+        self.enroll(two)
+        routine.pause(self.state, self.repo, "docs-refs")
+        self.assertEqual(self.run_due(at(25))["reason"], "paused")
+        self.assertEqual(self.run_due(at(25), two)["state"], "noop")
+        self.assertTrue(self.status(at(25))["paused"])
+        routine.resume(self.state, self.repo, "docs-refs")
+        self.assertIsNone(self.run_due(at(25)))
+        self.assertIsNone(self.run_due(at(28, "18:05")))
+        self.assertEqual(self.run_due(at(29))["state"], "noop")
+        self.assertEqual(self.states(at(29)), {slot(25): "blocked", slot(28): "missed", slot(29): "noop"})
+        self.assertEqual([(pair[0], when) for pair, when in self.calls], [(str(two), slot(25)), (str(self.repo), slot(29))])
+
+
+class Unresolved(Base):
+    def test_a05_a_crash_holds_the_pair_until_a_resolution(self):
+        two = self.target("two")
+        self.enroll()
+        self.enroll(two)
+        self.crash()
+        self.assertIsNone(self.run_due(at(28)))
+        self.assertEqual(self.run_due(at(29))["reason"], "an earlier slot is unresolved")
+        self.assertEqual(self.run_due(at(29), two)["state"], "noop")
+        self.assertEqual(self.states(at(29))[slot(28)], "interrupted")
+        for unsafe in ("uncertain", "fine", ""):
+            with self.assertRaisesRegex(routine.Refused, "settles nothing"):
+                self.resolve(slot(28), unsafe)
+        self.resolve(slot(28), "created")
+        row = next(r for r in self.status(at(29))["slots"] if r["slot"] == slot(28))
+        self.assertEqual((row["state"], row["resolution"], row["hold"]), ("interrupted", "created", False))
+        self.assertEqual(self.run_due(at(30))["state"], "noop")
+
+    def test_a05_an_exception_or_an_unknown_answer_holds_the_pair(self):
+        for bad in (mock.Mock(side_effect=RuntimeError("lost")), lambda pair, when: "ok", lambda pair, when: None):
+            with self.subTest(bad):
+                self.enroll()
+                with self.assertRaises((RuntimeError, ValueError)):
+                    routine.run_due(self.state, self.repo, "docs-refs", at(28), bad)
+                self.assertEqual(self.states(at(28))[slot(28)], "interrupted")
+                self.assertEqual(self.run_due(at(29))["reason"], "an earlier slot is unresolved")
+                self.database("DELETE FROM slots")
+
+    def test_a05_uncertain_and_refused_answers_hold_and_a_failure_stays_visible(self):
+        self.enroll()
+        self.answer = "failed"
+        self.assertEqual(self.run_due(at(25))["state"], "failed")
+        with self.assertRaisesRegex(routine.Refused, "holds nothing"):
+            self.resolve(slot(25), "created")
+        self.answer = "blocked"
+        self.assertEqual(self.run_due(at(28))["state"], "blocked")  # a failed check did not hold the pair
+        self.assertEqual(self.run_due(at(29))["reason"], "an earlier slot is unresolved")
+        with self.assertRaisesRegex(routine.Refused, "only be acknowledged"):
+            self.resolve(slot(28), "created")
+        self.resolve(slot(28), "blocked")
+        self.answer = "uncertain"
+        self.assertEqual(self.run_due(at(30))["state"], "uncertain")
+        self.assertTrue(self.status(at(30))["held"])
+        self.resolve(slot(30), "reused")
+        self.assertEqual(self.states(at(30)), {slot(25): "failed", slot(28): "blocked", slot(29): "blocked",
+                                               slot(30): "uncertain"})
+        self.assertFalse(self.status(at(30))["held"])
+
+
+class Enrollment(Base):
+    def test_a06_a_schedule_in_the_rules_enrolls_nobody(self):
+        two = self.target("two")
+        self.enroll()
+        self.assertIsNone(self.run_due(at(28), two))
+        self.assertEqual(self.calls, [])
+        self.assertEqual([p["repo"] for p in routine.status(self.state, at(28))], [str(self.repo)])
+        with self.assertRaisesRegex(routine.Refused, "not enrolled"):
+            routine.resume(self.state, two, "docs-refs")
+
+    def test_a06_enrolling_needs_the_exact_authorized_schedule(self):
+        with self.assertRaisesRegex(routine.Refused, "not the enrolled one"):
+            self.enroll(schedule="0 19 * * 1-5")
+        self.rules(enabled="false")
+        with self.assertRaisesRegex(routine.Refused, "disabled"):
+            self.enroll()
+        self.assertFalse(self.state.exists())
+
+    def test_a06_a_new_schedule_replaces_the_old_and_enrolling_again_changes_nothing(self):
+        self.enroll()
+        self.enroll(clock=at(28))
+        self.assertEqual(self.states(at(28)), {slot(25): "missed", slot(28): "due"})
+        self.rules(schedule="0 19 * * 1-5")
+        self.enroll(schedule="0 19 * * 1-5", clock=at(28, "18:30"))
+        self.assertIsNone(self.run_due(at(29)))
+        self.assertEqual(self.run_due(at(29, "19:00"))["state"], "noop")
+        self.assertEqual(self.states(at(29, "19:00")), {slot(25): "missed", slot(28): "missed", slot(28, "19:00"): "missed",
+                                                        slot(29, "19:00"): "noop"})
+
+    def test_a06_state_stays_outside_the_target_whose_files_do_not_change(self):
+        inner = self.repo / "docs"
+        inner.mkdir()
+        self.rules(inner)
+        with self.assertRaisesRegex(routine.Refused, "not the root"):
+            routine.enroll(self.repo / "state", inner, "docs-refs", EXAMPLE, at(25))
+        (self.folder / "link").symlink_to(self.repo)
+        before = sorted(self.repo.rglob("*"))
+        for state in (self.repo, self.repo / "state", self.folder / "link" / "state"):
+            with self.assertRaisesRegex(routine.Refused, "outside"):
+                routine.enroll(state, self.repo, "docs-refs", EXAMPLE, at(25))
+        with mock.patch.object(socket, "socket", side_effect=AssertionError("network")):
+            self.enroll()
+            self.run_due(at(28))
+        self.assertEqual(sorted(self.repo.rglob("*")), before)
+        self.assertEqual(self.calls, [((str(self.repo), "docs-refs"), slot(28))])
+
+    def test_a06_nothing_is_dispatched_when_its_start_cannot_be_written(self):
+        self.enroll()
+        self.database("CREATE TRIGGER full BEFORE INSERT ON slots WHEN new.state = 'started'"
+                      " BEGIN SELECT RAISE(ABORT, 'disk'); END")
+        with self.assertRaisesRegex(sqlite3.Error, "disk"):
+            self.run_due(at(28))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.status(at(28))["last_expected"]["state"], "due")
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores the mode")
+    def test_a06_nothing_is_dispatched_from_a_read_only_state(self):
+        self.enroll()
+        self.state.chmod(0o500)
+        self.addCleanup(self.state.chmod, 0o700)
+        with self.assertRaises((sqlite3.Error, OSError)):
+            self.run_due(at(28))
+        self.assertEqual(self.calls, [])
+
+    def test_a06_an_answer_that_cannot_be_written_leaves_the_pair_held(self):
+        self.enroll()
+        self.database("CREATE TRIGGER full BEFORE UPDATE ON slots BEGIN SELECT RAISE(ABORT, 'disk'); END")
+        with self.assertRaisesRegex(sqlite3.Error, "disk"):
+            self.run_due(at(28))
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.states(at(28))[slot(28)], "interrupted")
+        self.assertEqual(self.run_due(at(29))["reason"], "an earlier slot is unresolved")
+
+
+if __name__ == "__main__":
+    unittest.main()
