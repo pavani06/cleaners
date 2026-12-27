@@ -69,7 +69,8 @@ def summarize(cleaner, repo, observations, judgments, minutes, attempts):
 
     Each argument after repo is a list of dicts with exactly these fields, besides cleaner and repo:
       observations  case: the owner's opaque id of one finding, the same at every sighting
-      judgments     case, ts (ISO 8601 with offset), false (True for a false finding); a later ts revises the case
+      judgments     case, ts (ISO 8601 with offset), false (True for a false finding); a later ts revises the case, and the
+                    last ten go by each case's latest ts
       minutes       id, kind (avoided, setup, triage, recovery or upkeep), minutes (None when unknown). A rerun repeats
                     the id. Setup counts once per pair. A kind with no record is unknown: a cost of zero is recorded as 0
       attempts      id (one per slot), level, version, disposition, evidence (as in the ledger)
@@ -94,9 +95,10 @@ def summarize(cleaner, repo, observations, judgments, minutes, attempts):
 
 
 def _findings(sighted, judged):
-    # A revision changes the verdict and keeps the case's place, so correcting an old case never pushes out a newer one.
+    # The latest judgment of a case gives its verdict and its place. Cases judged at one instant keep the input order.
     verdicts = {}
     for record in sorted(judged, key=lambda r: r["ts"]):
+        verdicts.pop(record["case"], None)  # a dict keeps the first place of a key that is only assigned again
         verdicts[record["case"]] = record["false"]
     last = list(verdicts.values())[-WINDOW:]
     goal = "insufficient" if len(last) < WINDOW else "met" if sum(last) <= MAX_FALSE else "missed"

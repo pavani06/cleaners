@@ -1,6 +1,7 @@
 import copy
 import json
 import pathlib
+import random
 import sys
 import unittest
 
@@ -66,11 +67,19 @@ class Findings(unittest.TestCase):
                 found = summary([seen("a")], judgments)["findings"]
                 self.assertEqual((found["pending"], found["judged"], found["false"]), (0, 1, 0))
 
-    def test_c01_a_revision_keeps_the_place_of_its_case(self):
-        # Eleven cases, the oldest revised last: it stays outside the last ten.
-        judgments = [judge(n) for n in range(11)] + [judge(30, True, "c0")]
-        found = summary([seen(f"c{n}") for n in range(11)], judgments)["findings"]
-        self.assertEqual((found["judged"], found["false"], found["last"]), (11, 1, {"judged": 10, "false": 0}))
+    def test_c01_a_revision_moves_its_case_to_the_time_of_the_revision(self):
+        # Eleven cases, c2 and c3 false, and the oldest revised to false last: it enters the last ten and c1 leaves.
+        observations = [seen(f"c{n}") for n in range(11)]
+        judgments = [judge(n, n in (2, 3)) for n in range(11)]
+        self.assertEqual(summary(observations, judgments)["findings"], {
+            "pending": 0, "judged": 11, "false": 2, "last": {"judged": 10, "false": 2}, "goal": "met"})
+        judgments.append(judge(30, True, "c0"))
+        shuffled = random.Random(12).sample(judgments, len(judgments))
+        for name, records in [("in order", judgments), ("reversed", judgments[::-1]), ("shuffled", shuffled),
+                              ("repeated", shuffled + judgments)]:
+            with self.subTest(name):
+                self.assertEqual(summary(observations, records)["findings"], {
+                    "pending": 0, "judged": 11, "false": 3, "last": {"judged": 10, "false": 3}, "goal": "missed"})
 
     def test_c01_contradictory_or_missing_identifiers_are_refused(self):
         no_case = {k: v for k, v in seen("a").items() if k != "case"}
