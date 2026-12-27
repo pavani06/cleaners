@@ -107,12 +107,13 @@ def _write(state, create=False):
 
 @contextlib.contextmanager
 def _read(state):
-    """The state at one moment, without a write in its folder."""
+    """The state at one moment. The state itself is never written."""
     with _locked(state, fcntl.LOCK_SH), contextlib.ExitStack() as opened:
         folder, mode = Path(state), "ro"
         if (folder / "routine.db-journal").exists():
-            # A writer died half way. SQLite reads only after undoing that write, so it does that in a copy.
-            folder, mode = opened.enter_context(tempfile.TemporaryDirectory()), "rw"
+            # A writer died half way. SQLite reads only after undoing that write, so it does that in a copy. The copy
+            # stays in the state folder, which enroll keeps outside every target; the system's temporary one may not be.
+            folder, mode = opened.enter_context(tempfile.TemporaryDirectory(prefix="copy-", dir=state)), "rw"
             for name in ("routine.db", "routine.db-journal"):
                 shutil.copyfile(Path(state) / name, Path(folder) / name)
         yield opened.enter_context(contextlib.closing(_connect(folder, mode)))
@@ -256,14 +257,17 @@ def run_due(state, repo, cleaner, clock, callback):
             # Locked before "started" is on disk and until the answer is, so started without the lock means interrupted.
             fcntl.flock(attempt.enter_context(open(_lock_file(state, pair), "ab")), fcntl.LOCK_EX)
             _record(db, pair, slot, "started", hold=1)
-        # Writing the start may take long, so permission and the clock are read after it, right before the callback.
+        # Writing the start may take long, so the enrollment, the rules and the clock are read after it, right before the
+        # callback.
         with _write(state) as db:
-            reason = ("paused" if _enrolled(db, pair["repo"], cleaner)["paused"]
-                      else _refusal(pair["repo"], cleaner, pair["schedule"]))
-            late = _now(clock).replace(second=0, microsecond=0).isoformat() != slot
-            if reason or late:
-                result = {"slot": slot, "state": "blocked" if reason else "missed",
-                          "reason": reason or "the minute ended before the start"}
+            pair = _enrolled(db, pair["repo"], cleaner)
+            reason = "paused" if pair["paused"] else _refusal(pair["repo"], cleaner, pair["schedule"])
+            result, now = {"slot": slot, "state": "blocked" if reason else "missed", "reason": reason}, _now(clock)
+            if not reason and now.replace(second=0, microsecond=0).isoformat() != slot:
+                result["reason"] = "the minute ended before the start"
+            elif not reason and slot not in _expected(pair["schedule"], pair["enrolled"], now):
+                result["reason"] = "the new schedule does not have this slot"
+            if result["reason"]:
                 db.execute("UPDATE slots SET state = ?, reason = ?, hold = 0 WHERE pair = ? AND slot = ?",
                            (result["state"], result["reason"], pair["id"], slot))
                 return result

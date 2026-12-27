@@ -1,4 +1,5 @@
 import contextlib
+import fcntl
 import io
 import multiprocessing
 import os
@@ -55,6 +56,26 @@ def die_writing(state, _):
         db.execute("UPDATE pairs SET paused = 1")
         db.executemany("INSERT INTO slots (pair, slot, state) VALUES (1, ?, 'noop')", [(n,) for n in range(2000)])
         os.kill(os.getpid(), signal.SIGKILL)
+
+
+def die_copying(state, temp):
+    """Die in a status, after its first copied file, with the system's temporary folder in a target."""
+    copy = shutil.copyfile
+
+    def copy_and_die(*args):
+        copy(*args)
+        os.kill(os.getpid(), signal.SIGKILL)
+
+    os.environ["TMPDIR"] = str(temp)
+    with mock.patch.object(shutil, "copyfile", copy_and_die):
+        routine.status(state, at(28))
+
+
+def occupy(state, entered, leave):
+    with open(state / "routine.lock", "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        entered.set()
+        leave.wait(30)
 
 
 def die_enrolling(state, repo):
@@ -198,6 +219,24 @@ class Once(Base):
         self.run_due(at(29))
         self.assertIsNone(self.run_due(at(28)))
         self.assertEqual([when for _, when in self.calls], [slot(28), slot(29)])
+
+    def test_a02_nothing_starts_while_another_process_keeps_the_state(self):
+        self.enroll()
+        entered, leave = self.spawn.Event(), self.spawn.Event()
+        process = self.process(occupy, self.state, entered, leave)
+        self.assertTrue(entered.wait(30))
+        refused = None
+        with mock.patch.object(routine, "WAIT", 0):
+            try:
+                self.run_due(at(28))
+            except routine.Refused as error:
+                refused = str(error)
+        self.assertEqual(self.calls, [])
+        self.assertIn("stayed busy", refused)
+        leave.set()
+        process.join(30)
+        self.assertEqual(self.run_due(at(28))["state"], "noop")
+        self.assertEqual(len(self.calls), 1)
 
     def test_a02_a_running_pair_leaves_another_free_and_cannot_be_resolved(self):
         two = self.target("two")
@@ -423,6 +462,37 @@ class Authorization(Base):
             self.assertEqual(self.run_due(at(28)), {"slot": slot(28), "state": "blocked", "reason": "paused"})
         self.assertEqual(self.calls, [])
 
+    def test_a04_a_new_enrollment_right_after_the_start_was_recorded_decides(self):
+        later, daily = "0 19 * * 1-5", "0 18 * * *"
+        for number, (new, current, state, reason, calls) in enumerate((
+                (later, EXAMPLE, "blocked", "the schedule in the rules is not the enrolled one", 0),
+                (later, later, "missed", "the new schedule does not have this slot", 0),
+                (daily, EXAMPLE, "blocked", "the schedule in the rules is not the enrolled one", 0),
+                (daily, daily, "noop", "", 1))):
+            with self.subTest(new=new, rules=current):
+                self.state = self.folder / f"state-{number}"
+                self.calls.clear()
+                self.rules()
+                self.enroll()
+                write, writes = routine._write, []
+
+                def enroll_before_the_second(*args, **more):
+                    writes.append(args)
+                    if len(writes) == 2:
+                        self.rules(schedule=new)
+                        self.enroll(schedule=new, clock=at(28))
+                        self.rules(schedule=current)
+                    return write(*args, **more)
+
+                with mock.patch.object(routine, "_write", enroll_before_the_second):
+                    result = self.run_due(at(28))
+                self.assertEqual(len(self.calls), calls)
+                self.assertEqual(result, {"slot": slot(28), "state": state, "reason": reason})
+                self.assertEqual(self.states(at(28)), {slot(25): "missed", slot(28): state})
+                self.assertFalse(self.status(at(28))["held"])
+                self.assertIsNone(self.run_due(at(28)))
+                self.assertEqual(len(self.calls), calls)
+
     def test_a04_report_with_a_budget_is_allowed(self):
         self.rules(level="report", more="outputs = { issue = 1 }\n")
         self.enroll()
@@ -561,6 +631,25 @@ class Enrollment(Base):
             self.run_due(at(28))
         self.assertEqual(sorted(self.repo.rglob("*")), before)
         self.assertEqual(self.calls, [((str(self.repo), "docs-refs"), slot(28))])
+
+    def test_a06_a_status_after_a_killed_write_puts_nothing_in_a_target(self):
+        def target():
+            return {path: path.stat().st_mtime_ns for path in (self.repo, *self.repo.rglob("*"))}
+
+        self.enroll()
+        self.run_due(at(25))
+        expected = routine.status(self.state, at(28))
+        self.crash(die_writing)
+        source = {name: (self.state / name).read_bytes() for name in ("routine.db", "routine.db-journal")}
+        before = target()
+        process = self.process(die_copying, self.state, self.repo)
+        process.join(30)
+        self.assertEqual(process.exitcode, -signal.SIGKILL)
+        self.assertEqual(target(), before)
+        with mock.patch.object(tempfile, "tempdir", str(self.repo)):
+            self.assertEqual(routine.status(self.state, at(28)), expected)
+        self.assertEqual(target(), before)
+        self.assertEqual({name: (self.state / name).read_bytes() for name in source}, source)
 
     def test_a06_nothing_is_dispatched_when_its_start_cannot_be_written(self):
         self.enroll()
