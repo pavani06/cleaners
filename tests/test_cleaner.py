@@ -405,7 +405,11 @@ class Run(Base):
         self.rules(level="report")
         code, out = self.call("run", self.repo)
         self.assertEqual(code, 1)
-        self.assertIn("runs only the level shadow", out)
+        self.assertIn("outputs.issue", out)
+        self.rules(level="propose")
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 1)
+        self.assertIn("propose", out)
         self.rules(level="boss")
         self.assertIn("is invalid", self.call("run", self.repo)[1])
         self.assertEqual(self.ledger(), [])
@@ -414,6 +418,171 @@ class Run(Base):
         self.rules(name="missing")
         self.assertEqual(self.call("run", self.repo)[0], 1)
         self.assertEqual(self.ledger()[0]["outcome"], "failed")
+
+
+class Report(Base):
+    def setUp(self):
+        super().setUp()
+        self.git("remote", "add", "origin", "git@github.com:team/project.git")
+        rules = RULES.format(name="look", level="report", never='[".env*"]')
+        self.add({".cleaners.toml": rules + "outputs = { issue = 1 }\n", ".env": "private", "README.md": "published"})
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "rules")
+        self.head = self.git("rev-parse", "HEAD").strip()
+        auth = mock.patch.dict(os.environ, GH_TOKEN="test-token", GITHUB_TOKEN="")
+        auth.start()
+        self.addCleanup(auth.stop)
+        patch = mock.patch("http.client.HTTPSConnection")
+        self.connect = patch.start()
+        self.addCleanup(patch.stop)
+        self.http = self.connect.return_value
+
+    def findings(self):
+        self.make("look", PASSES + "print('README.md:2: missing')\nprint('``` @someone')")
+
+    def replies(self, *replies):
+        responses = []
+        for status, data in [(200, [{"sha": self.head}]), *replies]:
+            response = mock.Mock(status=status)
+            response.read.return_value = json.dumps(data).encode()
+            responses.append(response)
+        self.http.getresponse.side_effect = responses
+
+    def test_report_groups_findings_on_origin_and_reuses_the_open_issue(self):
+        self.findings()
+        before = self.git("status", "--porcelain", "--ignored")
+        self.replies((200, []), (201, {"number": 7}))
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 0, out)
+        self.assertIn("https://github.com/team/project/issues/7", out)
+        self.assertEqual(self.connect.call_args.args[0], "api.github.com")
+        check, get, post = self.http.request.call_args_list
+        self.assertEqual(check.args, ("GET", "/repos/team/project/commits?per_page=1"))
+        self.assertEqual(post.kwargs["headers"]["Authorization"], "Bearer test-token")
+        self.assertEqual(get.args[0], "GET")
+        self.assertIn("state=open", get.args[1])
+        self.assertEqual(post.args[:2], ("POST", "/repos/team/project/issues"))
+        body = json.loads(post.kwargs["body"] if "body" in post.kwargs else post.args[2])
+        self.assertEqual(set(body), {"title", "body"})
+        self.assertIn("look", body["title"])
+        self.assertIn("    README.md:2: missing", body["body"])
+        self.assertIn("    ``` @someone", body["body"])
+        self.assertNotIn("test-token", str(body) + out)
+        self.assertEqual(self.git("status", "--porcelain", "--ignored"), before)
+        entry, = self.ledger()
+        self.assertEqual((entry["level"], entry["outcome"]), ("report", "reported"))
+        self.assertNotIn("README.md", str(entry))
+        self.assertNotIn("issues/7", str(entry))
+        self.assertEqual(len(list(cleaner.RUNS.glob("*.txt"))), 1)
+
+        self.http.request.reset_mock()
+        issue = dict(body, number=7)
+        self.replies((200, [dict(issue, number=8, pull_request={})] * 100), (200, [issue]))
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 0, out)
+        self.assertIn("https://github.com/team/project/issues/7", out)
+        _, first, second = self.http.request.call_args_list
+        self.assertEqual([first.args[0], second.args[0]], ["GET", "GET"])
+        self.assertIn("page=2", second.args[1])
+        self.assertEqual(len(self.ledger()), 2)
+
+    def test_no_network_for_clean_failed_disabled_or_shadow(self):
+        self.make("look", PASSES + "assert 'GH_TOKEN' not in os.environ and not os.path.exists('.env')")
+        self.assertEqual(self.call("run", self.repo)[0], 0)
+        (cleaner.CLEANERS / "look" / "detect.py").write_text(PASSES + "raise SystemExit(1)")
+        self.assertEqual(self.call("run", self.repo)[0], 1)
+        self.add({".cleaners.toml": '[privacy]\nproviders=["codex"]\n[cleaners.look]\nenabled=false\nlevel="report"\n'})
+        self.assertEqual(self.call("run", self.repo)[0], 0)
+        self.rules()
+        (cleaner.CLEANERS / "look" / "detect.py").write_text(PASSES + "print('found')")
+        self.assertEqual(self.call("run", self.repo)[0], 0)
+        self.assertEqual([(r["level"], r["outcome"]) for r in self.ledger()],
+                         [("report", "noop"), ("report", "failed"), ("shadow", "reported")])
+        self.connect.assert_not_called()
+
+    def test_report_only_publishes_from_the_default_branch(self):
+        self.make("look", PASSES + "print(open('README.md').read())")
+        self.add({"README.md": "private draft"})
+        self.replies((200, []), (201, {"number": 2}))
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 0, out)
+        payload = self.http.request.call_args.kwargs["body"]
+        self.assertIn(b"published", payload)
+        self.assertNotIn(b"private draft", payload)
+
+        self.http.request.reset_mock()
+        self.head = "0" * 40
+        self.replies()
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.ledger()[-1]["outcome"], "blocked")
+        self.assertEqual(self.http.request.call_count, 1)
+        self.assertEqual(self.http.request.call_args.args[0], "GET")
+
+        self.connect.reset_mock()
+        self.add({".cleaners.toml": RULES.format(name="look", level="report", never="[]") + "outputs={issue=1}"})
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 1, out)
+        self.assertIn("committed", out)
+        self.connect.assert_not_called()
+
+    def test_issue_limit_is_explicit(self):
+        self.findings()
+        for outputs in ("", "outputs = { issue = 0 }", "outputs = { comment = 1 }"):
+            with self.subTest(outputs):
+                self.add({".cleaners.toml": RULES.format(name="look", level="report", never="[]") + outputs})
+                code, out = self.call("run", self.repo)
+                self.assertEqual(code, 1, out)
+                self.assertIn("outputs.issue", out)
+        self.connect.assert_not_called()
+        self.assertEqual(self.ledger(), [])
+
+    def test_report_never_guesses_a_destination(self):
+        self.findings()
+        for url in ("../local", "https://github.com.example.org/org/r", "https://github.com/org/sub/r",
+                    "https://github.com/../r", "https://github.com/org/.."):
+            with self.subTest(url):
+                self.git("remote", "set-url", "origin", url)
+                code, out = self.call("run", self.repo)
+                self.assertEqual(code, 1, out)
+                self.assertEqual(self.ledger()[-1]["outcome"], "blocked")
+        self.connect.assert_not_called()
+
+    def test_report_never_claims_delivery_on_api_failure(self):
+        self.findings()
+        for responses in ([(403, {"message": "private detail"})], [(301, {})], [(200, {})], [(200, [{}])],
+                          [(200, []), (500, {"message": "private detail"})], [(200, []), (201, {})]):
+            with self.subTest(responses):
+                self.replies(*responses)
+                self.http.request.reset_mock()
+                code, out = self.call("run", self.repo)
+                self.assertEqual(code, 1, out)
+                self.assertNotIn("private detail", out)
+                self.assertNotIn("test-token", out)
+                self.assertEqual(self.ledger()[-1]["outcome"], "failed")
+                self.assertEqual(self.http.request.call_count, 3 if responses[0] == (200, []) else 2)
+        self.connect.side_effect = TimeoutError("test-token")
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("test-token", out)
+        self.assertEqual(self.ledger()[-1]["outcome"], "failed")
+
+    def test_too_large_for_one_issue_stays_local(self):
+        self.make("look", PASSES + "print('x' * 65537)")
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 1)
+        self.assertIn("limit", out)
+        self.assertEqual(self.ledger()[0]["outcome"], "blocked")
+        self.connect.assert_not_called()
+
+    def test_missing_token_keeps_findings_local(self):
+        self.findings()
+        with mock.patch.dict(os.environ, GH_TOKEN="", GITHUB_TOKEN=""):
+            code, out = self.call("run", self.repo)
+        self.assertEqual(code, 1, out)
+        self.assertIn("TOKEN", out)
+        self.assertEqual(self.ledger()[0]["outcome"], "blocked")
+        self.assertIn("README.md:2", next(cleaner.RUNS.glob("*.txt")).read_text())
+        self.connect.assert_not_called()
 
 
 class Shipped(unittest.TestCase):

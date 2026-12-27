@@ -3,12 +3,14 @@
 
     python3 cleaner.py new <id>        start a cleaner in cleaners/<id>/
     python3 cleaner.py test [<id>]     run the planted cases of one cleaner, or of all
-    python3 cleaner.py run <repo>      run the cleaners a repo's .cleaners.toml enables, in shadow
+    python3 cleaner.py run <repo>      run the cleaners a repo's .cleaners.toml enables, in shadow or report
 
-A shadow run writes nothing in the target repo: its notes and its ledger line go to runs/ here.
+A run writes nothing in the target repo's folder: its notes and its ledger line go to runs/ here. In report, what it finds
+also goes to one issue in the target's github.com repo, with the token in GH_TOKEN or GITHUB_TOKEN.
 Exit 0 when everything ran, 1 when something failed or was refused, 2 on wrong usage.
 """
 import contextlib
+import http.client
 import json
 import os
 import re
@@ -29,6 +31,8 @@ import validate  # noqa: E402
 CLEANERS = ROOT / "cleaners"
 RUNS = ROOT / "runs"
 TIMEOUT = 300  # seconds one detector may take
+API_TIMEOUT = 30  # seconds GitHub may stay silent
+ISSUE_LIMIT = 65536  # local cap on characters in one report
 
 CARD = '''# What this cleaner looks for, in one sentence.
 problem = ""
@@ -62,11 +66,19 @@ class Refused(Exception):
     """Something the person must fix before a cleaner can run."""
 
 
-def git(repo, *args):
+class Undelivered(Refused):
+    """GitHub did not confirm that the issue exists."""
+
+
+def git_env():
     # A GIT_* setting of the person's shell can point git at another repo; optional locks would write in the target's .git.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | {"GIT_OPTIONAL_LOCKS": "0"}
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | {
+        "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
+
+
+def git(repo, *args):
     done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8",
-                          errors="surrogateescape", env=env)
+                          errors="surrogateescape", env=git_env())
     if done.returncode:
         raise Refused(done.stderr.strip() or f"git ended with {done.returncode}")
     return done.stdout
@@ -199,6 +211,42 @@ def copy_readable(repo, paths, hidden, folder):
         raise Refused("the repo has no tracked file it may read")
 
 
+def copy_commit(repo, commit, hidden, folder):
+    """Report only committed bytes. Local edits and symlinks must never turn into an issue."""
+    paths = []
+    blobs = []
+    for item in git(repo, "ls-tree", "-rz", commit).split("\0"):
+        if not item:
+            continue
+        info, path = item.split("\t", 1)
+        mode, _, oid = info.split()
+        if path == ".cleaners.toml" and mode not in ("100644", "100755"):
+            raise Refused("report needs a regular .cleaners.toml file")
+        if path.startswith("/") or ".." in path.split("/"):
+            raise Refused("a committed path leaves the copy")
+        paths.append(path)
+        if mode in ("100644", "100755") and not hidden(path):
+            blobs.append((path, oid))
+    if not blobs:
+        raise Refused("the repo has no tracked file it may read")
+    with subprocess.Popen(["git", "-C", str(repo), "cat-file", "--batch"], env=git_env(),
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as batch:
+        for path, oid in blobs:
+            batch.stdin.write((oid + "\n").encode())
+            batch.stdin.flush()
+            header = batch.stdout.readline().split()
+            if len(header) != 3 or header[1] != b"blob":
+                raise Refused("git could not read a committed file")
+            dest = Path(folder, path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(batch.stdout.read(int(header[2])))
+            if batch.stdout.read(1) != b"\n":
+                raise Refused("git returned an incomplete file")
+    if batch.returncode:
+        raise Refused("git could not finish reading committed files")
+    return paths
+
+
 def repo_name(repo):
     """host/owner/name from the remote, so repos of one name on two hosts differ; else local/ and the folder's name."""
     try:
@@ -230,41 +278,123 @@ def is_evidence(name, repo, commit):
             and len(git(ROOT, "ls-files", "--", *files).splitlines()) == len(files))
 
 
-def shadow(name, repo, hidden):
-    """Run one cleaner in shadow and record the run. True when it could check."""
+def github(method, path, token, payload=None):
+    """The JSON GitHub answers. Raises Undelivered, without the answer's text, on any status but success."""
+    headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}", "User-Agent": "cleaners",
+               "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json"}
+    try:
+        # http.client follows no redirect, so the token goes to this host alone.
+        with contextlib.closing(http.client.HTTPSConnection("api.github.com", timeout=API_TIMEOUT)) as connection:
+            connection.request(method, path, body=json.dumps(payload).encode() if payload else None, headers=headers)
+            response = connection.getresponse()
+            if response.status != (201 if method == "POST" else 200):
+                raise Undelivered(f"GitHub answered {method} with status {response.status}")
+            return json.loads(response.read())
+    except (OSError, http.client.HTTPException, ValueError, RecursionError) as error:
+        unsure = "; the issue may exist, and the next run looks for it" if method == "POST" else ""
+        raise Undelivered(f"no usable answer from GitHub to {method} ({type(error).__name__}){unsure}") from None
+
+
+def issue_number(issue):
+    number = issue.get("number") if isinstance(issue, dict) else None
+    if type(number) is not int or number < 1:
+        raise Undelivered("GitHub answered with an issue that has no number; if it was just opened, the next run looks for it")
+    return number
+
+
+def open_issue(name, target, found, commit):
+    """(URL, True when new) of the one open issue in target that holds found. Raises Refused when there is none."""
+    slug = re.fullmatch(r"github\.com/([A-Za-z0-9][A-Za-z0-9_-]{0,38}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100})", target)
+    if not slug:
+        raise Refused("the repo's origin is not a github.com repository, so nothing was sent")
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    if not re.fullmatch(r"[!-~]+", token):  # http.client would print a malformed one in its error
+        raise Refused("set GH_TOKEN or GITHUB_TOKEN to a token that may write issues; nothing was sent")
+    # In indented code no Markdown, mention or link works. Invisible characters are written as escapes.
+    lines = ["    " + "".join(c if c.isprintable() else ascii(c)[1:-1] for c in item) for item in sorted(found)]
+    title = f"Cleaner {name}: findings"
+    body = f"The cleaner `{name}` found {len(found)}:\n\n" + "\n".join(lines)
+    if len(body) > ISSUE_LIMIT:
+        raise Refused(f"the findings take {len(body)} characters and the limit is {ISSUE_LIMIT}; nothing was sent")
+    # Without a ref the list starts at the default branch. A local branch cannot grant itself permission.
+    latest = github("GET", f"/repos/{slug[1]}/commits?per_page=1", token)
+    if not isinstance(latest, list) or not latest or not isinstance(latest[0], dict) or not latest[0].get("sha"):
+        raise Undelivered("GitHub did not identify the default branch tip")
+    if latest[0]["sha"] != commit:
+        raise Refused("check out the current default branch of the target before reporting")
+    path, page = f"/repos/{slug[1]}/issues", 1
+    while True:
+        issues = github("GET", f"{path}?state=open&per_page=100&page={page}", token)
+        if not isinstance(issues, list) or not all(
+                isinstance(issue, dict) and isinstance(issue.get("title"), str) and "body" in issue for issue in issues):
+            raise Undelivered("GitHub's list of issues is malformed; nothing was sent")
+        for issue in issues:
+            number = issue_number(issue)
+            # GitHub's web editor saves CRLF line ends.
+            if ("pull_request" not in issue and issue.get("title") == title
+                    and str(issue.get("body")).replace("\r\n", "\n").strip() == body.strip()):
+                return f"https://github.com/{slug[1]}/issues/{number}", False
+        if len(issues) < 100:
+            break
+        page += 1
+    number = issue_number(github("POST", path, token, {"title": title, "body": body}))
+    return f"https://github.com/{slug[1]}/issues/{number}", True
+
+
+def run_one(name, repo, hidden, level, rules):
+    """Run one cleaner in shadow or report and record the run. True when it could check and, in report, tell."""
     problem, found = None, []
     try:
         if wrong := [case for case, expected, found in run_cases(name) if found != expected]:
             raise Refused(f"it fails its own cases ({', '.join(wrong)}); see: python3 cleaner.py test {name}")
         # shortcut: copies every readable file on each run; hand over a git worktree if a repo is too big for that.
         with tempfile.TemporaryDirectory() as folder:
-            paths = [p for p in git(repo, "ls-files", "-z").split("\0") if p]
+            if level == "report":
+                revision = git(repo, "rev-parse", "HEAD").strip()
+                if git(repo, "show", f"{revision}:.cleaners.toml") != rules or (repo / ".cleaners.toml").is_symlink():
+                    raise Refused("report needs the committed .cleaners.toml")
+                paths = copy_commit(repo, revision, hidden, folder)
+            else:
+                paths = [p for p in git(repo, "ls-files", "-z").split("\0") if p]
             if broken := [p for p in paths if p.splitlines() != [p]]:
                 raise Refused(f"a tracked file has a line break in its name, so its path cannot be listed: {ascii(broken[0])}")
-            copy_readable(repo, paths, hidden, folder)
+            if level == "shadow":
+                copy_readable(repo, paths, hidden, folder)
             found = detect(name, folder, paths)
     except (Refused, OSError) as error:
         problem = str(error)
     now, target, commit = datetime.now().astimezone(), repo_name(repo), version()
-    entry = {"ts": now.isoformat(timespec="seconds"), "cleaner": name, "repo": target, "version": commit, "level": "shadow",
+    entry = {"ts": now.isoformat(timespec="seconds"), "cleaner": name, "repo": target, "version": commit, "level": level,
              "outcome": "failed" if problem else "reported" if found else "noop", "cost_usd": 0,
              "evidence": is_evidence(name, target, commit)}
-    line = json.dumps(entry)
-    if errors := validate.check_ledger(line):
+    # Check the metadata before any publication, then validate the final outcome before appending it.
+    if errors := validate.check_ledger(json.dumps(entry)):
         raise Refused(f"the ledger line is invalid: {errors}")
     RUNS.mkdir(exist_ok=True)
     if found:
         # Only owner and name: a whole address can make a file name the disk refuses.
         notes = RUNS / f"{now:%Y%m%dT%H%M%S%f}-{'-'.join(target.split('/')[-2:])}-{name}.txt"
         notes.write_text("\n".join(found) + "\n", encoding="utf-8", errors="surrogateescape")
-        print(f"{name}: would report {len(found)}, noted in {notes}")
+        print(f"{name}: {'would report' if level == 'shadow' else 'found'} {len(found)}, noted in {notes}")
         for item in found:
             print("  " + item.encode("utf-8", "replace").decode("utf-8"))
+        if level == "report":
+            try:
+                url, is_new = open_issue(name, target, found, revision)
+                print(f"{name}: {'opened' if is_new else 'already reported in'} {url}")
+            except Refused as error:
+                problem, entry["outcome"] = str(error), "failed" if isinstance(error, Undelivered) else "blocked"
+                print(f"{name}: {entry['outcome'].upper()}, {problem}")
+            entry["ts"] = datetime.now().astimezone().isoformat(timespec="seconds")
     else:
         print(f"{name}: {'FAILED, ' + problem if problem else 'nothing to do'}")
     if not entry["evidence"]:
-        print(f"{name}: a test run, no evidence for a higher level: that takes a committed cleaner, with nothing changed or "
+        prefix = "a test run, " if level == "shadow" else ""
+        print(f"{name}: {prefix}no evidence for a higher level: that takes a committed cleaner, with nothing changed or "
               "new in this folder, and a repo with a remote address")
+    line = json.dumps(entry)
+    if errors := validate.check_ledger(line):
+        raise Refused(f"the ledger line is invalid: {errors}")
     with open(RUNS / "ledger.jsonl", "a", encoding="utf-8") as handle:
         handle.write(line + "\n")
     return not problem
@@ -286,7 +416,8 @@ def run(target):
         raise Refused(f"keep this tool outside {repo}: a run writes its notes beside the tool")
     refuse_temp_inside(repo)
     try:
-        rules = tomllib.loads((repo / ".cleaners.toml").read_text(encoding="utf-8"))
+        source = (repo / ".cleaners.toml").read_text(encoding="utf-8")
+        rules = tomllib.loads(source)
     except FileNotFoundError:
         raise Refused(f"{repo} has no .cleaners.toml, so no cleaner may run there") from None
     except ValueError as error:
@@ -294,16 +425,20 @@ def run(target):
     if errors := validate.check_rules(rules):
         raise Refused(".cleaners.toml is invalid:\n  " + "\n  ".join(errors))
     hidden = never_read_filter(rules["privacy"].get("never_read", []))
-    enabled = {name: c["level"] for name, c in rules.get("cleaners", {}).items() if c["enabled"]}
+    enabled = {name: c for name, c in rules.get("cleaners", {}).items() if c["enabled"]}
     if not enabled:
         print("No cleaner is enabled in .cleaners.toml.")
     ok = True
-    for name, level in enabled.items():
-        if level != "shadow":
-            print(f"{name}: REFUSED, this version runs only the level shadow, not {level}")
+    for name, rule in enabled.items():
+        level = rule["level"]
+        if level not in ("shadow", "report"):
+            print(f"{name}: REFUSED, this version runs only the levels shadow and report, not {level}")
+            ok = False
+        elif level == "report" and not rule.get("outputs", {}).get("issue"):
+            print(f"{name}: REFUSED, the level report needs outputs.issue of 1 or more in .cleaners.toml")
             ok = False
         else:
-            ok &= shadow(name, repo, hidden)
+            ok &= run_one(name, repo, hidden, level, source)
     return ok
 
 

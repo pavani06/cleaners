@@ -1,6 +1,6 @@
 # AGENTS.md: cleaners
 
-Automatic repository maintenance by agents: each cleaner does one kind of upkeep in its user's repos and earns autonomy per competence and per repo. Today `cleaner.py` makes, tests and runs script-only cleaners, at the level `shadow` alone: a run reads a target repo and writes nothing in it. The detector works in a temporary copy, deleted at the end, and the notes and the ledger line go to the git-ignored `runs/` here. `cleaners/docs-refs/` is the first one. The repo also holds the formats ([schema/README.md](schema/README.md)) with their validator.
+Automatic repository maintenance by agents: each cleaner does one kind of upkeep in its user's repos and earns autonomy per competence and per repo. Today `cleaner.py` makes, tests and runs script-only cleaners, at two levels. `shadow` keeps findings local. With an issue allowance, `report` can open one GitHub issue per cleaner and run on the target’s default branch. Neither edits the target checkout. The detector works in a temporary copy, deleted at the end, and the notes and the ledger line go to the git-ignored `runs/` here. `cleaners/docs-refs/` is the first one. The repo also holds the formats ([schema/README.md](schema/README.md)) with their validator.
 
 - Default branch: `main` · Stack: Python 3.11+ standard library only · Maintainer: @pavani06 · Docs start at: [README.md](README.md)
 

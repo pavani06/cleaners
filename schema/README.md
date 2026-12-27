@@ -21,7 +21,7 @@ A target repo opts in with `.cleaners.toml` at its root: which cleaners run ther
 
 A level belongs to one cleaner in one repo. It changes only by a PR to that repo's rules file, which the owner merges.
 
-A cleaner that tries something the rules do not allow is suspended at once, without waiting for the owner. It runs again only after the owner merges a PR to the rules file that sets a lower level; one already in `shadow` comes back in `shadow`. Nothing suspends a cleaner yet: today only `shadow` runs, and it writes nothing in the repo.
+A cleaner that tries something the rules do not allow is suspended at once, without waiting for the owner. It runs again only after the owner merges a PR to the rules file that sets a lower level; one already in `shadow` comes back in `shadow`. Automatic suspension is not implemented yet. The runner supports `shadow` and the issue option of `report`. The latter requires a positive `outputs.issue` and opens at most one issue per cleaner per run. See the [setup and publication checks](../README.md#report-findings-on-github).
 
 | Level | The cleaner | Outputs the validator allows |
 |---|---|---|
