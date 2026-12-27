@@ -31,3 +31,17 @@ expected = []
 """
 "docs/guide.md" = "[back](../README.md)"
 "docs/my file.md" = "Nothing."
+
+[cases.local_lines]
+expected = [
+  "README.md:3: link to '/docs/missing.md' names no tracked file",
+  "README.md:4: link to '/home/guide/old.md' names no tracked file",
+  "README.md:5: link to 'home/user/log.md:1' names no tracked file",
+]
+[cases.local_lines.files]
+"README.md" = """
+[local log](/home/user/project/log.md:1)
+[another line](</home/user/project notes/log.md:336>)
+[root](/docs/missing.md)
+[no line](/home/guide/old.md)
+[relative](home/user/log.md:1)"""
