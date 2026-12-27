@@ -104,6 +104,15 @@ Example: a cleaner that finds forgotten `FIXME` notes.
 
 This prevents accidents, but it is not a cage: a detector is an ordinary program, with the same access to the computer that you have. Read the code of someone else's cleaner before you run it.
 
+## What we expect from it
+
+Goals, not a description of what works today.
+
+1. **Less work for the owner.** Maintenance problems show up without the owner looking for them, and looking after the cleaners takes less time than they save. How to measure this is still open.
+2. **Findings you can trust.** Of every 10 findings the owner judges, at most 2 are false. The number is a starting point, not a validated threshold.
+3. **No harm.** No cleaner goes beyond what the repository allows. One that tries drops a level.
+4. **Autonomy with proof.** A cleaner moves up a level only on its own record and with the owner's approval.
+
 ## Working on this project
 
 - Formats of `.cleaners.toml` and of the ledger, and the autonomy levels: [schema/README.md](schema/README.md)

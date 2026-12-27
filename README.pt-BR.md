@@ -104,6 +104,15 @@ Exemplo: um cleaner que acha anotações `FIXME` esquecidas.
 
 Isso evita acidentes, mas não é uma prisão: um detector é um programa comum, com o mesmo acesso que você tem ao computador. Leia o código de um cleaner de outra pessoa antes de rodá-lo.
 
+## O que esperamos dele
+
+São objetivos, não a descrição do que já funciona.
+
+1. **Menos trabalho para o dono.** Os problemas de manutenção aparecem sem o dono procurar, e cuidar dos cleaners toma menos tempo do que eles poupam. Como medir isso ainda está em aberto.
+2. **Achados confiáveis.** De cada 10 achados que o dono julga, no máximo 2 são falsos. O número é um ponto de partida, não um limite validado.
+3. **Nenhum dano.** Nenhum cleaner sai do que o repositório permite. Se tentar, desce de nível.
+4. **Autonomia com prova.** Um cleaner só sobe de nível com o próprio histórico e com a aprovação do dono.
+
 ## Para quem vai mexer neste projeto
 
 - Formatos do `.cleaners.toml` e do registro, e os níveis de autonomia: [schema/README.md](schema/README.md)
