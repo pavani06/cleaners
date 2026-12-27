@@ -615,6 +615,86 @@ class Report(Base):
         self.assertIn("page=2", second.args[1])
         self.assertEqual(len(self.ledger()), 2)
 
+    def configure_report(self, metadata, outputs="issue = 1, label = 1"):
+        rules = RULES.format(name="look", level="report", never='[".env*"]')
+        self.add({".cleaners.toml": rules + f"outputs = {{ {outputs} }}\n" + metadata})
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "metadata")
+        self.head = self.git("rev-parse", "HEAD").strip()
+        self.findings()
+
+    def test_issue_note_and_one_existing_label_on_creation_only(self):
+        self.configure_report('issue_note = """Maintenance\nDone when: links work."""\nissue_label = "maintenance"')
+        label = {"name": "maintenance"}
+        self.replies((200, []), (200, {"permissions": {"push": True}}), (200, label),
+                     (201, {"number": 7, "labels": [label]}))
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 0, out)
+        _, _, repo, lookup, post = self.http.request.call_args_list
+        self.assertEqual(repo.args, ("GET", "/repos/team/project"))
+        self.assertEqual(lookup.args, ("GET", "/repos/team/project/labels/maintenance"))
+        self.assertEqual(post.args, ("POST", "/repos/team/project/issues"))
+        payload = json.loads(post.kwargs["body"])
+        self.assertEqual(payload["labels"], ["maintenance"])
+        self.assertTrue(payload["body"].startswith("Maintenance\nDone when: links work.\n\n"))
+        self.assertIn("    README.md:2: missing", payload["body"])
+        self.assertEqual(self.ledger()[0]["outcome"], "reported")
+        self.assertNotIn("Maintenance", str(self.ledger()))
+        issue = dict(payload, number=7, labels=[label], body=payload["body"].replace("\n", "\r\n"))
+        for existing, expected in [(issue, 0), (dict(issue, labels=[]), 1),
+                                   (dict(issue, body=issue["body"].split("\r\n\r\n", 1)[1]), 1),
+                                   (dict(issue, body=issue["body"].replace("Maintenance", "Old note")), 1)]:
+            with self.subTest(existing):
+                self.http.request.reset_mock()
+                self.replies((200, [existing]))
+                code, out = self.call("run", self.repo)
+                self.assertEqual(code, expected, out)
+                self.assertIn("issues/7", out)
+                self.assertEqual([c.args[0] for c in self.http.request.call_args_list], ["GET", "GET"])
+
+    def test_label_requires_permission_and_an_existing_name_and_confirmation(self):
+        self.configure_report('issue_label = "maintenance"')
+        allowed = (200, {"permissions": {"push": True}})
+        label = (200, {"name": "maintenance"})
+        for replies in [[(200, {"permissions": {"push": False}})], [(200, {})],
+                        [allowed, (404, {})], [allowed, (200, {"name": "other"})],
+                        [allowed, label, (201, {"number": 7, "labels": []})]]:
+            with self.subTest(replies):
+                self.http.request.reset_mock()
+                self.replies((200, []), *replies)
+                code, out = self.call("run", self.repo)
+                self.assertEqual(code, 1, out)
+                methods = [c.args[0] for c in self.http.request.call_args_list]
+                if replies[-1][0] == 201:
+                    self.assertEqual(methods, ["GET"] * 4 + ["POST"])
+                    self.assertIn("issues/7", out)
+                    self.assertEqual(self.ledger()[-1]["outcome"], "failed")
+                else:
+                    self.assertEqual(methods, ["GET"] * (2 + len(replies)))
+
+    def test_note_only_needs_no_label_or_extra_requests_and_counts_toward_the_limit(self):
+        self.configure_report('issue_note = "Documentation upkeep."', "issue = 1")
+        self.replies((200, []), (201, {"number": 7}))
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 0, out)
+        payload = json.loads(self.http.request.call_args.kwargs["body"])
+        self.assertEqual(set(payload), {"title", "body"})
+        self.assertIn("Documentation upkeep.", payload["body"])
+        self.assertEqual(self.http.request.call_count, 3)
+        self.connect.reset_mock()
+        with mock.patch.object(cleaner, "ISSUE_LIMIT", len(payload["body"]) - 1):
+            code, out = self.call("run", self.repo)
+            self.assertEqual(code, 1, out)
+            self.assertIn("limit", out)
+            self.connect.assert_not_called()
+
+    def test_no_label_permission_stops_before_detection(self):
+        self.configure_report('issue_label = "maintenance"', "issue = 1")
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 1, out)
+        self.assertIn("outputs.label", out)
+        self.connect.assert_not_called()
+        self.assertEqual(self.ledger(), [])
+
     def test_no_network_for_clean_failed_disabled_or_shadow(self):
         self.make("look", PASSES + "assert 'GH_TOKEN' not in os.environ and not os.path.exists('.env')")
         self.assertEqual(self.call("run", self.repo)[0], 0)

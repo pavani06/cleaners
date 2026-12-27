@@ -12,4 +12,7 @@ providers = ["claude"]
 enabled = true
 level = "report"
 schedule = "0 18 * * 1-5"
-outputs = { issue = 1 }
+# Optional. Use an existing label and budget for it in outputs.
+issue_note = "Done when: every listed link has a tracked destination."
+issue_label = "documentation"
+outputs = { issue = 1, label = 1 }
