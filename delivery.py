@@ -1,6 +1,7 @@
 """Say what happened to a report: name a run's disposition and confirm a lost issue without writing.
 
 cleaner.open_issue stays the only publisher. This module records what it is about to send and only reads afterwards.
+A run that sent anything is uncertain, even when GitHub answered with success. Only reconcile can turn it into created.
 A receipt is a dict: `disposition`, `url` (set only when the issue is confirmed), `reason` (set only when uncertain) and
 `simulated`. Dispositions: noop, local_only, created, reused, blocked, failed, uncertain. Uncertain means the issue may
 exist: hold the pair, never send again, and call reconcile.
@@ -26,21 +27,23 @@ def settle(entry, sent, url, *, simulated):
     outcome = entry["outcome"]
     if outcome == "reported" and entry["level"] == "shadow":
         return receipt("local_only", simulated)
-    if outcome == "reported" and url:
-        return receipt("created" if sent else "reused", simulated, url)
+    if outcome == "reported" and url and not sent:
+        return receipt("reused", simulated, url)  # open_issue read that issue; it did not write it
     if sent or outcome == "reported":
-        return receipt("uncertain", simulated, reason="the issue may exist, but the run did not confirm it")
+        return receipt("uncertain", simulated, reason="the issue may exist, but no later read has confirmed it")
     return receipt(outcome, simulated)
 
 
-def reconcile(expected, get, *, simulated):
+def reconcile(expected, get, *, claimed, simulated):
     """Look for the report that recording saved. get(path) returns GitHub's JSON, so nothing here can write.
 
+    claimed is the URL open_issue returned, or None when it returned none. Evidence that disagrees keeps the hold.
     open_issue cannot do this: it stops at the first match, needs the old default branch tip, and writes when none matches.
     An absent issue stays uncertain, because GitHub may list it later or someone may have closed it.
     """
-    matches, page = {}, 1
+    seen, page = {}, 1  # whether each issue number is exactly this report
     try:
+        repo = expected["path"].removesuffix("/issues")
         while True:
             issues = get(f"{expected['path']}?state=open&per_page=100&page={page}")
             if not isinstance(issues, list):
@@ -50,16 +53,34 @@ def reconcile(expected, get, *, simulated):
                 if not isinstance(issue.get("title"), str) or not isinstance(issue.get("body", False), (str, type(None))):
                     raise cleaner.Undelivered("GitHub returned an unreadable issue")
                 body = (issue["body"] or "").replace("\r\n", "\n").strip()
-                if "pull_request" not in issue and issue["title"] == expected["title"] and body == expected["body"].strip():
-                    matches[number] = issue  # by number: a new issue can push one already seen to the next page
+                exact = ("pull_request" not in issue and issue["title"] == expected["title"]
+                         and body == expected["body"].strip())
+                # A new issue can push one already seen to the next page.
+                if seen.setdefault(number, exact) != exact:
+                    raise cleaner.Undelivered(f"issue {number} changed while the list was read")
+                if exact:
+                    check_place(issue, repo, number)
+                    cleaner.check_issue_label(issue, expected.get("labels", [None])[0], issue["html_url"])
             if len(issues) < 100:
                 break
             page += 1
+        matches = [number for number, exact in seen.items() if exact]
         if len(matches) != 1:
             raise cleaner.Undelivered(f"{len(matches)} open issues hold exactly this report, not one")
-        (number, issue), = matches.items()
-        url = f"https://github.com/{expected['path'].removeprefix('/repos/')}/{number}"
-        cleaner.check_issue_label(issue, expected.get("labels", [None])[0], url)
+        url = f"https://github.com/{repo.removeprefix('/repos/')}/issues/{matches[0]}"
+        if claimed not in (None, url):
+            raise cleaner.Undelivered(f"GitHub answered the creation with {claimed}, but the report is in {url}")
     except Exception as error:  # any doubt holds the pair; `python3 cleaner.py` also has its own copy of Refused
         return receipt("uncertain", simulated, reason=f"{type(error).__name__}: {error}")
     return receipt("created", simulated, url)
+
+
+def check_place(issue, repo, number):
+    """Raise unless the issue says it is open and in repo. GitHub may write the repository in another letter case."""
+    if issue.get("state") != "open":
+        raise cleaner.Undelivered(f"issue {number} holds this report but is not open")
+    api = f"https://api.github.com{repo}"
+    places = {"repository_url": api, "url": f"{api}/issues/{number}",
+              "html_url": f"https://github.com/{repo.removeprefix('/repos/')}/issues/{number}"}
+    if any(str(issue.get(key)).lower() != place.lower() for key, place in places.items()):
+        raise cleaner.Undelivered(f"issue {number} holds this report but names another place")
