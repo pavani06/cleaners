@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -418,6 +419,135 @@ class Run(Base):
         self.rules(name="missing")
         self.assertEqual(self.call("run", self.repo)[0], 1)
         self.assertEqual(self.ledger()[0]["outcome"], "failed")
+
+
+class Init(Base):
+    def init(self, answer="claude"):
+        with mock.patch("builtins.input", side_effect=[answer]) as asked:
+            code, out = self.call("init", self.repo)
+        self.asked = asked.called
+        return code, out
+
+    def config(self):
+        return self.repo / ".cleaners.toml"
+
+    def test_the_rules_it_writes_work_in_a_run(self):
+        broken = "[x](gone.md)"
+        self.add({"README.md": broken, "secrets/a.md": broken, "docs/.ENV.md": broken})
+        code, out = self.init(" Both ")
+        self.assertEqual(code, 0, out)
+        text = self.config().read_text(encoding="utf-8")
+        self.assertIn(text, out)
+        rules = tomllib.loads(text)
+        self.assertEqual(cleaner.validate.check_rules(rules), [])
+        self.assertEqual(rules["privacy"]["providers"], ["claude", "codex"])
+        self.assertEqual(rules["cleaners"], {"docs-refs": {"enabled": True, "level": "shadow"}})
+        with mock.patch.object(cleaner, "CLEANERS", ROOT / "cleaners"):
+            code, out = self.call("run", self.repo)
+        self.assertEqual(code, 0, out)
+        self.assertIn("would report 1,", out)
+        self.assertIn("README.md:1: link to 'gone.md'", out)
+
+    def test_private_files_are_covered(self):
+        hidden = cleaner.never_read_filter(cleaner.NEVER_READ)
+        for path in (".env", "app/.env.local", "a.pem", "tls/site.KEY", "home/id_rsa", "id_ed25519", "x/secrets/deep/a.md"):
+            with self.subTest(path):
+                self.assertTrue(hidden(path))
+        self.assertFalse(hidden("docs/secrets.md"))
+
+    def test_the_summary_comes_from_names(self):
+        out = cleaner.summarize(["README.md", "docs/a.md", "a.py", "b.py", "c.ts", ".markdownlint.json", ".env", "x.pem"])
+        self.assertEqual(out.splitlines(), ["Markdown files: 2", "Languages: Python (2), TypeScript (1)",
+                                            "Docs checks: markdownlint", "Excluded files: 2, matched by .env*, *.pem"])
+
+    def test_no_or_wrong_answer_writes_nothing(self):
+        self.add({"README.md": "x"})
+        for answer, code in (("", 0), ("  ", 0), (EOFError(), 0), (KeyboardInterrupt(), 0), ("gemini", 1), ("yes", 1)):
+            with self.subTest(repr(answer)):
+                got, out = self.init(answer)
+                self.assertEqual(got, code, out)
+                self.assertIn("providers must be" if code else "Cancelled", out)
+                self.assertTrue(self.asked)
+                self.assertFalse(self.config().exists())
+
+    def test_a_repo_without_readable_markdown_is_refused_before_the_question(self):
+        self.add({"a.py": "x", "secrets/a.md": "x", "gone.md": "x"})
+        (self.repo / "gone.md").unlink()
+        (self.repo / "link.md").symlink_to("secrets/a.md")
+        self.git("add", "link.md")
+        (self.repo / "untracked.md").write_text("x")
+        code, out = self.init()
+        self.assertEqual(code, 1)
+        self.assertIn("no tracked .md", out)
+        self.assertFalse(self.asked)
+        self.assertFalse(self.config().exists())
+
+    def test_it_never_replaces_a_rules_file(self):
+        self.add({"README.md": "x"})
+        self.assertEqual(self.init()[0], 0)
+        before = self.config().read_bytes()
+        code, out = self.init("codex")
+        self.assertEqual((code, self.asked), (1, False))
+        self.assertIn("already has", out)
+        self.assertEqual(self.config().read_bytes(), before)
+        self.git("add", "-A")
+        self.config().unlink()  # tracked, and deleted from the folder only
+        self.assertEqual((self.init()[0], self.asked), (1, False))
+        self.assertFalse(self.config().exists())
+
+    def test_root_with_a_line_break_never_selects_a_sibling(self):
+        self.add({"README.md": "x"})
+        other = self.repo
+        for suffix in ("\n", "\r", "\r\n"):
+            self.repo = self.folder / ("target" + suffix)
+            self.repo.mkdir()
+            self.git("init", "-q")
+            self.add({"README.md": "x"})
+            self.assertEqual(self.init()[0], 1)
+            self.assertFalse((other / ".cleaners.toml").exists())
+
+    def test_replacing_the_repo_during_the_prompt_cannot_redirect_the_write(self):
+        self.add({"README.md": "x"})
+        outside = self.folder / "outside"
+        outside.mkdir()
+
+        def switch(_):
+            self.repo.rename(self.folder / "moved")
+            self.repo.symlink_to(outside, target_is_directory=True)
+            return "codex"
+
+        with mock.patch("builtins.input", side_effect=switch):
+            self.assertEqual(self.call("init", self.repo)[0], 1)
+        self.assertFalse((outside / ".cleaners.toml").exists())
+
+    def test_init_respects_file_access_and_skips_hidden_folders(self):
+        self.add({"README.md": "x", "secrets/note.md": "x"})
+        for name in ("README.md", "secrets"):
+            path = self.repo / name
+            path.chmod(0)
+            self.addCleanup(path.chmod, 0o755)
+        self.assertIn("cannot read", self.init()[1])
+        (self.repo / "README.md").chmod(0o644)
+        self.assertEqual(self.init()[0], 0)
+
+    def test_it_follows_no_link(self):
+        self.add({"README.md": "x"})
+        outside = self.folder / "outside.toml"
+        self.config().symlink_to(outside)  # leads nowhere yet
+        self.assertEqual((self.init()[0], self.asked), (1, False))
+        self.assertFalse(outside.exists())
+        outside.write_text("mine")
+        self.assertEqual((self.init()[0], self.asked), (1, False))
+        self.assertEqual(outside.read_text(), "mine")
+
+    def test_a_link_made_during_the_question_is_not_followed(self):
+        self.add({"README.md": "x"})
+        outside = self.folder / "outside.toml"
+        with mock.patch("builtins.input", side_effect=lambda _: self.config().symlink_to(outside) or "claude"):
+            code, out = self.call("init", self.repo)
+        self.assertEqual(code, 1)
+        self.assertIn("appeared meanwhile", out)
+        self.assertFalse(outside.exists())
 
 
 class Report(Base):
