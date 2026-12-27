@@ -1,5 +1,5 @@
 # What this cleaner looks for, in one sentence.
-problem = "A relative link in a Markdown file that names a file the repo does not have."
+problem = "A relative link in a Markdown file that names a file the repo does not have, links out of the repo aside."
 
 [cases.broken]
 expected = [
@@ -9,6 +9,17 @@ expected = [
 [cases.broken.files]
 "README.md" = "# Demo\n\nSee [the guide](docs/guide.md) and [the old one](docs/old.md)."
 "docs/guide.md" = "![a picture](../gone.png)"
+
+[cases.unusual]
+expected = [
+  "README.md:1: link to '..draft.md' names no tracked file",
+  "README.md:2: link to '<my file.md>' names no tracked file",
+  "README.md:2: link to 'docs\\old.md' names no tracked file",
+]
+[cases.unusual.files]
+"README.md" = """
+[dots](..draft.md) [unclosed](<README.md) [web](<https://example.com>) [capitals](HTTPS://example.com/x.md)
+[spaces](<my file.md>) [backslash](docs\\old.md)"""
 
 [cases.clean]
 expected = []

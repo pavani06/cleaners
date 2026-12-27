@@ -34,6 +34,7 @@ class Rules(unittest.TestCase):
             "shadow writes": (EXAMPLE.replace('"report"', '"shadow"'), "a shadow cleaner writes nothing"),
             "report opens a pr": (EXAMPLE.replace("issue = 1", "pr = 1"), "a report cleaner opens no pr"),
             "negative count": (EXAMPLE.replace("issue = 1", "issue = -1"), "cleaners.docs-refs.outputs"),
+            "a never_read pattern the runner refuses": (EXAMPLE.replace(".env*", "[.]env"), "never_read: does not take '[.]env'"),
             "paths not a list": (EXAMPLE.replace('allow = ["docs/**"]', 'allow = "docs/**"'), "paths.allow"),
         }
         for name, (text, fault) in cases.items():
@@ -52,13 +53,37 @@ class Ledger(unittest.TestCase):
             "unknown outcome": (first.replace('"noop"', '"fine"'), "line 1.outcome"),
             "no offset": (first.replace("-03:00", ""), "line 1.ts"),
             "missing cost": (first.replace(', "cost_usd": 0', ""), "line 1.cost_usd: missing"),
-            "repo text": (first.replace("example/target", "a repo"), "line 1.repo"),
+            "repo text": (first.replace("github.com/example/target", "a repo"), "line 1.repo"),
+            "version text": (first.replace("0" * 40, "docs/x.md"), "line 1.version"),
+            "short version": (first.replace("0" * 40, "0" * 7), "line 1.version"),
+            "endless cost": (first.replace('"cost_usd": 0', '"cost_usd": Infinity'), "line 1.cost_usd"),
+            "cost not a number": (first.replace('"cost_usd": 0', '"cost_usd": NaN'), "line 1.cost_usd"),
+            "repo without its host": (first.replace("github.com/", ""), "line 1.repo"),
+            "no evidence key": (first.replace(', "evidence": true', ""), "line 1.evidence: missing"),
+            "evidence of changed code": (first.replace("0" * 40, "0" * 40 + "-dirty"), "line 1.evidence"),
+            "evidence of a local repo": (first.replace("github.com/example/target", "local/target"), "line 1.evidence"),
+            "report merges": (first.replace('"noop"', '"merged", "pr": 1'), "line 1.outcome: a report cleaner"),
+            "propose merges": (first.replace('"noop"', '"merged", "pr": 1').replace('"report"', '"propose"'), "line 1.outcome"),
+            "shadow proposes": (first.replace('"noop"', '"proposed", "pr": 1').replace('"report"', '"shadow"'), "line 1.outcome"),
+            "proposed without its pr": (first.replace('"noop"', '"proposed"').replace('"report"', '"propose"'), "line 1.pr"),
+            "nothing done with a pr": (first.replace('"noop"', '"noop", "pr": 1').replace('"report"', '"propose"'), "line 1.pr"),
             "extra key": (first.replace('"cost_usd"', '"diff": "x", "cost_usd"'), "line 1.diff: unknown key"),
         }
         for name, (text, fault) in cases.items():
             with self.subTest(name):
                 errors = validate.check_ledger(text)
                 self.assertTrue(any(fault in error for error in errors), errors)
+
+
+    def test_what_each_level_may_do_is_valid(self):
+        first = LEDGER.splitlines()[0]
+        for level, outcome in (("shadow", "reported"), ("shadow", "failed"), ("report", "blocked"), ("propose", '"proposed", "pr": 1'),
+                               ("merge-delayed", '"merged", "pr": 1'), ("merge-silent", '"proposed", "pr": 1'),
+                               ("merge-silent", '"blocked", "pr": 1')):
+            outcome = outcome if '"' in outcome else f'"{outcome}"'
+            with self.subTest(level=level, outcome=outcome):
+                line = first.replace('"report"', f'"{level}"').replace('"noop"', outcome)
+                self.assertEqual(validate.check_ledger(line), [])
 
 
 class CommandLine(unittest.TestCase):

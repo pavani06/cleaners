@@ -29,7 +29,7 @@ You need Python 3.11 or newer and git. There is nothing to install.
    level = "shadow"
    ```
 
-   `never_read` lists the files no cleaner receives. Each item is a file or folder name, at any depth, in any letter case; use `*` (any part of a name), `**` (any folder) and `?` (one letter). Other pattern symbols are refused. A few very rare letters, such as those of ancient Greek and the ligatures (`ﬁ`), are matched only when written as in the file name. `providers` says which AI companies may read the repository; the field is required, but nothing is sent to them today, because the current cleaners are only code.
+   `never_read` lists the files whose content no cleaner receives; their names still reach it, in the list of the repository's files. Each item is a file or folder name, at any depth, in any letter case; use `*` (any part of a name), `**` (any folder) and `?` (one letter). Other pattern symbols are refused. A few very rare letters, such as those of ancient Greek and the ligatures (`ﬁ`), are matched only when written as in the file name. `providers` says which AI companies may read the repository; the field is required, but nothing is sent to them today, because the current cleaners are only code.
 
 2. In this project's folder, which must be outside the repository you check, run:
 
@@ -39,7 +39,7 @@ You need Python 3.11 or newer and git. There is nothing to install.
 
    Replace `../your-repo` with the path of your repository.
 
-The result shows on the screen and is kept here, in `runs/`: a text file with the findings and a line in `runs/ledger.jsonl` with the date, the outcome and the cost. Git ignores that folder. The runner looks only at files your repository's git already tracks (`git add`).
+The result shows on the screen and is kept here, in `runs/`: a text file with the findings and a line in `runs/ledger.jsonl` with the date, the outcome, the cost and whether the run counts as evidence for a higher level. Only a run of a committed cleaner, with nothing changed or new in this folder, in a repository with a remote address counts. Git ignores that folder. The runner looks only at files your repository's git already tracks (`git add`).
 
 ## Make your own cleaner
 
@@ -82,7 +82,7 @@ Example: a cleaner that finds forgotten `FIXME` notes.
                print(f"{path}:{number}: FIXME left behind")
    ```
 
-4. Test it. Go on only when every case says `ok`:
+4. Test it. Go on only when every case says `ok`; `run` tests it again each time and refuses a cleaner that fails:
 
    ```sh
    python3 cleaner.py test fixme
@@ -99,8 +99,8 @@ Example: a cleaner that finds forgotten `FIXME` notes.
 ## What protects your repository
 
 - The detector runs in a temporary copy, without the `never_read` files and without symbolic links.
-- From your session's environment variables it receives only `PATH`, the list of folders where programs live. The others, where passwords and tokens often are, are not passed on.
-- If it breaks or takes more than five minutes, the run is recorded as failed, never as "nothing to do".
+- From your session's environment variables it receives only `PATH`, the list of folders where programs live, plus two fixed Python settings (`PYTHONUTF8` and `PYTHONDONTWRITEBYTECODE`) that hold nothing of yours. The others, where passwords and tokens often are, are not passed on.
+- If it breaks or takes more than five minutes, the run is recorded as failed, never as "nothing to do". The same goes for a tracked file with a line break in its name, which a detector cannot receive.
 
 This prevents accidents, but it is not a cage: a detector is an ordinary program, with the same access to the computer that you have. Read the code of someone else's cleaner before you run it.
 
@@ -110,7 +110,7 @@ Goals, not a description of what works today.
 
 1. **Less work for the owner.** Maintenance problems show up without the owner looking for them, and looking after the cleaners takes less time than they save. How to measure this is still open.
 2. **Findings you can trust.** Of every 10 findings the owner judges, at most 2 are false. The number is a starting point, not a validated threshold.
-3. **No harm.** No cleaner goes beyond what the repository allows. One that tries drops a level.
+3. **No harm.** No cleaner goes beyond what the repository allows. One that tries stops at once and comes back, at a lower level, only with the owner's approval.
 4. **Autonomy with proof.** A cleaner moves up a level only on its own record and with the owner's approval.
 
 ## Working on this project

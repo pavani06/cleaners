@@ -17,7 +17,8 @@ OUTPUTS = ("issue", "comment", "label", "pr")
 PROVIDERS = ("claude", "codex")
 OUTCOMES = ("noop", "reported", "proposed", "merged", "blocked", "failed")
 ID = re.compile(r"[a-z][a-z0-9-]*")
-REPO = re.compile(r"[\w.-]+/[\w.-]+")
+REPO = re.compile(r"local/[\w.-]+|[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[\w.-]+){2,}")
+COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 def _text(v):
@@ -26,6 +27,16 @@ def _text(v):
 
 def _texts(v):
     return isinstance(v, list) and all(_text(x) for x in v)
+
+
+def never_read_glob(glob):
+    """True when the runner can read glob. Only *, ** and ? are special: another symbol read wrongly would show a file."""
+    name = glob.removeprefix("./").strip("/")
+    return name not in ("", ".") and not re.search(r"[\[\]{}\\|]|[@+?*!]\(|^!", name)
+
+
+def _version(v):
+    return isinstance(v, str) and (v == "unknown" or COMMIT.fullmatch(v.removesuffix("-dirty")))
 
 
 def _count(v):
@@ -71,6 +82,9 @@ def check_rules(data):
     if isinstance(data.get("privacy"), dict):
         providers = (lambda v: _texts(v) and v and set(v) <= set(PROVIDERS), f"a non-empty list from {PROVIDERS}")
         _fields(errors, "privacy", data["privacy"], {"never_read": globs, "providers": providers}, ["providers"])
+        never_read = data["privacy"].get("never_read")
+        errors += [f"privacy.never_read: does not take {glob!r}; use names with *, ** and ?"
+                   for glob in (never_read if _texts(never_read) else ()) if not never_read_glob(glob)]
     cleaners = data.get("cleaners")
     for name, cleaner in cleaners.items() if isinstance(cleaners, dict) else ():
         where = f"cleaners.{name}"
@@ -93,15 +107,29 @@ def check_rules(data):
     return errors
 
 
+def _contradictions(entry):
+    """What a ledger line whose fields are each valid says that cannot be true."""
+    level, outcome = LEVELS.index(entry["level"]), entry["outcome"]
+    if level < {"proposed": 2, "merged": 3}.get(outcome, 0):
+        yield f"outcome: a {entry['level']} cleaner cannot have {outcome}"
+    if outcome in ("proposed", "merged") and "pr" not in entry:
+        yield f"pr: missing, and the run {outcome} one"
+    if "pr" in entry and (level < 2 or outcome in ("noop", "reported")):
+        yield f"pr: a {entry['level']} run with outcome {outcome} has none"
+    if entry["evidence"] and not (COMMIT.fullmatch(entry["version"]) and not entry["repo"].startswith("local/")):
+        yield "evidence: must be false without a commit that holds the cleaner and a repo with its host"
+
+
 def check_ledger(text):
     errors = []
     checks = {"ts": (_timestamp, "an ISO 8601 time with its offset"),
               "cleaner": (lambda v: isinstance(v, str) and ID.fullmatch(v), "a cleaner id"),
-              "repo": (lambda v: isinstance(v, str) and REPO.fullmatch(v), "owner/name"),
-              "version": (_text, "the cleaners commit that ran"),
+              "repo": (lambda v: isinstance(v, str) and REPO.fullmatch(v), "host/owner/name, or local/name"),
+              "version": (_version, "a full commit hash, alone or with -dirty, or unknown"),
               "level": (_one_of(LEVELS), f"one of {LEVELS}"),
               "outcome": (_one_of(OUTCOMES), f"one of {OUTCOMES}"),
-              "cost_usd": (lambda v: type(v) in (int, float) and v >= 0, "a number, 0 or more"),
+              "cost_usd": (lambda v: type(v) in (int, float) and 0 <= v < float("inf"), "a number, 0 or more"),
+              "evidence": (lambda v: isinstance(v, bool), "true or false"),
               "pr": (lambda v: type(v) is int and v > 0, "a pull request number")}
     for number, line in enumerate(text.splitlines(), 1):
         if not line.strip():
@@ -111,7 +139,9 @@ def check_ledger(text):
         except ValueError:
             errors.append(f"line {number}: not JSON")
             continue
-        _fields(errors, f"line {number}", entry, checks, [k for k in checks if k != "pr"])
+        faults = []
+        _fields(faults, f"line {number}", entry, checks, [k for k in checks if k != "pr"])
+        errors += faults or [f"line {number}.{fault}" for fault in _contradictions(entry)]
     return errors
 
 

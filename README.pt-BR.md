@@ -29,7 +29,7 @@ O `docs-refs` acha links quebrados na documentação.
    level = "shadow"
    ```
 
-   `never_read` lista os arquivos que nenhum cleaner recebe. Cada item é um nome de arquivo ou pasta, em qualquer nível, sem diferenciar maiúsculas; use `*` (qualquer trecho do nome), `**` (qualquer pasta) e `?` (uma letra). Outros símbolos de padrão são recusados. Algumas letras muito raras, como as do grego antigo e as ligaduras (`ﬁ`), só são reconhecidas se escritas como no nome do arquivo. `providers` diz quais empresas de IA podem ler o repositório; o campo é obrigatório, mas nada é enviado a elas hoje, porque os cleaners atuais são só código.
+   `never_read` lista os arquivos cujo conteúdo nenhum cleaner recebe; o nome deles ainda chega, na lista de arquivos do repositório. Cada item é um nome de arquivo ou pasta, em qualquer nível, sem diferenciar maiúsculas; use `*` (qualquer trecho do nome), `**` (qualquer pasta) e `?` (uma letra). Outros símbolos de padrão são recusados. Algumas letras muito raras, como as do grego antigo e as ligaduras (`ﬁ`), só são reconhecidas se escritas como no nome do arquivo. `providers` diz quais empresas de IA podem ler o repositório; o campo é obrigatório, mas nada é enviado a elas hoje, porque os cleaners atuais são só código.
 
 2. Na pasta deste projeto, que precisa ficar fora do repositório verificado, rode:
 
@@ -39,7 +39,7 @@ O `docs-refs` acha links quebrados na documentação.
 
    Troque `../your-repo` pelo caminho do seu repositório.
 
-O resultado aparece na tela e fica guardado aqui, em `runs/`: um arquivo de texto com os achados e uma linha em `runs/ledger.jsonl` com data, resultado e custo. O git ignora essa pasta. O motor olha só arquivos que o git do seu repositório já acompanha (`git add`).
+O resultado aparece na tela e fica guardado aqui, em `runs/`: um arquivo de texto com os achados e uma linha em `runs/ledger.jsonl` com data, resultado, custo e se a rodada conta como prova para subir de nível. Só conta a rodada de um cleaner salvo no git, sem nada mudado ou novo nesta pasta, em um repositório com endereço remoto. O git ignora essa pasta. O motor olha só arquivos que o git do seu repositório já acompanha (`git add`).
 
 ## Criar o seu cleaner
 
@@ -82,7 +82,7 @@ Exemplo: um cleaner que acha anotações `FIXME` esquecidas.
                print(f"{path}:{number}: FIXME left behind")
    ```
 
-4. Teste. Só siga quando todos os casos derem `ok`:
+4. Teste. Só siga quando todos os casos derem `ok`; o `run` testa de novo a cada vez e recusa um cleaner que falha:
 
    ```sh
    python3 cleaner.py test fixme
@@ -99,8 +99,8 @@ Exemplo: um cleaner que acha anotações `FIXME` esquecidas.
 ## O que protege o seu repositório
 
 - O detector roda em uma cópia temporária, sem os arquivos de `never_read` e sem links simbólicos.
-- Das variáveis de ambiente da sua sessão, ele recebe só o `PATH`, a lista de pastas dos programas. As outras, onde costumam ficar senhas e tokens, não são repassadas.
-- Se ele quebra ou demora mais de cinco minutos, a rodada é registrada como falha, nunca como "nada a fazer".
+- Das variáveis de ambiente da sua sessão, ele recebe só o `PATH`, a lista de pastas dos programas, e duas configurações fixas do Python (`PYTHONUTF8` e `PYTHONDONTWRITEBYTECODE`), que não guardam nada seu. As outras, onde costumam ficar senhas e tokens, não são repassadas.
+- Se ele quebra ou demora mais de cinco minutos, a rodada é registrada como falha, nunca como "nada a fazer". O mesmo vale para um arquivo salvo no git com quebra de linha no nome, que o detector não consegue receber.
 
 Isso evita acidentes, mas não é uma prisão: um detector é um programa comum, com o mesmo acesso que você tem ao computador. Leia o código de um cleaner de outra pessoa antes de rodá-lo.
 
@@ -110,7 +110,7 @@ São objetivos, não a descrição do que já funciona.
 
 1. **Menos trabalho para o dono.** Os problemas de manutenção aparecem sem o dono procurar, e cuidar dos cleaners toma menos tempo do que eles poupam. Como medir isso ainda está em aberto.
 2. **Achados confiáveis.** De cada 10 achados que o dono julga, no máximo 2 são falsos. O número é um ponto de partida, não um limite validado.
-3. **Nenhum dano.** Nenhum cleaner sai do que o repositório permite. Se tentar, desce de nível.
+3. **Nenhum dano.** Nenhum cleaner sai do que o repositório permite. Se tentar, para na hora e só volta, em um nível mais baixo, com a aprovação do dono.
 4. **Autonomia com prova.** Um cleaner só sobe de nível com o próprio histórico e com a aprovação do dono.
 
 ## Para quem vai mexer neste projeto
