@@ -9,7 +9,7 @@ The project has two parts:
 - **the factory**, which makes a new cleaner and tests whether it gets things right;
 - **the runner**, which runs cleaners on a repository of yours.
 
-**What works today:** cleaners made only of code, at the `shadow` level: they read the repository, note what they would report and write nothing in it. **What does not exist yet:** cleaners that use an AI model, opening issues or PRs, merging, and scheduling.
+**What works today:** cleaners made only of code, at the `shadow` level: they read the repository, note what they would report and write nothing in it. **What does not exist yet:** cleaners that use an AI model, cleaners that open issues or PRs, merging, and scheduling.
 
 You need Python 3.11 or newer and git. There is nothing to install.
 
@@ -17,7 +17,15 @@ You need Python 3.11 or newer and git. There is nothing to install.
 
 `docs-refs` finds broken links in documentation.
 
-1. At the root of the repository you want to check, create the file `.cleaners.toml`:
+1. From this project's folder, run the command below. Replace `../your-repo` with the path to the repository you want to set up.
+
+   ```sh
+   python3 cleaner.py init ../your-repo
+   ```
+
+   The command uses Git-tracked names to identify languages, documentation and possible docs checks. If readable Markdown exists, it recommends `docs-refs` in `shadow`. Choose which providers may read the project (`claude`, `codex` or `both`). Enter cancels. It validates and creates `.cleaners.toml` at the root without replacing an existing file, committing or using the network.
+
+   Review the exclusions before running. They cover common names such as `.env*`, `*.pem` and `secrets` folders and can miss sensitive data with other names. To set up the file by hand, here is a minimal example with Claude:
 
    ```toml
    [privacy]
@@ -40,6 +48,19 @@ You need Python 3.11 or newer and git. There is nothing to install.
    Replace `../your-repo` with the path of your repository.
 
 The result shows on the screen and is kept here, in `runs/`: a text file with the findings and a line in `runs/ledger.jsonl` with the date, the outcome, the cost and whether the run counts as evidence for a higher level. Only a run of a committed cleaner, with nothing changed or new in this folder, in a repository with a remote address counts. Git ignores that folder. The runner looks only at files your repository's git already tracks (`git add`).
+
+## Propose the configuration on GitHub
+
+To open a setup PR on GitHub.com, supply `GH_TOKEN` or `GITHUB_TOKEN` in the environment with access to the selected repositories and write permission for Contents and Pull requests. Choose one command:
+
+```sh
+python3 cleaner.py init ../your-repo --pr
+python3 cleaner.py onboard --owner pavani06
+```
+
+The first uses the local project's `origin`. The second walks the named owner's repositories the account can push to, skipping archived and disabled repositories. Both inspect file names on GitHub's default branch. They upload no local files. They skip repositories with an existing `.cleaners.toml` or no readable Markdown.
+
+Each project gets its own provider choice. Read the proposal and type the full `owner/repository` name to create the `task/cleaners-init` branch and open a configuration-only PR. Enter skips that project. Check the exclusions in the PR before approving. If a step fails, the batch continues and exits with an error at the end. A branch already created remains for inspection and is never replaced. None of these commands merge, schedule or run cleaners.
 
 ## Make your own cleaner
 
