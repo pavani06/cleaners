@@ -14,16 +14,21 @@ def receipt(disposition, simulated, url=None, reason=None):
 
 
 def recording(github, record):
-    """cleaner.github, but record gets the exact report before each write. When record raises, nothing is sent."""
+    """cleaner.github for one run, but record gets the exact report before each write. When record raises, nothing is sent.
+
+    `sent` on the result turns true once record has returned, just before the write starts. If record raises, it stays false.
+    """
     def transport(method, path, token, payload=None):
         if method != "GET":
             record({"path": path, **payload})
+            transport.sent = True
         return github(method, path, token, payload)
+    transport.sent = False
     return transport
 
 
 def settle(entry, sent, url, *, simulated):
-    """The receipt of a finished run: its ledger entry, whether recording saw a write, and the URL open_issue returned."""
+    """The receipt of a finished run: its ledger entry, `sent` of its recording, and the URL open_issue returned."""
     outcome = entry["outcome"]
     if outcome == "reported" and entry["level"] == "shadow":
         return receipt("local_only", simulated)

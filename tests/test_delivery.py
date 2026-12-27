@@ -96,10 +96,8 @@ class Delivery(Base):
         self.make("look", PASSES + "print(open('README.md').read(), end='')")
         self.hub = FakeGitHub(None)
         self.configure()
-        transport = delivery.recording(cleaner.github, lambda expected: self.sent.append(expected))
         for patch in (mock.patch.dict(os.environ, GH_TOKEN="test-token", GITHUB_TOKEN=""),
-                      mock.patch("http.client.HTTPSConnection", self.hub),
-                      mock.patch.object(cleaner, "github", transport)):
+                      mock.patch("http.client.HTTPSConnection", self.hub)):
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -111,9 +109,18 @@ class Delivery(Base):
         self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x", "--allow-empty")
         self.hub.tip = self.git("rev-parse", "HEAD").strip()
 
-    def deliver(self):
-        """Run the real command once. Returns its receipt; self.sent and hub.requests hold this run's writes and requests."""
-        self.sent, self.hub.requests, urls = [], [], []
+    def deliver(self, refuse=None):
+        """Run the real command once, with a record that raises refuse if given. Returns the run's receipt.
+
+        self.called counts the calls to record, self.sent holds what it saved, and hub.requests every request.
+        """
+        self.called, self.sent, self.hub.requests, urls = 0, [], [], []
+
+        def record(expected):
+            self.called += 1
+            if refuse:
+                raise refuse
+            self.sent.append(expected)
 
         def spy(*args):
             url, is_new = publish(*args)
@@ -121,11 +128,12 @@ class Delivery(Base):
             return url, is_new
 
         publish, before = cleaner.open_issue, len(self.ledger())
-        with mock.patch.object(cleaner, "open_issue", spy):
+        self.transport = delivery.recording(cleaner.github, record)
+        with mock.patch.object(cleaner, "open_issue", spy), mock.patch.object(cleaner, "github", self.transport):
             self.code, self.out = self.call("run", self.repo)
         entry, = self.ledger()[before:]
         self.url = urls[0] if urls else None
-        return delivery.settle(entry, bool(self.sent), self.url, simulated=True)
+        return delivery.settle(entry, self.transport.sent, self.url, simulated=True)
 
     def reconcile(self, expected=None):
         self.hub.requests = []
@@ -188,14 +196,6 @@ class Delivery(Base):
         self.assert_delivers(URL + "1")
         self.assertEqual(self.hub.requests, [*LISTS, CREATES[-1]])
         self.assertEqual(self.hub.issues[0]["labels"], [])
-
-    def test_b01_nothing_is_sent_when_the_report_cannot_be_recorded_first(self):
-        def full(_):
-            raise cleaner.Refused("no space left")
-        with mock.patch.object(cleaner, "github", delivery.recording(cleaner.github, full)):
-            self.assert_receipt(self.deliver(), "blocked")
-        self.assertEqual(self.hub.requests, CREATES[:-1])
-        self.assertEqual(self.hub.issues, [])
 
     # B02
 
@@ -414,6 +414,26 @@ class Delivery(Base):
         got = self.reconcile()
         self.assert_receipt(got, "uncertain")
         self.assertIn("required label", got["reason"])
+
+    def test_b05_a_failed_save_blocks_before_the_write_and_a_finished_one_makes_a_lost_write_uncertain(self):
+        self.assert_receipt(self.deliver(refuse=cleaner.Refused("no space left")), "blocked")
+        self.assertEqual((self.code, self.called, self.sent, self.transport.sent), (1, 1, [], False))
+        self.assertIn("no space left", self.out)
+        self.assertEqual(self.ledger()[-1]["outcome"], "blocked")
+        self.assertEqual(self.hub.requests, CREATES[:-1])  # everything but the write
+        self.assertEqual(self.hub.issues, [])
+
+        self.hub.on_post = "never arrives"
+        self.assert_receipt(self.deliver(), "uncertain")
+        self.assertEqual((self.code, self.called, len(self.sent), self.transport.sent), (1, 1, 1, True))
+        self.assertEqual(self.hub.requests, CREATES)
+        self.assertEqual(self.hub.issues, [])
+        self.assert_receipt(self.reconcile(), "uncertain")
+
+        self.hub.on_post = None
+        self.assert_delivers(URL + "1")
+        self.assert_receipt(self.deliver(), "reused", URL + "1")
+        self.assertEqual((self.called, self.transport.sent), (0, False))
 
     def test_b05_a_reported_run_without_an_issue_url_is_uncertain(self):
         entry = {"outcome": "reported", "level": "report"}
