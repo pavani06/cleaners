@@ -352,6 +352,7 @@ class Run(Base):
             subprocess.run(git + args, check=True, capture_output=True)
         os.utime(tool / "cleaner.py", (1, 1))  # git would refresh its index for this
         self.rules(name="docs-refs")
+        self.git("remote", "add", "origin", "https://github.com/o/r.git")
         env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
         files = lambda: {p.relative_to(tool).as_posix(): p.read_bytes() for p in tool.rglob("*") if p.is_file()}
         before = files()
@@ -363,6 +364,7 @@ class Run(Base):
         commit = subprocess.run(git + ["rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
         ledger = tool / "runs" / "ledger.jsonl"
         self.assertEqual(json.loads(ledger.read_text())["version"], commit)
+        self.assertIs(json.loads(ledger.read_text())["evidence"], True)
         run = lambda: subprocess.run([sys.executable, str(tool / "cleaner.py"), "run", str(self.repo)], env=env,
                                      capture_output=True)
         version = lambda: json.loads(ledger.read_text().splitlines()[-1])["version"]

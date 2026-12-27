@@ -11,7 +11,7 @@ A target repo opts in with `.cleaners.toml` at its root: which cleaners run ther
 | `paths.allow` | no | Globs a cleaner may write. |
 | `paths.protected` | no | Globs that always need the owner, whatever the level. |
 | `privacy.providers` | yes | Which model providers may read the repo: a non-empty list from `claude`, `codex`. Required so that nobody runs a cleaner on a repo before this is decided. |
-| `privacy.never_read` | no | Globs no cleaner opens or sends to a provider: names with `*`, `**` and `?`. Another pattern symbol, or a glob that names no file, is a fault. |
+| `privacy.never_read` | no | Globs no cleaner opens or sends to a provider: names with `*`, `**` and `?`. Another pattern symbol, or a glob with no name in it such as `/`, is a fault. |
 | `cleaners.<id>.enabled` | yes | `true` or `false`. `<id>` is a lowercase letter, then lowercase letters, digits and hyphens. |
 | `cleaners.<id>.level` | yes | The cleaner's level in this repo (below). |
 | `cleaners.<id>.schedule` | no | A cron line or an event name. |
