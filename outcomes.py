@@ -28,16 +28,27 @@ def _name(v):
 _FRACTION = r"(?:[.,]([0-9]{1,6})0*)?"
 _TS = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})" + _FRACTION
                  + r"(?:Z|([+-])([01][0-9]|2[0-3]):([0-5][0-9])(?::([0-5][0-9])" + _FRACTION + r")?)")
-_EXCESS = re.compile(r"[.,:]\d{6}0*[^0Z+-]")  # only picks the words of a refusal
+# These two only pick the words of a refusal. Text is blamed on its fraction when it has the fields above, with or without
+# their dashes and colons, and something after a sixth digit that would be lost. In the clock that can be any other text.
+_LONG = re.compile(r"([0-9]{4}(-?)[0-9]{2}\2[0-9]{2}T(?:[01][0-9]|2[0-3])(:?)[0-9]{2}\3[0-9]{2})"
+                   r"(?:[.,](?:[0-9]{1,5}|[0-9]{6}[^Z+-]*))?"
+                   r"(?:Z|[+-](?:[01][0-9]|2[0-3])(:?)[0-5][0-9](?:\4[0-5][0-9](?:[.,][0-9]+)?)?)")
+_EXCESS = re.compile(r"[.,][0-9]{6}0*[^0Z+-]")
 _CUT = "has a fraction that cannot be kept exactly"
 _BAD = "is missing or invalid"
 
 
 def _instant(v):
     """The exact UTC instant that a time names, or the words that refuse it."""
-    match = _TS.fullmatch(v) if isinstance(v, str) else None
+    if not isinstance(v, str):
+        return _BAD
+    match = _TS.fullmatch(v)
     if match is None:
-        return _CUT if isinstance(v, str) and _EXCESS.search(v) else _BAD
+        long = _LONG.fullmatch(v)
+        try:
+            return _CUT if long and _EXCESS.search(v) and datetime.fromisoformat(long[1]) else _BAD
+        except ValueError:  # no such date or clock
+            return _BAD
     *clock, micros, sign, hours, minutes, seconds, offset_micros = match.groups()
     offset = timedelta(hours=int(hours or 0), minutes=int(minutes or 0), seconds=int(seconds or 0),
                        microseconds=int((offset_micros or "").ljust(6, "0")))
