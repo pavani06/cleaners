@@ -4,6 +4,16 @@ Automatic repository maintenance by agents: each cleaner does one kind of upkeep
 
 - Default branch: `main` · Stack: Python 3.11+ standard library only · Maintainer: @pavani06 · Docs start at: [README.md](README.md)
 
+## Initiative
+Keep the maintainer's repositories healthy with little work from them.
+- We'll know it worked when goals 1 to 3 of [What we expect from it](README.md#what-we-expect-from-it) hold: looking after the cleaners takes less time than they save, at most 2 of every 10 judged findings are false, and no cleaner goes beyond what its repository allows.
+
+## Project
+- Owner and decider: @pavani06
+- Done when: cleaners run in three of the maintainer's repositories, and in one of them a cleaner has moved up a level on its own record.
+- Next step: the open [GitHub milestone](https://github.com/pavani06/cleaners/milestones) with the nearest due date. A milestone's title is an outcome; it has a due date the owner gave, and its description has a `Done when:` line and a `Decider:` line, plus an `Evidence:` line with links when it closes.
+- An issue has a `Done when:` line and sits in the milestone it serves; one that serves only the initiative says how in a `Serves:` line.
+
 ## Build and test
 - Setup: nothing to install.
 - Test: `python3 -m unittest discover -s tests` (exit 0 before any PR leaves draft)
