@@ -99,6 +99,17 @@ def new(name):
     print(f"Created cleaners/{name}/. Fill cleaner.toml and detect.py, then: python3 cleaner.py test {name}")
 
 
+def one_line(text):
+    return isinstance(text, str) and text.strip() != "" and text.splitlines() == [text]
+
+
+def is_case(case):
+    return (isinstance(case, dict) and isinstance(case.get("expected"), list) and all(map(one_line, case["expected"]))
+            and isinstance(case.get("files"), dict)
+            and all(one_line(path) and "\0" not in path and not path.startswith("/") and ".." not in path.split("/")
+                    and isinstance(text, str) for path, text in case["files"].items()))
+
+
 def load_cases(name):
     try:
         card = tomllib.loads((CLEANERS / name / "cleaner.toml").read_text(encoding="utf-8"))
@@ -106,20 +117,21 @@ def load_cases(name):
         raise Refused(f"cleaners/{name}/cleaner.toml does not exist") from None
     except ValueError as error:
         raise Refused(f"cleaner.toml is not TOML: {error}") from None
-    if not validate._text(card.get("problem")):
+    if not isinstance(card.get("problem"), str) or not card["problem"].strip():
         raise Refused("cleaner.toml: write the problem it looks for")
     cases = card.get("cases")
-    if not isinstance(cases, dict) or not all(
-            isinstance(c, dict) and isinstance(c.get("expected"), list) and isinstance(c.get("files"), dict)
-            for c in cases.values()):
-        raise Refused("cleaner.toml: each case needs a list `expected` and a table `files`")
+    if not isinstance(cases, dict):
+        raise Refused("cleaner.toml: needs a table `cases`")
+    if wrong := [case for case, content in cases.items() if not is_case(content)]:
+        raise Refused(f"cleaner.toml: case {wrong[0]} needs `expected`, a list of lines of text, and `files`, a table from "
+                      "each file's path inside the case to its text")
     if {bool(case["expected"]) for case in cases.values()} != {True, False}:
         raise Refused("cleaner.toml: needs a case with a problem and a case without one")
     return cases
 
 
-def test(name):
-    failed = False
+def run_cases(name):
+    """(case, expected lines, lines found) for each planted case, the lines in one order."""
     for case, content in load_cases(name).items():
         with tempfile.TemporaryDirectory() as folder:
             for path, text in content["files"].items():
@@ -127,11 +139,17 @@ def test(name):
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text(text, encoding="utf-8")
             found = detect(name, folder, sorted(content["files"]))
-        ok = sorted(found) == sorted(content["expected"])
+        yield case, sorted(content["expected"]), sorted(found)
+
+
+def test(name):
+    failed = False
+    for case, expected, found in run_cases(name):
+        ok = found == expected
         failed |= not ok
         print(f"{name} / {case}: {'ok' if ok else 'FAILED'}")
         if not ok:
-            print(f"  expected: {content['expected']}\n  found:    {found}")
+            print(f"  expected: {expected}\n  found:    {found}")
     return not failed
 
 
@@ -150,9 +168,9 @@ def never_read_filter(globs):
     """
     parts = []
     for glob in globs:
-        glob = glob.removeprefix("./").strip("/")
-        if glob in ("", ".") or re.search(r"[\[\]{}\\|]|[@+?*!]\(|^!", glob):
+        if not validate.never_read_glob(glob):
             raise Refused(f".cleaners.toml: never_read does not take {glob!r}; use names with *, ** and ?")
+        glob = glob.removeprefix("./").strip("/")
         special = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
         parts.append("".join(special.get(bit) or re.escape(bit) for bit in re.split(r"(\*\*/|\*\*|\*|\?)", fold(glob))))
         parts[-1] = re.sub("\u00df|ss", "(?:\u00df|ss)", parts[-1])  # German: the capital of \u00df is SS
@@ -182,12 +200,16 @@ def copy_readable(repo, paths, hidden, folder):
 
 
 def repo_name(repo):
+    """host/owner/name from the remote, so repos of one name on two hosts differ; else local/ and the folder's name."""
     try:
-        url = git(repo, "remote", "get-url", "origin").strip()
+        url = git(repo, "remote", "get-url", "origin").strip().rstrip("/").removesuffix(".git")
     except Refused:
         url = ""
-    match = re.search(r"([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url)
-    return match[1] if match else "local/" + re.sub(r"[^\w.-]", "-", repo.name)
+    # A user or token in the URL stays out. shortcut: a URL with a port, or an ssh alias for a host, counts as local.
+    host, path = r"([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)", r"([\w.-]+(?:/[\w.-]+)+)"
+    match = (re.fullmatch(rf"(?:https?|ssh|git)://(?:[^/]*@)?{host}/+{path}", url)
+             or re.fullmatch(rf"(?:[^/@:]+@)?{host}:/*{path}", url))
+    return f"{match[1].lower()}/{match[2]}" if match else "local/" + re.sub(r"[^\w.-]", "-", repo.name)
 
 
 def version():
@@ -201,21 +223,32 @@ def version():
         return "unknown"
 
 
+def is_evidence(name, repo, commit):
+    """True when the run can count towards a higher level: a commit holds the cleaner, and repo names one repository."""
+    files = [f"cleaners/{name}/{file}" for file in ("cleaner.toml", "detect.py")]
+    return (validate.COMMIT.fullmatch(commit) is not None and not repo.startswith("local/")
+            and len(git(ROOT, "ls-files", "--", *files).splitlines()) == len(files))
+
+
 def shadow(name, repo, hidden):
     """Run one cleaner in shadow and record the run. True when it could check."""
     problem, found = None, []
     try:
-        load_cases(name)
+        if wrong := [case for case, expected, found in run_cases(name) if found != expected]:
+            raise Refused(f"it fails its own cases ({', '.join(wrong)}); see: python3 cleaner.py test {name}")
         # shortcut: copies every readable file on each run; hand over a git worktree if a repo is too big for that.
         with tempfile.TemporaryDirectory() as folder:
             paths = [p for p in git(repo, "ls-files", "-z").split("\0") if p]
+            if broken := [p for p in paths if p.splitlines() != [p]]:
+                raise Refused(f"a tracked file has a line break in its name, so its path cannot be listed: {ascii(broken[0])}")
             copy_readable(repo, paths, hidden, folder)
             found = detect(name, folder, paths)
     except (Refused, OSError) as error:
         problem = str(error)
-    now = datetime.now().astimezone()
-    entry = {"ts": now.isoformat(timespec="seconds"), "cleaner": name, "repo": repo_name(repo), "version": version(),
-             "level": "shadow", "outcome": "failed" if problem else "reported" if found else "noop", "cost_usd": 0}
+    now, target, commit = datetime.now().astimezone(), repo_name(repo), version()
+    entry = {"ts": now.isoformat(timespec="seconds"), "cleaner": name, "repo": target, "version": commit, "level": "shadow",
+             "outcome": "failed" if problem else "reported" if found else "noop", "cost_usd": 0,
+             "evidence": is_evidence(name, target, commit)}
     line = json.dumps(entry)
     if errors := validate.check_ledger(line):
         raise Refused(f"the ledger line is invalid: {errors}")
@@ -228,6 +261,9 @@ def shadow(name, repo, hidden):
             print("  " + item.encode("utf-8", "replace").decode("utf-8"))
     else:
         print(f"{name}: {'FAILED, ' + problem if problem else 'nothing to do'}")
+    if not entry["evidence"]:
+        print(f"{name}: a test run, no evidence for a higher level: that takes a committed cleaner, with nothing changed or "
+              "new in this folder, and a repo with a remote address")
     with open(RUNS / "ledger.jsonl", "a", encoding="utf-8") as handle:
         handle.write(line + "\n")
     return not problem
@@ -282,7 +318,7 @@ def main(argv):
                 return 0 if all([test(p.parent.name) for p in sorted(CLEANERS.glob("*/cleaner.toml"))]) else 1
             case ["run", target]:
                 return 0 if run(target) else 1
-    except Refused as error:
+    except (Refused, OSError) as error:
         print(error, file=sys.stderr)
         return 1
     print(__doc__, file=sys.stderr)

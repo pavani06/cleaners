@@ -22,6 +22,11 @@ CARD = 'problem = "x"\n[cases.a]\nexpected = ["README.md"]\nfiles = {"README.md"
 LEAK = "import pathlib\nfor p in pathlib.Path('.').rglob('*'):\n    if p.is_file() and 'secret' in p.read_text(): print(p)"
 
 
+# Put before a detector under test: it passes CARD's cases, whose folders have no rules file, and leaves the target to it.
+PASSES = "import os, sys\nif not os.path.exists('.cleaners.toml'):\n" \
+         "    print('README.md' * os.path.exists('README.md'), end='')\n    sys.exit()\n"
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -90,8 +95,79 @@ class Factory(Base):
         self.make("one-case", "", CARD.split("[cases.b]")[0])
         self.assertIn("a case without one", self.call("test", "one-case")[1])
 
+    def test_a_card_filled_in_wrongly_is_refused_with_its_case(self):
+        good = 'expected = ["README.md"]\nfiles = {"README.md" = "x"}'
+        for number, bad in enumerate((
+                'expected = ["README.md"]\nfiles = {"README.md" = 42}', 'expected = [1]\nfiles = {"README.md" = "x"}',
+                'expected = [" "]\nfiles = {"README.md" = "x"}', 'expected = ["a\\nb"]\nfiles = {"README.md" = "x"}',
+                'expected = "x"\nfiles = {}', 'expected = ["x"]', 'expected = ["x"]\nfiles = {"../out.md" = "x"}',
+                'expected = ["x"]\nfiles = {"/out.md" = "x"}', 'expected = ["x"]\nfiles = {"a\\u0000" = "x"}')):
+            with self.subTest(bad):
+                self.assertIn(good, CARD)
+                self.make(f"bad-{number}", "", CARD.replace(good, bad))
+                code, out = self.call("test", f"bad-{number}")
+                self.assertEqual(code, 1)
+                self.assertIn("case a needs", out)
+        self.make("blank", "", CARD.replace('"x"', '" "', 1))
+        self.assertIn("write the problem", self.call("test", "blank")[1])
+        self.make("clash", "", CARD.replace('{"README.md" = "x"}', '{"a" = "x", "a/b" = "x"}'))
+        self.assertEqual(self.call("test", "clash")[0], 1)
+
 
 class Run(Base):
+    def make(self, name, detector, card=CARD):
+        super().make(name, PASSES + detector, card)
+
+    def test_a_cleaner_that_fails_its_own_cases_does_not_run(self):
+        Base.make(self, "look", "")
+        self.rules()
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 1)
+        self.assertIn("fails its own cases (a)", out)
+        self.assertEqual(self.ledger()[0]["outcome"], "failed")
+
+    def test_a_file_name_with_a_line_break_is_a_failure_and_not_silence(self):
+        self.make("look", "")
+        for name in ("two\nlines.md", "two\rlines.md", "two\u2028lines.md"):
+            with self.subTest(ascii(name)):
+                self.add({name: "x"})
+                self.rules()
+                code, out = self.call("run", self.repo)
+                self.assertEqual(code, 1)
+                self.assertIn("line break in its name", out)
+                self.assertEqual(self.ledger()[-1]["outcome"], "failed")
+                (self.repo / name).unlink()
+                self.git("add", "-A")
+
+    def test_repos_of_one_name_on_two_hosts_differ(self):
+        cases = {
+            "https://github.com/o/r.git": "github.com/o/r", "git@github.com:o/r.git": "github.com/o/r",
+            "ssh://git@GitHub.com/o/r/": "github.com/o/r", "https://me:token@gitlab.com/group/sub/r": "gitlab.com/group/sub/r",
+            "me@example.org:/srv/git/r.git": "example.org/srv/git/r",
+            # Not one repository for sure: a folder, an ssh alias, a port, a server with no owner in the path.
+            "/home/me/o/r.git": "local/target", "../o/r": "local/target", "file:///srv/a.b/o/r": "local/target",
+            "work:o/r.git": "local/target", "ssh://git@example.org:2222/o/r": "local/target",
+            "https://example.org/r.git": "local/target",
+        }
+        self.assertEqual(cleaner.repo_name(self.repo), "local/target")
+        self.git("remote", "add", "origin", "x")
+        for url, name in cases.items():
+            with self.subTest(url):
+                self.git("remote", "set-url", "origin", url)
+                self.assertEqual(cleaner.repo_name(self.repo), name)
+
+    def test_only_a_committed_cleaner_in_a_repo_with_a_host_is_evidence(self):
+        commit, host = "a" * 40, "github.com/o/r"
+        for args, evidence in ((("docs-refs", host, commit), True), (("docs-refs", "local/r", commit), False),
+                               (("docs-refs", host, commit + "-dirty"), False), (("docs-refs", host, "unknown"), False),
+                               (("not-in-git", host, commit), False)):
+            with self.subTest(args):
+                self.assertEqual(cleaner.is_evidence(*args), evidence)
+        self.make("look", "")
+        self.rules()
+        self.assertIn("a test run", self.call("run", self.repo)[1])
+        self.assertIs(self.ledger()[0]["evidence"], False)
+
     def test_notes_what_it_would_report_and_leaves_the_repo_as_it_was(self):
         self.make("look", "print('found it'); open('new.txt', 'w').write('x')")
         self.rules()

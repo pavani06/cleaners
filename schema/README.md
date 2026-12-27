@@ -11,8 +11,8 @@ A target repo opts in with `.cleaners.toml` at its root: which cleaners run ther
 | `paths.allow` | no | Globs a cleaner may write. |
 | `paths.protected` | no | Globs that always need the owner, whatever the level. |
 | `privacy.providers` | yes | Which model providers may read the repo: a non-empty list from `claude`, `codex`. Required so that nobody runs a cleaner on a repo before this is decided. |
-| `privacy.never_read` | no | Globs no cleaner opens or sends to a provider. |
-| `cleaners.<id>.enabled` | yes | `true` or `false`. `<id>` is lowercase letters, digits and hyphens. |
+| `privacy.never_read` | no | Globs no cleaner opens or sends to a provider: names with `*`, `**` and `?`. Another pattern symbol, or a glob that names no file, is a fault. |
+| `cleaners.<id>.enabled` | yes | `true` or `false`. `<id>` is a lowercase letter, then lowercase letters, digits and hyphens. |
 | `cleaners.<id>.level` | yes | The cleaner's level in this repo (below). |
 | `cleaners.<id>.schedule` | no | A cron line or an event name. |
 | `cleaners.<id>.outputs` | no | What one run may write, and how many: `issue`, `comment`, `label`, `pr`, each a count. |
@@ -20,6 +20,8 @@ A target repo opts in with `.cleaners.toml` at its root: which cleaners run ther
 ### Levels
 
 A level belongs to one cleaner in one repo. It changes only by a PR to that repo's rules file, which the owner merges.
+
+A cleaner that tries something the rules do not allow is suspended at once, without waiting for the owner. It runs again only after the owner merges a PR to the rules file that sets a lower level; one already in `shadow` comes back in `shadow`. Nothing suspends a cleaner yet: today only `shadow` runs, and it writes nothing in the repo.
 
 | Level | The cleaner | Outputs the validator allows |
 |---|---|---|
@@ -37,9 +39,10 @@ One JSON object per line, appended once per run, metadata only: no text from a t
 |---|---|---|
 | `ts` | yes | When the run ended, ISO 8601 with its offset. |
 | `cleaner` | yes | The cleaner's id. |
-| `repo` | yes | `owner/name`. |
-| `version` | yes | The cleaners commit that ran. |
+| `repo` | yes | `host/owner/name` from the repo's remote, such as `github.com/example/target`; `local/` and the folder's name when there is no such address. |
+| `version` | yes | The full hash of the cleaners commit that ran, with `-dirty` when something in the folder was changed or new; `unknown` without git history. |
 | `level` | yes | The level the run had. |
-| `outcome` | yes | `noop` (nothing to do), `reported`, `proposed`, `merged`, `blocked` (a gate refused the result) or `failed` (the run could not check). |
+| `outcome` | yes | `noop` (nothing to do), `reported`, `proposed`, `merged`, `blocked` (a gate refused the result) or `failed` (the run could not check). Only `propose` and above have `proposed`, and only the merge levels `merged`. |
 | `cost_usd` | yes | Model cost of the run; 0 when the detector ended it. |
-| `pr` | no | The pull request the run opened or merged. |
+| `pr` | no | The pull request the run opened or merged. Required with `proposed` and `merged`; refused with `noop` and `reported`, and in `shadow` and `report`. |
+| `evidence` | yes | `true` when the run can count towards a higher level: `version` is a commit that holds the cleaner, and `repo` has its host. `false` marks a test run. |
