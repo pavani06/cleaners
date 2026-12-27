@@ -1,6 +1,6 @@
 """Print each relative link in a tracked Markdown file that names no tracked file or folder.
 
-Not checked: a link out of the repo, such as GitHub's ../../issues, and one with a backslash or unpaired parentheses.
+Not checked: a link out of the repo, such as GitHub's ../../issues, and one with unpaired or nested parentheses.
 """
 import re
 import sys
@@ -20,8 +20,8 @@ folders = {str(parent) for path in paths for parent in Path(path).parents}
 for doc in sorted(p for p in paths if p.endswith(".md") and Path(p).is_file()):
     for number, line in prose(Path(doc).read_text(encoding="utf-8", errors="replace")):
         for target in LINK.findall(CODE.sub("", line)):
-            link = target[1:-1] if target.startswith("<") else target
-            if SCHEME.match(link.lower()) or link.startswith("//") or "\\" in link:
+            link = target[1:].removesuffix(">") if target.startswith("<") else target
+            if SCHEME.match(link.lower()) or link.startswith("//"):
                 continue
             link = unquote(link.split("#")[0].split("?")[0])
             path = normpath(link.lstrip("/") or "." if link.startswith("/") else join(dirname(doc), link))
