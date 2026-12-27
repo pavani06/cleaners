@@ -79,6 +79,8 @@ O motor verifica os arquivos do commit e ignora edições locais. As regras loca
 
 O motor mostra o endereço da issue e reutiliza uma issue aberta com o mesmo título e os mesmos achados. Se os achados mudarem, pode abrir outra. As anteriores ficam como estão. Rode uma cópia por vez para evitar duplicatas. Um relatório com mais de 65.536 caracteres fica só na máquina. Se houver recusa ou falha na entrega, o comando termina com erro. Se a resposta demorar além do limite, confira o repositório antes de repetir porque o GitHub pode já ter criado a issue.
 
+Use uma cópia com os arquivos necessários já baixados. Se faltarem objetos do Git, a execução falha. Mesmo uma rodada que não conta para promoção pode publicar. Para voltar às anotações locais, troque o nível para `shadow` e remova `outputs` na mesma alteração das regras.
+
 ## Criar o seu cleaner
 
 Exemplo: um cleaner que acha anotações `FIXME` esquecidas.

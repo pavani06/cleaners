@@ -92,7 +92,9 @@ class Undelivered(Refused):
 def git_env():
     # A GIT_* setting of the person's shell can point git at another repo; optional locks would write in the target's .git.
     return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | {
-        "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
+        "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1",
+        # Missing blobs must fail locally, including on older git without GIT_NO_LAZY_FETCH.
+        "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
 
 
 def git(repo, *args):
@@ -320,7 +322,8 @@ def github(method, path, token, payload=None):
             connection.request(method, path, body=json.dumps(payload).encode() if payload else None, headers=headers)
             response = connection.getresponse()
             if response.status != (201 if method == "POST" else 200):
-                raise Undelivered(f"GitHub answered {method} with status {response.status}")
+                unsure = ". The issue may already exist" if method == "POST" and response.status >= 500 else ""
+                raise Undelivered(f"GitHub answered {method} with status {response.status}{unsure}")
             return json.loads(response.read())
     except (OSError, http.client.HTTPException, ValueError, RecursionError) as error:
         unsure = "; the issue may exist, and the next run looks for it" if method == "POST" else ""
@@ -357,14 +360,15 @@ def open_issue(name, target, found, commit):
     path, page = f"/repos/{slug[1]}/issues", 1
     while True:
         issues = github("GET", f"{path}?state=open&per_page=100&page={page}", token)
-        if not isinstance(issues, list) or not all(
-                isinstance(issue, dict) and isinstance(issue.get("title"), str) and "body" in issue for issue in issues):
+        if not isinstance(issues, list):
             raise Undelivered("GitHub's list of issues is malformed; nothing was sent")
         for issue in issues:
             number = issue_number(issue)
+            if not isinstance(issue.get("title"), str) or not isinstance(issue.get("body", False), (str, type(None))):
+                raise Undelivered("GitHub returned an unreadable issue; nothing was sent")
             # GitHub's web editor saves CRLF line ends.
             if ("pull_request" not in issue and issue.get("title") == title
-                    and str(issue.get("body")).replace("\r\n", "\n").strip() == body.strip()):
+                    and (issue["body"] or "").replace("\r\n", "\n").strip() == body.strip()):
                 return f"https://github.com/{slug[1]}/issues/{number}", False
         if len(issues) < 100:
             break

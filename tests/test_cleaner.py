@@ -655,6 +655,29 @@ class Report(Base):
         self.assertIn("committed", out)
         self.connect.assert_not_called()
 
+    def test_report_does_not_fill_a_partial_clone(self):
+        self.make("look", PASSES + "pass")
+        self.add({"docs/other.md": "only on the server"})
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "docs")
+        self.git("config", "uploadpack.allowFilter", "true")
+        partial = self.folder / "partial"
+        self.git("clone", "-q", "--sparse", "--filter=blob:none", self.repo.as_uri(), str(partial))
+        self.repo = partial
+        before = self.git("count-objects", "-v")
+        code, out = self.call("run", partial)
+        self.assertEqual(self.git("count-objects", "-v"), before)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.ledger()[0]["outcome"], "failed")
+        self.connect.assert_not_called()
+
+    def test_unreadable_issue_body_stops_before_post(self):
+        self.findings()
+        self.replies((200, [{"title": "Cleaner look: findings", "number": 4, "body": []}]), (201, {"number": 5}))
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.ledger()[0]["outcome"], "failed")
+        self.assertEqual([call.args[0] for call in self.http.request.call_args_list], ["GET", "GET"])
+
     def test_issue_limit_is_explicit(self):
         self.findings()
         for outputs in ("", "outputs = { issue = 0 }", "outputs = { comment = 1 }"):

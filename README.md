@@ -79,6 +79,8 @@ The runner checks committed files, ignoring local edits. Local rules must match 
 
 The runner prints the issue URL. It reuses an open issue with the same title and findings. Changed findings can open a new issue. Old issues stay as they were. Run one copy at a time to avoid duplicates. A report above 65,536 characters stays local. A refusal or delivery failure exits with an error. If a request timed out, check the target before rerunning because GitHub may have created the issue.
 
+Use a clone with the needed files already downloaded. Missing Git objects fail the run. A run excluded from promotion evidence can still publish. To return to local notes, set the level to `shadow` and remove `outputs` in the same rules change.
+
 ## Make your own cleaner
 
 Example: a cleaner that finds forgotten `FIXME` notes.

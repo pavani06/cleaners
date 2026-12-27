@@ -42,7 +42,7 @@ One JSON object per line, appended once per run, metadata only: no text from a t
 | `repo` | yes | `host/owner/name` from the repo's remote, such as `github.com/example/target`; `local/` and the folder's name when there is no such address. |
 | `version` | yes | The full hash of the cleaners commit that ran, with `-dirty` when something in the folder was changed or new; `unknown` without git history. |
 | `level` | yes | The level the run had. |
-| `outcome` | yes | `noop` (nothing to do), `reported`, `proposed`, `merged`, `blocked` (a gate refused the result) or `failed` (the run could not check). Only `propose` and above have `proposed`, and only the merge levels `merged`. |
+| `outcome` | yes | `noop` (nothing to do), `reported`, `proposed`, `merged`, `blocked` (a gate refused the result) or `failed` (the run could not check or could not confirm delivery). Only `propose` and above have `proposed`, and only the merge levels `merged`. |
 | `cost_usd` | yes | Model cost of the run; 0 when the detector ended it. |
 | `pr` | no | The pull request the run opened or merged. Required with `proposed` and `merged`; refused with `noop` and `reported`, and in `shadow` and `report`. |
-| `evidence` | yes | `true` when the run can count towards a higher level: `version` is a commit that holds the cleaner, and `repo` has its host. `false` marks a test run. |
+| `evidence` | yes | `true` when the run can count towards a higher level: `version` is a commit that holds the cleaner, and `repo` has its host. `false` excludes the run from promotion evidence. It does not prevent a real issue from being opened. |
