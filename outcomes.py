@@ -53,6 +53,8 @@ def _distinct(what, records, checks, key):
         for field, valid in checks.items():
             if not valid(record[field]):
                 raise ValueError(f"{what} {number}: {field} is missing or invalid")
+        if "ts" in record:  # one instant can be written with many offsets
+            record = record | {"ts": datetime.fromisoformat(record["ts"])}
         if found.setdefault(key(record), record) != record:
             raise ValueError(f"{what} {number}: contradicts an earlier record with the same identity")
     return found
@@ -76,7 +78,7 @@ def summarize(cleaner, repo, observations, judgments, minutes, attempts):
     if not (PAIR["cleaner"](cleaner) and PAIR["repo"](repo)):
         raise ValueError("cleaner or repo is missing or invalid")
     sighted = _distinct("observation", observations, OBSERVATION, _case)
-    judged = _distinct("judgment", judgments, JUDGMENT, lambda r: (*_case(r), datetime.fromisoformat(r["ts"])))
+    judged = _distinct("judgment", judgments, JUDGMENT, lambda r: (*_case(r), r["ts"]))
     # One setup per pair, whatever its id, so that a second one is a contradiction and not a second cost.
     spent = _distinct("minutes", minutes, MINUTES,
                       lambda r: (r["cleaner"], r["repo"], r["kind"], r["kind"] != "setup" and r["id"]))
@@ -94,7 +96,7 @@ def summarize(cleaner, repo, observations, judgments, minutes, attempts):
 def _findings(sighted, judged):
     # A revision changes the verdict and keeps the case's place, so correcting an old case never pushes out a newer one.
     verdicts = {}
-    for record in sorted(judged, key=lambda r: datetime.fromisoformat(r["ts"])):
+    for record in sorted(judged, key=lambda r: r["ts"]):
         verdicts[record["case"]] = record["false"]
     last = list(verdicts.values())[-WINDOW:]
     goal = "insufficient" if len(last) < WINDOW else "met" if sum(last) <= MAX_FALSE else "missed"

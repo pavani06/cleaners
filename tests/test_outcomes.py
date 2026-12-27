@@ -97,6 +97,21 @@ class Findings(unittest.TestCase):
             with self.subTest(name), self.assertRaisesRegex(ValueError, reason):
                 summary(**records)
 
+    def test_c01_one_instant_written_with_two_offsets_is_one_judgment(self):
+        utc = judge(1, True, "a")
+        local = utc | {"ts": "2026-12-01T07:01:00-03:00"}
+        for judgments in ([utc, local], [local, utc]):
+            with self.subTest(judgments):
+                found = summary([seen("a")], judgments)["findings"]
+                self.assertEqual((found["pending"], found["judged"], found["false"]), (0, 1, 1))
+                with self.assertRaisesRegex(ValueError, "contradicts"):
+                    summary([seen("a")], [judgments[0], judgments[1] | {"false": False}])
+
+    def test_c01_a_verdict_is_only_true_or_false(self):
+        for value in (2, 1, 0, "false", None):
+            with self.subTest(value), self.assertRaisesRegex(ValueError, "judgment 1: false is missing or invalid"):
+                summary([seen("a")], [judge(1, value, "a")])
+
     def test_c02_the_goal_needs_ten_judgments_and_at_most_two_false(self):
         cases = [([], 0, 0, "insufficient"), ([False] * 9, 9, 0, "insufficient"), ([True] * 9, 9, 9, "insufficient"),
                  ([False] * 8 + [True] * 2, 10, 2, "met"), ([False] * 7 + [True] * 3, 10, 3, "missed")]
@@ -168,6 +183,11 @@ class History(unittest.TestCase):
                 group, = summary(attempts=[record], pair=record)["history"]
                 self.assertEqual((group["attempts"], group["supporting"], group["excluded"]),
                                  (1, {}, {"unidentifiable": 1}))
+
+    def test_c04_evidence_is_only_true_or_false(self):
+        for value in ("false", "true", 1, 0, None):
+            with self.subTest(value), self.assertRaisesRegex(ValueError, "attempt 1: evidence is missing or invalid"):
+                summary(attempts=[attempt("s1", evidence=value)])
 
     def test_c04_targets_levels_and_versions_are_never_pooled(self):
         attempts = [attempt("s1"), attempt("s2", version=V2), attempt("s3", "created", "report", V2),
