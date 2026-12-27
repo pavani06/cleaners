@@ -4,6 +4,7 @@ import pathlib
 import random
 import sys
 import unittest
+from datetime import datetime
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -29,6 +30,10 @@ def seen(case, pair=PAIR):
 
 def judge(number, false=False, case=None, pair=PAIR):
     return pair | {"case": case or f"c{number}", "ts": f"2026-12-01T10:{number:02}:00+00:00", "false": false}
+
+
+def at(case, ts, false=False):
+    return PAIR | {"case": case, "ts": ts, "false": false}
 
 
 def spend(kind, minutes, id="t1", pair=PAIR):
@@ -115,6 +120,50 @@ class Findings(unittest.TestCase):
                 self.assertEqual((found["pending"], found["judged"], found["false"]), (0, 1, 1))
                 with self.assertRaisesRegex(ValueError, "contradicts"):
                     summary([seen("a")], [judgments[0], judgments[1] | {"false": False}])
+
+    def test_c01_judgments_a_microsecond_apart_keep_their_order(self):
+        # c0 is judged again just after c1, so c1 is the case that leaves the last ten.
+        observations = [seen(f"c{n}") for n in range(11)]
+        later = [judge(n, n in (2, 3)) for n in range(2, 11)]
+        for first, second, third in [(".000001", ".000002", ".000003"), (".000003", ".00001", ".1"),
+                                     (",000001", ",000002", ",000003"), (".0000010", ".000002000", ".000003")]:
+            for clock, offset in [("10", "+00:00"), ("10", "Z"), ("07", "-03:00")]:
+                close = [at(case, f"2026-12-01T{clock}:00:00{fraction}{offset}", false)
+                         for case, fraction, false in [("c0", first, True), ("c1", second, False), ("c0", third, True)]]
+                for judgments in (close + later, (close + later)[::-1]):
+                    with self.subTest(judgments[0]["ts"], first=first):
+                        self.assertEqual(summary(observations, judgments)["findings"], {
+                            "pending": 0, "judged": 11, "false": 3, "last": {"judged": 10, "false": 3}, "goal": "missed"})
+
+    def test_c01_one_instant_with_fractions_of_different_length_is_one_judgment(self):
+        spellings = ["2026-12-01T10:00:00.1+00:00", "2026-12-01T10:00:00.100000Z", "2026-12-01T07:00:00,1000000-03:00"]
+        self.assertEqual(summary([seen("a")], [at("a", ts, True) for ts in spellings])["findings"]["judged"], 1)
+        for ts in spellings[1:]:
+            with self.subTest(ts), self.assertRaisesRegex(ValueError, "judgment 2: contradicts"):
+                summary([seen("a")], [at("a", spellings[0], True), at("a", ts, False)])
+
+    def test_c01_a_time_that_python_would_cut_is_refused(self):
+        exact = "judgment 1: ts has a fraction that cannot be kept exactly"
+        # Cut to microseconds, these three are one instant and the revision of c0 is lost: goal met instead of missed.
+        close = [at(case, f"2026-12-01T10:00:00.000000{digit}Z", false)
+                 for case, digit, false in [("c0", 1, True), ("c1", 2, False), ("c0", 3, True)]]
+        with self.subTest("eleven cases"), self.assertRaisesRegex(ValueError, f"^{exact}$"):
+            summary([seen(f"c{n}") for n in range(11)], close + [judge(n, n in (2, 3)) for n in range(2, 11)])
+        for ts in ("10:00:00.0000001+00:00", "10:00:00.0000001Z", "10:00:00,0000001+00:00", "07:00:00.1234567-03:00",
+                   "10:00:00.12345600000001+00:00", "100000.1234567+0000", "10:00:00.123456x+00:00",
+                   "10:00:00+00:00:00.0000001", "10:00:00-03:00:00,1234567", "10:00:00.5+01:00:00.1234567"):
+            with self.subTest(ts), self.assertRaisesRegex(ValueError, f"^{exact}$"):
+                summary([seen("a")], [at("a", f"2026-12-01T{ts}")])
+
+    def test_c01_a_fraction_in_the_offset_counts_or_is_refused(self):
+        # Python 3.11 and 3.12 drop the fraction of an offset below one second; later versions keep it.
+        plain, shifted = "2026-12-01T10:00:00+00:00", "2026-12-01T10:00:00+00:00:00.000001"
+        judgments = [at("a", shifted, True), at("a", plain, False)]
+        if datetime.fromisoformat(shifted) == datetime.fromisoformat(plain):
+            with self.assertRaisesRegex(ValueError, "judgment 1: ts has a fraction"):
+                summary([seen("a")], judgments)
+        else:  # the shifted one is the earlier instant, so the plain one revises it
+            self.assertEqual(summary([seen("a")], judgments)["findings"]["false"], 0)
 
     def test_c01_a_verdict_is_only_true_or_false(self):
         for value in (2, 1, 0, "false", None):

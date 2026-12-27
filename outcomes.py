@@ -3,6 +3,7 @@
 summarize() reads the records it is given and returns counts, minutes, fixed words and commit hashes of this project.
 It opens no file, sends nothing and decides no level: a level changes only in the target's rules file, by its owner.
 """
+import re
 import sys
 from collections import Counter
 from datetime import datetime
@@ -27,6 +28,14 @@ def _instant(v):
         return datetime.fromisoformat(v).tzinfo is not None
     except (TypeError, ValueError):
         return False
+
+
+def _cut(text):
+    """True when fromisoformat, which is silent about it, drops part of a fraction of the time or of its offset."""
+    # Zeros after the sixth digit lose nothing. Python 3.11 and 3.12 drop the whole fraction of an offset under a second.
+    return (re.search(r"[.,:]\d{6}0*[^0Z+-]", text) is not None
+            or re.search(r"[+-][\d:]*[.,]\d*[1-9]\d*$", text) is not None
+            and not datetime.fromisoformat(text).utcoffset().microseconds)
 
 
 def _version(v):
@@ -54,6 +63,8 @@ def _distinct(what, records, checks, key):
             if not valid(record[field]):
                 raise ValueError(f"{what} {number}: {field} is missing or invalid")
         if "ts" in record:  # one instant can be written with many offsets
+            if _cut(record["ts"]):
+                raise ValueError(f"{what} {number}: ts has a fraction that cannot be kept exactly")
             record = record | {"ts": datetime.fromisoformat(record["ts"])}
         if found.setdefault(key(record), record) != record:
             raise ValueError(f"{what} {number}: contradicts an earlier record with the same identity")
@@ -70,7 +81,8 @@ def summarize(cleaner, repo, observations, judgments, minutes, attempts):
     Each argument after repo is a list of dicts with exactly these fields, besides cleaner and repo:
       observations  case: the owner's opaque id of one finding, the same at every sighting
       judgments     case, ts (ISO 8601 with offset), false (True for a false finding); a later ts revises the case, and the
-                    last ten go by each case's latest ts
+                    last ten go by each case's latest ts. Microseconds are the limit: a ts with more than six
+                    decimals is refused, unless the rest are zeros
       minutes       id, kind (avoided, setup, triage, recovery or upkeep), minutes (None when unknown). A rerun repeats
                     the id. Setup counts once per pair. A kind with no record is unknown: a cost of zero is recorded as 0
       attempts      id (one per slot), level, version, disposition, evidence (as in the ledger)
