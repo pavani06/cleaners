@@ -24,7 +24,8 @@ CREATES = [*LISTS, ("GET", REPO), ("GET", f"{REPO}/labels/maintenance"), ("POST"
 def remote_issue(number, title="Cleaner look: findings", body=BODY, labels=("maintenance",), state="open"):
     """An issue of team/project with the fields GitHub gives for its state and place."""
     api = "https://api.github.com" + REPO
-    return {"number": number, "title": title, "body": body, "state": state, "labels": [{"name": name} for name in labels],
+    return {"id": 1000 + number, "node_id": f"I_{number}", "number": number, "title": title, "body": body, "state": state,
+            "labels": [{"name": name} for name in labels],
             "url": f"{api}/issues/{number}", "repository_url": api, "html_url": f"{URL}{number}"}
 
 
@@ -35,7 +36,7 @@ class FakeGitHub:
         self.tip, self.push = tip, True
         self.labels = {"maintenance": {"name": "maintenance", "archived_at": None}}
         self.issues, self.requests = [], []
-        self.on_post = None  # None, or what goes wrong with a creation
+        self.on_post = None  # None, what goes wrong with a creation, or (number stored, changes to a reply that names #1)
 
     def __call__(self, host, timeout):
         assert host == "api.github.com", host
@@ -65,6 +66,10 @@ class FakeGitHub:
                 return None, None
             labels = [] if self.on_post == "drops label" else payload.get("labels", [])
             made = self.add(payload["title"], payload["body"], labels)
+            if isinstance(self.on_post, tuple):
+                number, changes = self.on_post
+                self.issues[:] = [remote_issue(number, payload["title"], payload["body"], labels)]
+                return 201, [] if changes is None else made | changes
             # The reply below still claims the exact issue #1, whatever is stored.
             if self.on_post == "stores nothing":
                 self.issues.clear()
@@ -139,13 +144,13 @@ class Delivery(Base):
         self.hub.requests = []
         get = lambda path: cleaner.github("GET", path, "test-token")
         # Through JSON, as after a restart from disk.
-        return delivery.reconcile(json.loads(json.dumps(expected or self.sent[0])), get, claimed=self.url,
+        return delivery.reconcile(json.loads(json.dumps(expected or self.sent[0])), get, claimed=self.transport.claimed,
                                   simulated=True)
 
     def reconcile_pages(self, *pages):
         """Reconcile against scripted pages, all of which must be read."""
         pages = list(pages)
-        got = delivery.reconcile(self.sent[0], lambda path: pages.pop(0), claimed=self.url, simulated=True)
+        got = delivery.reconcile(self.sent[0], lambda path: pages.pop(0), claimed=self.transport.claimed, simulated=True)
         return got, len(pages)
 
     def assert_delivers(self, url):
@@ -297,8 +302,47 @@ class Delivery(Base):
         def get(_):
             raise RuntimeError("from another copy of the runner")
         expected = {"path": f"{REPO}/issues", "title": "t", "body": "b"}
-        self.assert_receipt(delivery.reconcile(expected, get, claimed=None, simulated=True), "uncertain")
-        self.assert_receipt(delivery.reconcile({}, lambda path: [], claimed=None, simulated=True), "uncertain")
+        self.assert_receipt(delivery.reconcile(expected, get, claimed={}, simulated=True), "uncertain")
+        self.assert_receipt(delivery.reconcile({}, lambda path: [], claimed={}, simulated=True), "uncertain")
+
+    def test_b03_an_issue_the_reply_named_limits_the_confirmation_even_when_the_run_refused_the_reply(self):
+        gone = dict.fromkeys(delivery.IDENTITY)
+        other = "https://github.com/team/other/issues/1"
+        # What the reply says, whether the runner accepts it, and whether a stored #1 or #7 may then be confirmed.
+        for name, changes, accepted, first, seventh in (
+                ("complete", {}, True, True, False),
+                ("empty labels", {"labels": []}, False, True, False),
+                ("other label", {"labels": [{"name": "other"}]}, False, True, False),
+                ("no labels field", {"labels": None}, False, True, False),
+                ("no number, but its address", {"number": None}, False, True, False),
+                ("only its page", gone | {"html_url": URL + "1"}, False, True, False),
+                ("only its id", gone | {"id": 1001}, False, True, False),
+                ("only its node id", gone | {"node_id": "I_1"}, False, True, False),
+                ("only its API address", gone | {"url": f"https://api.github.com{REPO}/issues/1"}, False, True, False),
+                ("only its number, no label", gone | {"number": 1, "labels": []}, False, True, False),
+                ("impossible number", gone | {"number": 0}, False, False, False),
+                ("number that is no number", gone | {"number": [1]}, False, False, False),
+                ("page of another repository", {"html_url": other}, True, False, False),
+                ("page of another repository, no label", {"html_url": other, "labels": []}, False, False, False),
+                ("only another repository", gone | {"repository_url": "https://api.github.com/repos/a/b"},
+                 False, False, False),
+                ("another letter case", {"html_url": URL.upper() + "1"}, True, True, False),
+                ("nothing that names an issue", gone, False, True, True),
+                ("not an issue at all", None, False, True, True)):
+            for stored, confirmed in ((1, first), (7, seventh)):
+                with self.subTest(name, stored=stored):
+                    self.hub.issues, self.hub.on_post = [], (stored, changes)
+                    self.assert_receipt(self.deliver(), "uncertain")
+                    self.assertEqual((self.code, self.url), (0, URL + "1") if accepted else (1, None), self.out)
+                    self.assertEqual(self.hub.requests, CREATES)
+                    self.assertEqual(self.hub.issues, [remote_issue(stored)])
+                    for _ in range(2):
+                        got = self.reconcile()
+                        self.assert_receipt(got, *(("created", f"{URL}{stored}") if confirmed else ("uncertain",)))
+                        self.assertEqual(self.hub.requests, [LISTS[1]])
+                        self.assert_no_write([remote_issue(stored)])
+                        if not confirmed:
+                            self.assertIn(f"issues/{stored} holds this report", got["reason"])
 
     def test_b03_every_page_is_read_and_an_issue_that_moves_between_pages_counts_once(self):
         self.hub.on_post = "lost reply"

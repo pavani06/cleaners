@@ -8,6 +8,8 @@ exist: hold the pair, never send again, and call reconcile.
 """
 import cleaner
 
+IDENTITY = ("id", "node_id", "number", "url", "repository_url", "html_url")  # how GitHub names one issue
+
 
 def receipt(disposition, simulated, url=None, reason=None):
     return {"disposition": disposition, "url": url, "reason": reason, "simulated": simulated}
@@ -17,13 +19,17 @@ def recording(github, record):
     """cleaner.github for one run, but record gets the exact report before each write. When record raises, nothing is sent.
 
     `sent` on the result turns true once record has returned, just before the write starts. If record raises, it stays false.
+    `claimed` holds what the reply to the write said names the issue, kept before open_issue can refuse that reply.
     """
     def transport(method, path, token, payload=None):
         if method != "GET":
             record({"path": path, **payload})
             transport.sent = True
-        return github(method, path, token, payload)
-    transport.sent = False
+        answer = github(method, path, token, payload)
+        if method != "GET" and isinstance(answer, dict):
+            transport.claimed = {key: answer[key] for key in IDENTITY if answer.get(key) is not None}
+        return answer
+    transport.sent, transport.claimed = False, {}
     return transport
 
 
@@ -42,7 +48,7 @@ def settle(entry, sent, url, *, simulated):
 def reconcile(expected, get, *, claimed, simulated):
     """Look for the report that recording saved. get(path) returns GitHub's JSON, so nothing here can write.
 
-    claimed is the URL open_issue returned, or None when it returned none. Evidence that disagrees keeps the hold.
+    claimed is that of the run's recording. It can only rule an issue out, never confirm one. Pass {} when it was lost.
     open_issue cannot do this: it stops at the first match, needs the old default branch tip, and writes when none matches.
     An absent issue stays uncertain, because GitHub may list it later or someone may have closed it.
     """
@@ -66,6 +72,10 @@ def reconcile(expected, get, *, claimed, simulated):
                 if exact:
                     check_place(issue, repo, number)
                     cleaner.check_issue_label(issue, expected.get("labels", [None])[0], issue["html_url"])
+                    for key, value in claimed.items():
+                        if str(issue.get(key)).lower() != str(value).lower():
+                            raise cleaner.Undelivered(f"{issue['html_url']} holds this report, but the reply to the "
+                                                      f"creation named another {key}")
             if len(issues) < 100:
                 break
             page += 1
@@ -73,8 +83,6 @@ def reconcile(expected, get, *, claimed, simulated):
         if len(matches) != 1:
             raise cleaner.Undelivered(f"{len(matches)} open issues hold exactly this report, not one")
         url = f"https://github.com/{repo.removeprefix('/repos/')}/issues/{matches[0]}"
-        if claimed not in (None, url):
-            raise cleaner.Undelivered(f"GitHub answered the creation with {claimed}, but the report is in {url}")
     except Exception as error:  # any doubt holds the pair; `python3 cleaner.py` also has its own copy of Refused
         return receipt("uncertain", simulated, reason=f"{type(error).__name__}: {error}")
     return receipt("created", simulated, url)
