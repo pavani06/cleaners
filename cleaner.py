@@ -195,7 +195,7 @@ def version():
         return "unknown"  # a downloaded archive has no git history
     try:
         # Not `describe --dirty`: it rewrites .git/index here. Untracked files count: a new cleaner is one.
-        changed = git(ROOT, "status", "--porcelain")
+        changed = git(ROOT, "status", "--porcelain", "--untracked-files=normal")
         return git(ROOT, "rev-parse", "HEAD").strip() + ("-dirty" if changed else "")
     except Refused:
         return "unknown"

@@ -293,6 +293,7 @@ class Run(Base):
         fresh = tool / "cleaners" / "fresh"  # a cleaner not yet in git runs code no commit holds
         fresh.mkdir()
         (fresh / "detect.py").write_text("")
+        subprocess.run(git + ["config", "status.showUntrackedFiles", "no"], check=True)  # a setting of the person's
         run()
         self.assertEqual(version(), commit + "-dirty")
         shutil.rmtree(fresh)
