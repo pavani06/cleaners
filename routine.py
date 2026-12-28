@@ -867,7 +867,8 @@ def tick(state, id, clock, destination=None):
     """Run the cleaner of this id if its slot is due now, and return what run_due returns, with `simulated`.
 
     destination is (name, github): a text and a function with the signature of cleaner.github. Without one every request
-    is refused, so a finding at report ends blocked. Refused while this process is in another tick.
+    is refused, so a check at report that succeeded with findings ends blocked. When the check itself failed, the slot ends
+    failed. Refused while this process is in another tick.
     """
     simulated, alone = destination is not None, _ticking
 
