@@ -28,12 +28,18 @@ For the caller:
 
 One attempt end to end, over the calls above:
 - tick(state, id, clock, destination) is run_due with the cleaner of the id as callback. destination is (name, github), and
-  no live one exists: leave it out and nothing is ever sent. It returns what run_due returns, with a fixed text as reason.
+  no live one exists: leave it out and nothing is ever sent. It returns what run_due returns, with a fixed text as reason,
+  and `simulated`. With a destination that is True, and every reason it stores begins with "simulated: ", as do those of
+  reconcile and the evidence it gives. What a person gives resolve stays as given.
+- One tick at a time in a process: a second one, in another thread or inside the first, is Refused and uses no slot.
+- The notes and the ledger line go to `runs` beside the tool, or where that leads. When this could be in an enrolled target,
+  or the ledger file is a link, the slot ends blocked with not_sent and nothing is written there.
 - A held slot whose report may exist: reconcile(state, id, clock, destination) reads the destination, never sends, and
   resolves the slot as created only when the destination shows that one report. Until then the slot stays held, and a
-  person can look there and call resolve.
+  person can look there and call resolve. After an interrupted attempt, created means the destination has exactly one open
+  issue with this report's text; who opened it stays unknown.
 - value(state, id, clock, repo, records) sums up what the cleaner was worth, from status, the attempts and the person's
-  records. A held slot counts as uncertain.
+  records. A held slot counts as uncertain, and so does an attempt at shadow that somebody resolved as created or reused.
 - Two private files per id stay in the state folder: <id>.attempts, a row for each attempt that got far enough to be
   counted, and <id>.report, the last report about to be sent and what the reply to it said. Only a running tick writes them.
 - Accepted limit: when the disk refuses the save of the report or of its reply, then its removal and then the answer of the
@@ -55,6 +61,7 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
@@ -515,13 +522,14 @@ def retire(state, id, clock):
         db.execute("UPDATE pairs SET retired = ? WHERE id = ?", (now.isoformat(), id))
 
 
-def run_due(state, id, clock, callback):
+def run_due(state, id, clock, callback, mark=""):
     """Call callback((repo, cleaner), slot) if this minute is an unused slot of the id and its rules allow it now.
 
     callback returns a receipt: a dict with `disposition`, one of DISPOSITIONS, `transmission`, one of TRANSMISSIONS, and
     an optional `reason`; its other keys are not read. A plain disposition counts as an unknown transmission. The id is
     held after uncertain, after blocked unless not_sent, and after a receipt of failed, noop or local_only unless not_sent.
     created and reused never hold it, even with an unknown transmission, so callback must confirm the report before either.
+    mark is put before every reason.
     Returns {slot, state, reason} for the slot this call settled, or None when there was none: not due, or the slot was
     already taken. Earlier unused slots are marked missed.
     """
@@ -538,8 +546,8 @@ def run_due(state, id, clock, callback):
                                                (pair["id"], slot)).fetchone():
                 return None
             if reason := "an earlier slot is unresolved" if _held(db, pair) else MOVED if None in looks else "":
-                _record(db, pair, slot, "blocked", reason, transmission="not_sent")
-                return {"slot": slot, "state": "blocked", "reason": reason}
+                _record(db, pair, slot, "blocked", mark + reason, transmission="not_sent")
+                return {"slot": slot, "state": "blocked", "reason": mark + reason}
             # Locked before "started" is on disk and until the answer is, so started without the lock means interrupted.
             fcntl.flock(attempt.enter_context(
                 _opened(f"{pair['id']}.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, folder)), fcntl.LOCK_EX)
@@ -567,14 +575,15 @@ def run_due(state, id, clock, callback):
             elif not reason and not due:
                 result["reason"] = "the new schedule does not have this slot"
             if result["reason"]:
+                result["reason"] = mark + result["reason"]
                 _settle(db, pair, slot, result["state"], result["reason"], transmission="not_sent")
                 return result
         repo = Target(pair["repo"])
         repo.folder = _name(target)
         disposition, reason, hold, sent = _receipt(callback((repo, pair["cleaner"]), slot))
         with _write(folder) as db:
-            _settle(db, pair, slot, disposition, reason, hold, sent)
-    return {"slot": slot, "state": disposition, "reason": reason}
+            _settle(db, pair, slot, disposition, mark + reason, hold, sent)
+    return {"slot": slot, "state": disposition, "reason": mark + reason}
 
 
 def resolve(state, id, slot, disposition, evidence):
@@ -645,6 +654,7 @@ def status(state, clock):
 # One scheduled attempt end to end. Only laboratory callers give it a destination.
 
 NO_RECORD = "the record of the attempts is unreadable"
+SIMULATED = "simulated: "  # begins every reason and evidence that came from a laboratory destination
 NO_REPORT = "no saved report for this slot; look at the destination before you acknowledge it"
 REASONS = {"noop": "nothing to report", "local_only": "the findings are in the local notes",
            "created": "the destination confirms the report", "reused": "the destination already had this report",
@@ -718,6 +728,18 @@ def _confined(temp):
         tempfile.tempdir = before
 
 
+_ticking = threading.Lock()  # held by the one tick of this process, which changes settings all of it shares
+
+
+def _tick_anew():
+    """A forked child has no tick of its own yet, whatever its parent was doing."""
+    global _ticking
+    _ticking = threading.Lock()
+
+
+os.register_at_fork(after_in_child=_tick_anew)
+
+
 def _nowhere(*_):
     import cleaner
     raise cleaner.Refused("there is no destination")
@@ -729,6 +751,18 @@ def _reader(github):
     return lambda path: github("GET", path, token)
 
 
+def _check_notes(folder):
+    """Raise an OSError unless what cleaner.run_one writes stays out of every active target, wherever its folder leads."""
+    import cleaner
+    runs = cleaner.RUNS if os.path.lexists(cleaner.RUNS) else cleaner.ROOT  # run_one makes a missing one there
+    with contextlib.closing(_load(folder)) as db, _opened(runs, HANDLE) as reached:
+        _outside(reached, {pair["folder"] for pair in _active(db)})
+        with contextlib.suppress(FileNotFoundError):
+            ledger = os.stat("ledger.jsonl", dir_fd=reached, follow_symlinks=False)
+            if stat.S_ISLNK(ledger.st_mode) or stat.S_ISREG(ledger.st_mode) and ledger.st_nlink > 1:
+                raise Refused("the ledger file is a link")
+
+
 def _attempt(folder, id, repo, name, slot, destination):
     """The callback of run_due: run this cleaner once, keep its private records and return its receipt."""
     import cleaner
@@ -738,10 +772,9 @@ def _attempt(folder, id, repo, name, slot, destination):
         return {"disposition": "blocked", "transmission": "not_sent", "reason": reason}
 
     try:
-        with contextlib.closing(_load(folder)) as db, _opened(cleaner.ROOT, HANDLE) as tool:
-            _outside(tool, {pair["folder"] for pair in _active(db)})
+        _check_notes(folder)
     except OSError:
-        return blocked("the folder of this tool is inside an enrolled target")
+        return blocked("the notes of this tool could land in an enrolled target")
     try:
         rows = _attempts(folder, id)
     except Refused as error:
@@ -799,17 +832,25 @@ def _attempt(folder, id, repo, name, slot, destination):
 
 
 def tick(state, id, clock, destination=None):
-    """Run the cleaner of this id if its slot is due now, and return what run_due returns.
+    """Run the cleaner of this id if its slot is due now, and return what run_due returns, with `simulated`.
 
     destination is (name, github): a text and a function with the signature of cleaner.github. Without one every request
-    is refused, so a finding at report ends blocked.
+    is refused, so a finding at report ends blocked. Refused while this process is in another tick.
     """
+    simulated, alone = destination is not None, _ticking
+
     def callback(pair, slot):
         with _confined(_name(folder)):
             return _attempt(folder, id, *pair, slot, destination)
 
-    with _state(state) as folder:
-        return run_due(_name(folder), id, clock, callback)
+    if not alone.acquire(blocking=False):
+        raise Refused("this process is already in a tick")
+    try:
+        with _state(state) as folder:
+            done = run_due(_name(folder), id, clock, callback, SIMULATED if simulated else "")
+        return done and done | {"simulated": simulated}
+    finally:
+        alone.release()
 
 
 def _shown(folder, id, clock):
@@ -823,8 +864,8 @@ def _shown(folder, id, clock):
 def reconcile(state, id, clock, destination):
     """Look at the destination for the saved report of the held slot and, once it is confirmed, resolve it as created.
 
-    Returns {slot, state, url, reason}. Anything but created leaves the slot held. It only reads the destination and writes
-    no private record.
+    Returns {slot, state, url, reason, simulated}. Anything but created leaves the slot held. It only reads the destination
+    and writes no private record. After an interrupted attempt nobody knows who opened the issue it confirms.
     """
     import delivery
     where, github = destination
@@ -849,9 +890,10 @@ def reconcile(state, id, clock, destination):
                                      transmission=report["transmission"], simulated=True)
         created = receipt["disposition"] == "created"
         if created:
-            resolve(_name(folder), id, slot, "created", receipt["url"])
+            resolve(_name(folder), id, slot, "created", SIMULATED + receipt["url"])
         disposition = "created" if created else "uncertain"
-        return {"slot": slot, "state": disposition, "url": receipt["url"], "reason": REASONS[disposition]}
+        return {"slot": slot, "state": disposition, "url": receipt["url"], "reason": SIMULATED + REASONS[disposition],
+                "simulated": True}
 
 
 def value(state, id, clock, repo, records):
@@ -866,8 +908,13 @@ def value(state, id, clock, repo, records):
         pair = _shown(folder, id, clock)  # before the attempts, so one that starts later is left out
         rows = _attempts(folder, id)
     slots = {row["slot"]: row for row in pair["slots"] if row["state"] != "due"}
-    tried = [{"cleaner": pair["cleaner"], "id": f"{id} {slot}",
-              "disposition": "uncertain" if slots[slot]["hold"] else slots[slot]["resolution"] or slots[slot]["state"],
+
+    def disposition(slot, level):
+        known = slots[slot]["resolution"] or slots[slot]["state"]
+        # A shadow attempt sends nothing, so no report can be its own, whatever a person resolved.
+        return "uncertain" if slots[slot]["hold"] or level == "shadow" and known in ("created", "reused") else known
+
+    tried = [{"cleaner": pair["cleaner"], "id": f"{id} {slot}", "disposition": disposition(slot, row["level"]),
               **{field: row[field] for field in ("repo", "level", "version", "evidence")}}
              for slot, row in rows.items() if slot in slots]
     without = Counter(row["state"] for slot, row in slots.items() if slot not in rows)

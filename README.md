@@ -102,7 +102,7 @@ level = "shadow"
 schedule = "0 18 * * 1-5"
 ```
 
-Enroll it with the same schedule and the repository's full path. The state folder must be outside every enrolled repository, and so must this project. `enroll` prints an id, which every other command takes:
+Enroll it with the same schedule and the repository's full path. The state folder must be outside every enrolled repository, and so must this project and its `runs/`, also when that is a link. `enroll` prints an id, which every other command takes:
 
 ```sh
 python3 routine.py enroll ../routine-state /full/path/practice-repo docs-refs "0 18 * * 1-5"
@@ -111,6 +111,8 @@ python3 routine.py status ../routine-state
 ```
 
 `tick` runs the cleaner only in its scheduled minute. At any other time it says that nothing was due. It prints the slot, how it ended and a fixed reason. The findings go to `runs/`, as in a manual run. A minute that passed without a `tick` shows in `status` as `missed` and is never replayed. An attempt that was cut short, or whose report may exist without proof, holds the id: later slots end as `blocked` until someone settles it.
+
+In the rehearsal, where there is a make-believe destination, every answer and stored reason says `simulated`. After an attempt that was cut short, `created` means that the destination has exactly one open issue with this report's text. Who opened it stays unknown.
 
 `value` sums up what the cleaner was worth in one repository, named as in the ledger:
 

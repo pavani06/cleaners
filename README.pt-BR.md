@@ -102,7 +102,7 @@ level = "shadow"
 schedule = "0 18 * * 1-5"
 ```
 
-Inscreva com o mesmo horário e o caminho completo do repositório. A pasta de estado precisa ficar fora de todo repositório inscrito, e este projeto também. O `enroll` mostra um id, que todos os outros comandos pedem:
+Inscreva com o mesmo horário e o caminho completo do repositório. A pasta de estado precisa ficar fora de todo repositório inscrito, e também este projeto e o `runs/` dele, mesmo quando for um link. O `enroll` mostra um id, que todos os outros comandos pedem:
 
 ```sh
 python3 routine.py enroll ../routine-state /full/path/practice-repo docs-refs "0 18 * * 1-5"
@@ -111,6 +111,8 @@ python3 routine.py status ../routine-state
 ```
 
 O `tick` só roda o cleaner no minuto marcado. Em outra hora, diz que não havia nada a fazer. Ele mostra o horário, como terminou e um motivo fixo. Os achados vão para `runs/`, como em uma rodada manual. Um minuto que passou sem `tick` aparece no `status` como `missed` e nunca é refeito. Uma tentativa interrompida, ou cujo relatório pode existir sem prova, segura o id: os horários seguintes terminam como `blocked` até alguém resolver.
+
+No ensaio, onde há um destino de mentira, toda resposta e todo motivo guardado dizem `simulated`. Depois de uma tentativa interrompida, `created` quer dizer que o destino tem exatamente uma issue aberta com o texto deste relatório. Quem a abriu continua desconhecido.
 
 O `value` resume quanto o cleaner valeu em um repositório, com o nome que aparece no registro:
 

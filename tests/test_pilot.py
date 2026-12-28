@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime
@@ -340,7 +341,8 @@ class D01(Base):
         id = self.enroll()
         self.assertIsNone(self.tick(id, 1, "17:59"))
         self.assertEqual((self.attempts(id), self.ledger()), ({}, []))
-        self.assertEqual(self.tick(id, 1), {"slot": slot(1), "state": "noop", "reason": "nothing to report"})
+        self.assertEqual(self.tick(id, 1), {"slot": slot(1), "state": "noop", "reason": "simulated: nothing to report",
+                                            "simulated": True})
         self.assertEqual((self.hub.count(), len(self.ledger())), (0, 1))
         self.assertIsNone(self.tick(id, 1))  # the slot is taken
         self.commit(self.repo, {"README.md": BROKEN})
@@ -511,12 +513,12 @@ class D02(Base):
                 self.kill(held)
                 before, moved, real = self.ended(theirs), self.folder / f"moved{number}", routine.run_due
 
-                def redirect(state, id, clock, callback):
+                def redirect(state, id, clock, callback, mark):
                     def moving(pair, when):
                         repo.rename(moved)
                         repo.symlink_to(other)
                         return callback(pair, when)
-                    return real(state, id, clock, moving)
+                    return real(state, id, clock, moving, mark)
 
                 self.hub.change(reply=None)
                 contents = tree(other)
@@ -592,7 +594,7 @@ class D02(Base):
         before = tree(outer)
         got = self.apart("tick", id, 1, tool=inner)
         self.assertEqual((got["state"], got["reason"]),
-                         ("blocked", "the folder of this tool is inside an enrolled target"))
+                         ("blocked", "simulated: the notes of this tool could land in an enrolled target"))
         self.assertEqual(tree(outer), before)
         self.assertEqual((self.ended(id), self.attempts(id), self.hub.count()), (("blocked", False, "not_sent", None), {}, 0))
         records = self.folder / "records.json"
@@ -602,6 +604,210 @@ class D02(Base):
                            env={name: text for name, text in os.environ.items() if not name.startswith("PYTHON")})
         self.assertEqual(tree(outer), before)  # not even compiled code
         self.assertEqual(self.apart("tick", id, 2)["state"], "created")  # control: the tool outside every target
+
+    def test_d02_notes_go_only_where_no_active_enrolled_target_is(self):
+        self.commit(self.repo, {"README.md": BROKEN, ".cleaners.toml": self.rules("shadow")})
+        other = self.target("other", "team/other")
+        self.commit(other, {"notes/keep.md": "x"})
+        id, _ = self.enroll(), self.enroll(other)
+        runs, ledger = self.tool / "runs", self.tool / "runs/ledger.jsonl"
+        outside = self.folder / "outside"
+        outside.mkdir()
+        inside = []
+
+        def enrolled():
+            inside.append(self.enroll(self.target("tool/runs", "team/runs")))
+
+        def linked(target, make=os.symlink):
+            runs.mkdir()
+            make(target, ledger)
+
+        cases = (("missing", lambda: None, True),
+                 ("ordinary", runs.mkdir, True),
+                 ("a link to a folder outside every target", lambda: runs.symlink_to(outside), True),
+                 ("a link into a target", lambda: runs.symlink_to(other / "notes"), False),
+                 ("a link to a target", lambda: runs.symlink_to(other), False),
+                 ("itself a target", enrolled, False),
+                 ("a dangling link", lambda: runs.symlink_to(other / "absent"), False),
+                 ("the ledger is a link into a target", lambda: linked(other / "README.md"), False),
+                 ("the ledger is a link to a file outside", lambda: linked(self.folder / "elsewhere"), False),
+                 ("the ledger is a second name of a target's file", lambda: linked(other / "README.md", os.link), False))
+        real, ran = cleaner.run_one, []
+        self.patch(mock.patch.object(cleaner, "run_one", lambda *args, **more: ran.append(1) or real(*args, **more)))
+        for day, (name, make, runs_it) in zip(range(1, 30, 2), cases):
+            with self.subTest(name):
+                make()
+                before, rows = (tree(self.tool), tree(other)), len(self.attempts(id))
+                ran.clear()
+                got = self.tick(id, day)
+                self.assertEqual(got["state"], "local_only" if runs_it else "blocked")
+                self.assertEqual(self.ended(id, day), (got["state"], False, "not_sent", None))
+                self.assertEqual((len(ran), len(self.attempts(id)) - rows), (runs_it, runs_it))
+                self.assertEqual((tree(self.tool) == before[0], tree(other)), (not runs_it or runs.is_symlink(), before[1]))
+                if runs_it:
+                    self.assertEqual((len(list(runs.glob("*.txt"))), len(self.ledger())), (1, 1))
+                else:
+                    self.assertIn("the notes of this tool could land in an enrolled target", got["reason"])
+            for one in inside:
+                routine.retire(self.state, one, at(day, "20:00"))
+                self.assertEqual(self.tick(id, day + 1)["state"], "local_only")  # control: a retired target holds nothing back
+                inside.clear()
+            if runs.is_symlink():
+                runs.unlink()
+            elif runs.exists():
+                shutil.rmtree(runs)
+        # A manual run follows the link, as before.
+        runs.symlink_to(other / "notes")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cleaner.main(["cleaner.py", "run", str(self.repo)]), 0)
+        self.assertTrue((other / "notes/ledger.jsonl").exists())
+
+    # One tick at a time in a process
+
+    def process(self):
+        return tempfile.tempdir, sys.stdout, os.readlink("/proc/self/fd/2")
+
+    def test_d02_a_second_tick_in_the_process_is_refused_and_changes_nothing(self):
+        self.commit(self.repo, {"README.md": BROKEN})
+        first = self.enroll()
+        second = self.enroll(self.target("second", "team/second", BROKEN, level="shadow"))
+        seen, day = [], 0
+
+        def attempt():
+            before = self.process()
+            try:
+                seen.append(self.tick(second, day)["state"])
+            except routine.Refused as error:
+                seen.append(str(error))
+            seen.append(self.process() == before)
+
+        def apart():
+            thread = threading.Thread(target=attempt)
+            thread.start()
+            thread.join(30)
+
+        def hook(call):
+            def once(*_):
+                self.hub.on_get = None
+                call()
+            return once
+
+        for where, call in (("inside the first", attempt), ("another thread", apart)):
+            for moment in ("the clock", "a request"):
+                with self.subTest(where, moment=moment):
+                    day += 1
+                    seen.clear()
+                    self.hub.change(issues={}, requests=[])
+                    outside, clock = self.process(), at(day)
+
+                    def once():
+                        if not seen:
+                            call()
+                        return clock()
+
+                    self.hub.on_get = hook(call) if moment == "a request" else None
+                    got = routine.tick(self.state, first, once if moment == "the clock" else clock, ("lab", self.hub))
+                    self.assertEqual(seen, ["this process is already in a tick", True])
+                    self.assertEqual((got["state"], self.hub.count("GET"), self.hub.count("POST")), ("created", 3, 1))
+                    self.assertEqual(self.process(), outside)
+                    self.assertEqual(self.slots(second, day, "18:00")[slot(day)]["state"], "due")  # it used no slot
+                    self.assertEqual(self.tick(second, day)["state"], "local_only")  # control: alone, in the same minute
+                    self.assertEqual(self.process(), outside)
+
+    def test_d02_overlapping_ticks_put_the_process_back(self):
+        first = self.enroll()
+        second = self.enroll(self.target("second", "team/second", level="shadow"))
+        inside, over, ended, real = threading.Event(), threading.Event(), [], routine._attempt
+
+        def ordered(folder, id, *args):
+            """The first goes on once the second is inside or refused, and the second once the first is over."""
+            if id == first:
+                inside.set()
+                self.assertTrue(entered.wait(30))
+            else:
+                entered.set()
+                self.assertTrue(over.wait(30))
+            return real(folder, id, *args)
+
+        def run():
+            ended.append(self.tick(first, 1)["state"])
+            over.set()
+
+        entered, before = threading.Event(), self.process()
+        errors, temp, out = os.dup(2), tempfile.tempdir, sys.stdout
+        thread = threading.Thread(target=run)
+        try:
+            with mock.patch.object(routine, "_attempt", ordered):
+                thread.start()
+                self.assertTrue(inside.wait(30))
+                with contextlib.suppress(routine.Refused):
+                    self.tick(second, 1)
+                entered.set()
+                thread.join(30)
+            after = self.process()
+        finally:
+            tempfile.tempdir, sys.stdout = temp, out
+            os.dup2(errors, 2)
+            os.close(errors)
+        self.assertEqual((ended, after), (["noop"], before))
+
+    def test_d02_a_child_forked_during_a_tick_can_tick(self):
+        self.commit(self.repo, {"README.md": BROKEN})
+        first = self.enroll()
+        second = self.enroll(self.target("second", "team/second", BROKEN, level="shadow"))
+        codes = []
+
+        def fork():
+            self.hub.on_get = None
+            if child := os.fork():
+                codes.append(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+                return
+            code = 1
+            try:
+                code = 0 if self.tick(second, 1)["state"] == "local_only" else 2
+            finally:
+                os._exit(code)
+
+        self.hub.on_get = fork
+        self.assertEqual(self.tick(first, 1)["state"], "created")
+        self.assertEqual((codes, self.ended(second)[0]), ([0], "local_only"))
+
+    # What was simulated says so
+
+    def test_d02_every_answer_of_a_tick_with_a_destination_says_it_was_simulated(self):
+        self.commit(self.repo, {"README.md": BROKEN})
+        late = at(5), at(5, "18:01")
+        for where in ("lab", None):
+            id = self.enroll(self.target(f"for {where}", "team/one", BROKEN))
+            repo = self.folder / f"for {where}"
+            self.hub.change(issues={}, tips={"team/one": self.git(repo, "rev-parse", "HEAD")})
+            answers = [self.tick(id, 1, where=where)]
+            routine.pause(self.state, id)
+            answers.append(self.tick(id, 2, where=where))  # refused by the routine, before the callback
+            routine.resume(self.state, id)
+            rows = self.state / f"{id}.attempts"
+            kept = rows.read_text(encoding="utf-8")
+            rows.write_text("[]", encoding="utf-8")
+            answers.append(self.tick(id, 3, where=where))  # refused by the callback
+            rows.write_text(kept, encoding="utf-8")
+            self.commit(repo, {"README.md": CLEAN})
+            answers.append(self.tick(id, 4, where=where))
+            clock = iter(late)
+            answers.append(routine.tick(self.state, id, lambda: next(clock)(), (where, self.hub) if where else None))
+            with failing(("routine.db", "before", 2)), self.assertRaises(OSError):
+                self.tick(id, 6, where=where)
+            answers.append(self.tick(id, 7, where=where))  # refused because of the held one
+            stored = self.slots(id, 7)
+            with self.subTest(where):
+                self.assertEqual([answer["state"] for answer in answers],
+                                 ["created" if where else "blocked", "blocked", "blocked", "noop", "missed", "blocked"])
+                for answer in answers:
+                    self.assertEqual(answer.get("simulated", False), where is not None)
+                    self.assertEqual(answer["reason"].startswith("simulated: "), where is not None, answer)
+                    self.assertGreater(len(answer["reason"].removeprefix("simulated: ")), 5)
+                    self.assertEqual(stored[answer["slot"]]["reason"], answer["reason"])
+                if not where:
+                    self.assertNotIn("simulated: ", json.dumps([answers, stored]))
 
     def test_d02_the_machine_s_temporary_folder_inside_another_target_is_never_used(self):
         other = self.target("other", "team/other")
@@ -639,7 +845,7 @@ class D02(Base):
                                 ".cleaners.toml": self.rules(name="look", never=[".env*", "private.md"])})
         id = self.enroll(name="look")
         code, out, err = self.command("tick", self.state, id, name="lab")
-        self.assertEqual((code, out, err), (0, f"{slot(1)} created: the destination confirms the report\n", ""))
+        self.assertEqual((code, out, err), (0, f"{slot(1)} created: simulated: the destination confirms the report\n", ""))
         issue, = self.hub.read()["issues"]["team/one"]
         self.assertIn("README.md 'dump'", issue["body"])  # the detector told all that it had
         self.assertIn("env {'PATH'", issue["body"])
@@ -653,9 +859,9 @@ class D02(Base):
     def test_d02_the_output_has_only_the_slot_the_state_and_a_fixed_reason(self):
         self.commit(self.repo, {"README.md": "bad", ".cleaners.toml": self.rules(name="look")})
         id = self.enroll(name="look")
-        failed = "failed: the check or the delivery failed and nothing was sent"
-        held = "uncertain: the report may exist; the slot is held until that is known"
-        for day, readme, reply, code, says in ((1, "bad", None, 0, "created: the destination confirms the report"),
+        failed = "failed: simulated: the check or the delivery failed and nothing was sent"
+        held = "uncertain: simulated: the report may exist; the slot is held until that is known"
+        for day, readme, reply, code, says in ((1, "bad", None, 0, "created: simulated: the destination confirms the report"),
                                                (2, "crash", None, 1, failed),
                                                (3, "bad\ndump", {"node_id": "I_other"}, 1, held)):
             with self.subTest(says):
@@ -703,7 +909,7 @@ class D02(Base):
             with self.subTest(text[:9]):
                 file.write_text(text, encoding="utf-8")
                 got = self.tick(id, day)
-                self.assertEqual((got["state"], got["reason"]), ("blocked", "the record of the attempts is unreadable"))
+                self.assertEqual((got["state"], got["reason"]), ("blocked", "simulated: the record of the attempts is unreadable"))
                 self.assertEqual((self.ended(id, day)[:3], self.hub.count(), self.ledger()), (("blocked", False, "not_sent"), 0, []))
                 self.refused("unreadable", self.value, id, day)
                 self.assertEqual(file.read_text(encoding="utf-8"), text)
@@ -896,8 +1102,8 @@ class D03(Base):
                     self.assertEqual(self.tick(id, day)["state"], "uncertain")
                 for _ in range(2):
                     self.assertEqual(self.reconcile(id, day), {
-                        "slot": slot(day), "state": "uncertain", "url": None,
-                        "reason": "the report may exist; the slot is held until that is known"})
+                        "slot": slot(day), "state": "uncertain", "url": None, "simulated": True,
+                        "reason": "simulated: the report may exist; the slot is held until that is known"})
                     self.assertEqual(self.ended(id, day), ("uncertain", True, "attempted", None))
                 self.assertEqual((self.hub.count("GET"), self.posts()), (5, 1))
                 self.assertEqual(self.history(id, day)[0][0], {})
@@ -905,6 +1111,38 @@ class D03(Base):
         self.hub.change(reply="lost", issues={}, requests=[])
         self.assertEqual((self.tick(id, day + 1)["state"], self.posts()), ("created", 1))
         self.assertEqual({key: self.hub.read()["issues"]["team/one"][0][key] for key in mine}, mine)
+
+    def test_d03_reconcile_says_that_the_receipt_was_simulated(self):
+        self.kill(self.start("tick", self.id, 1, point="stored"))
+        issues = self.hub.read()["issues"]
+        self.hub.change(issues={})
+        got = self.reconcile(self.id)
+        self.assertEqual((got["state"], got.get("simulated"), got["reason"][:11]), ("uncertain", True, "simulated: "))
+        self.hub.change(issues=issues)
+        got = self.reconcile(self.id)
+        url = "https://github.com/team/one/issues/1"
+        self.assertEqual(got, {"slot": slot(1), "state": "created", "url": url, "simulated": True,
+                               "reason": "simulated: the destination confirms the report"})
+        self.assertEqual(self.slots(self.id)[slot(1)]["evidence"], f"simulated: {url}")
+        # Control: what a person records stays as given.
+        self.kill(self.start("tick", self.id, 2, point="start"))
+        routine.resolve(self.state, self.id, slot(2), "failed", "it was killed")
+        self.assertEqual(self.slots(self.id, 2)[slot(2)]["evidence"], "it was killed")
+
+    def test_d03_a_shadow_attempt_never_counts_as_a_report(self):
+        day = 0
+        for level, claimed, credit in (("shadow", "created", ({}, {"uncertain": 1})), ("shadow", "reused", ({}, {"uncertain": 1})),
+                                       ("shadow", "local_only", ({"local_only": 1}, {})),  # controls from here on
+                                       ("shadow", "failed", ({}, {"failed": 1})),
+                                       ("report", "created", ({"created": 1}, {})), ("report", "reused", ({"reused": 1}, {}))):
+            with self.subTest(level, claimed=claimed):
+                day += 1
+                id = self.enroll(self.target(f"level{day}", f"team/level{day}", BROKEN, level=level))
+                with failing(("routine.db", "before", 2)), self.assertRaises(OSError):
+                    self.tick(id, 1)
+                routine.resolve(self.state, id, slot(1), claimed, "a person says so")
+                self.assertEqual(self.ended(id), ("interrupted", False, None, claimed))
+                self.assertEqual(self.history(id, repo=f"github.com/team/level{day}"), [credit])
 
     def test_d03_reconcile_needs_the_same_destination(self):
         self.kill(self.start("tick", self.id, 1, point="stored"))
