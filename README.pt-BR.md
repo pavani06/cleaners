@@ -85,7 +85,7 @@ Use uma cópia com os arquivos necessários já baixados. Se faltarem objetos do
 
 ## Ensaiar uma rodada agendada
 
-O `routine.py` roda um cleaner inscrito no minuto marcado, no máximo uma vez por horário. **Nada o chama por você:** este projeto não instala agendador. **Também não há destino real:** a linha de comando nunca envia nada, então um achado em `report` termina como `blocked`. Ele precisa de Linux. Use um repositório de treino.
+O `routine.py` roda um cleaner inscrito no minuto marcado, no máximo uma vez por horário. **Nada o chama por você:** este projeto não instala agendador. **Também não há destino real:** a linha de comando nunca envia nada, então uma checagem em `report` que deu certo e trouxe achados termina como `blocked`. Quando a própria checagem falhou, o horário termina como `failed`. Ele precisa de Linux. Use um repositório de treino.
 
 O caminho inteiro, com sete dias simulados, roda sem rede contra um GitHub de mentira:
 

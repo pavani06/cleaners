@@ -85,7 +85,7 @@ Use a clone with the needed files already downloaded. Missing Git objects fail t
 
 ## Rehearse a scheduled run
 
-`routine.py` runs one enrolled cleaner at its scheduled minute, at most once per slot. **Nothing calls it for you:** this project installs no timer. **It has no live destination either:** the command line never sends anything, so a finding in `report` ends as `blocked`. It needs Linux. Use a practice repository.
+`routine.py` runs one enrolled cleaner at its scheduled minute, at most once per slot. **Nothing calls it for you:** this project installs no timer. **It has no live destination either:** the command line never sends anything, so a check in `report` that succeeded with findings ends as `blocked`. When the check itself failed, the slot ends as `failed`. It needs Linux. Use a practice repository.
 
 The whole path, seven simulated days included, runs offline against a make-believe GitHub:
 
