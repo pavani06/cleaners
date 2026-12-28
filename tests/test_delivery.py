@@ -140,7 +140,7 @@ class Delivery(Base):
             self.code, self.out = self.call("run", self.repo)
         entry, = self.ledger()[before:]
         self.url = urls[0] if urls else None
-        return delivery.settle(entry, self.transport.transmission, self.url, simulated=True)
+        return delivery.settle(entry, self.transport.transmission, self.url, simulated=True, read=self.transport.read)
 
     def reconcile(self, expected=None):
         self.hub.requests = []
@@ -166,6 +166,25 @@ class Delivery(Base):
         self.assertEqual(self.hub.requests, [LISTS[1]])
         self.assertEqual(self.hub.issues, before)
         self.hub.requests = run
+
+    def listing(self, *pages):
+        """Serve these pages as the destination's open issues, whatever state each entry has. A tuple is a whole answer."""
+        reply = self.hub.reply
+
+        def scripted(method, path, query, payload):
+            if (method, path) != LISTS[1]:
+                return reply(method, path, query, payload)
+            page = pages[int(query["page"][0]) - 1]
+            return page if isinstance(page, tuple) else (200, page)
+        return mock.patch.object(self.hub, "reply", scripted)
+
+    def assert_reuse(self, *pages, valid):
+        """Two runs against these pages write nothing, and both name issue 1 or neither names any."""
+        with self.listing(*pages):
+            for _ in range(2):
+                self.assert_receipt(self.deliver(), *(("reused", URL + "1") if valid else ("failed",)))
+                self.assertEqual((self.called, self.hub.issues), (0, []))
+                self.assertEqual(self.hub.requests, [LISTS[0]] + [LISTS[1]] * len(pages))
 
     def assert_receipt(self, got, disposition, url=None, transmission=None):
         """transmission defaults to what the disposition implies when the send was watched."""
@@ -207,6 +226,7 @@ class Delivery(Base):
         self.assert_delivers(URL + "1")
         self.assertEqual(self.hub.requests, [*LISTS, CREATES[-1]])
         self.assertEqual(self.hub.issues[0]["labels"], [])
+        self.assert_receipt(self.deliver(), "reused", URL + "1")
 
     # B02
 
@@ -244,6 +264,51 @@ class Delivery(Base):
                 self.assertIn(why, self.out)
                 self.assertEqual(self.hub.requests, CREATES[:count])
                 self.assert_no_write(before)
+
+    def test_b02_a_reuse_needs_every_identity_field_of_the_issue_it_names(self):
+        ours = remote_issue(1)
+        self.assert_reuse([ours], valid=True)
+        cased = {key: ours[key].replace("team/project", "Team/Project") for key in ("url", "repository_url", "html_url")}
+        self.assert_reuse([ours | cased], valid=True)
+        for key, values in {"id": (None, "1001", True, False, 1001.0, 0, -1), "node_id": (None, "", 1, False),
+                            "url": (None, 1, URL + "1", ours["url"] + "0"), "html_url": (None, URL + "7", URL + "01"),
+                            "repository_url": (None, "", "https://api.github.com/repos/team/other"),
+                            "state": (None, "OPEN", "closed")}.items():
+            for value in values:
+                with self.subTest(key, value=value):
+                    self.assert_reuse([ours | {key: value}], valid=False)
+            with self.subTest(key, value="absent"):
+                self.assert_reuse([{name: ours[name] for name in ours if name != key}], valid=False)
+
+    def test_b02_a_reuse_needs_one_match_on_every_page(self):
+        ours, others = remote_issue(1), [remote_issue(n, title="Other") for n in range(200, 300)]
+        full, edited = [*others[1:], ours], dict(others[1], body="Edited")
+        for name, pages in {"last page": (others, [ours]), "first page": (full, []), "moved": (full, [ours]),
+                            "unrelated edit": (full, [edited]), "unrelated page": (full, others, [])}.items():
+            with self.subTest(name):
+                self.assert_reuse(*pages, valid=True)
+        for name, pages in {
+                "two": ([ours, remote_issue(7)],), "two, the other first": ([remote_issue(7), ours],),
+                "three": ([ours, remote_issue(7), remote_issue(8)],), "second page": (full, [remote_issue(101)]),
+                "third page": (full, others, [remote_issue(101)]), "other without the label": (full, [remote_issue(7, labels=())]),
+                "unavailable page": (full, (503, {})), "lost page": (full, (None, None)), "malformed page": (full, (200, {})),
+                "no number": (full, [ours | {"number": None}]), "unreadable body": (full, [others[0] | {"body": []}]),
+                "same page, changed": ([ours, ours | {"body": "Edited"}],),
+                "changed before": ([*others[1:], ours | {"body": "Edited"}], [ours])}.items():
+            with self.subTest(name):
+                self.assert_reuse(*pages, valid=False)
+        for change in ({"body": "Edited"}, {"title": "Other"}, {"pull_request": {}}, {"labels": []}, {"state": "closed"},
+                       {"id": 5}, {"node_id": "I_x"}, {"html_url": URL + "7"}):
+            with self.subTest("moved and changed", change=change):
+                self.assert_reuse(full, [ours | change], valid=False)
+
+    def test_b02_an_address_alone_is_no_evidence_of_a_reuse(self):
+        entry = {"outcome": "reported", "level": "report"}
+        self.assert_receipt(delivery.settle(entry, "not_sent", URL + "1", simulated=True), "failed")
+        # Nor is an address the list gives to something else, though another issue holds the same text.
+        for listed in ([remote_issue(7)], [remote_issue(1) | {"pull_request": {}}, remote_issue(7)]):
+            got = delivery.settle(entry, "not_sent", URL + "1", simulated=True, read=lambda path: listed)
+            self.assert_receipt(got, "failed")
 
     # B03
 
@@ -387,6 +452,43 @@ class Delivery(Base):
         self.assert_receipt(got, "created", URL + "1")
         self.assertEqual(unread, 0)
 
+    def test_b03_one_identity_on_two_issue_numbers_confirms_neither(self):
+        self.hub.on_post = "lost reply"
+        self.deliver()
+        self.hub.issues, self.hub.on_post = [], None
+        sent, ours = self.sent, remote_issue(1)
+        others = [remote_issue(n, title="Other") for n in range(200, 299)]
+
+        def check(change, valid, claims=({},)):
+            for kind, other in (("title", remote_issue(7, title="Other")), ("body", remote_issue(7, body="Edited")),
+                                ("pull request", remote_issue(7) | {"pull_request": {}})):
+                other = other | change
+                for place, pages in {"before": ([other, ours],), "after": ([ours, other],), "page before": ([*others, other], [ours]),
+                                     "page after": ([*others, ours], [other]),
+                                     "gone later": ([*others, other], [ours, remote_issue(7, title="Other")])}.items():
+                    with self.subTest(change, kind=kind, place=place, by="reuse"):
+                        self.assert_reuse(*pages, valid=valid)
+                    self.sent = sent
+                    for claimed in claims:
+                        for transmission in ("attempted", "unknown"):
+                            with self.subTest(change, kind=kind, place=place, by="reconcile", claimed=claimed, was=transmission):
+                                self.transport.claimed, self.transport.transmission = claimed, transmission
+                                for _ in range(2):
+                                    got, unread = self.reconcile_pages(*pages)
+                                    self.assertEqual(unread, 0)
+                                    if valid:
+                                        self.assert_receipt(got, "created", URL + "1")
+                                    else:
+                                        self.assert_receipt(got, "uncertain", transmission=transmission)
+                                        self.assertIn("issues 1 and 7", got["reason"])
+
+        for key in ("id", "node_id", "url", "html_url"):
+            check({key: ours[key]}, False, ({}, {key: ours[key]}))
+        for change in ({"id": "1001"}, {"id": 1001.0}, {"html_url": URL.replace("team", "TEAM") + "1"}):
+            check(change, False)
+        for change in ({}, {"id": 1007}, {"node_id": "i_1"}, {"id": None, "node_id": None}, {"body": "Edited again"}):
+            check(change, True)
+
     def test_b03_a_closed_issue_or_one_of_another_repository_is_not_confirmed(self):
         self.hub.on_post = "lost reply"
         self.deliver()
@@ -487,6 +589,29 @@ class Delivery(Base):
         self.assert_delivers(URL + "1")
         self.assert_receipt(self.deliver(), "reused", URL + "1")
         self.assertEqual((self.called, self.transport.transmission), (0, "not_sent"))
+
+    def test_b05_a_reconciliation_never_turns_a_proven_refusal_into_a_send_or_a_success(self):
+        kept = []
+
+        def save(expected):  # the report reaches the disk, and only then does the save fail
+            kept.append(expected)
+            raise OSError("save failed")
+
+        self.assert_receipt(self.deliver(save=save), "blocked")
+        self.assertEqual((self.hub.requests, self.hub.issues), (CREATES[:-1], []))
+        for issues in ([remote_issue(7)], [], [remote_issue(1), remote_issue(7)]):
+            for transmission in ("not_sent", "unknown", "attempted"):
+                with self.subTest(transmission, issues=len(issues)):
+                    self.hub.issues, self.transport.transmission = copy.deepcopy(issues), transmission
+                    for _ in range(2):
+                        got = self.reconcile(kept[0])
+                        self.assert_no_write(issues)
+                        if transmission == "not_sent":
+                            self.assert_receipt(got, "blocked")
+                        elif len(issues) == 1:
+                            self.assert_receipt(got, "created", URL + "7")
+                        else:
+                            self.assert_receipt(got, "uncertain", transmission=transmission)
 
     def test_b05_a_reported_run_without_an_issue_url_is_uncertain(self):
         entry = {"outcome": "reported", "level": "report"}
