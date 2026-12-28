@@ -1513,6 +1513,74 @@ class D03(Base):
         self.assertIn("holds nothing", self.apart("reconcile", self.id, 1, "18:05")["refused"])
         self.assertEqual((self.history(self.id), self.posts()), ([({"created": 1}, {})], 1))
 
+    def after_the_reply(self, id, fail_at=None):
+        """Tick once. Returns how it ended and every call that routine, delivery and cleaner made from the reply to its save.
+
+        The call with the number fail_at raises instead of running. The profiler finds the calls, so none has to be listed.
+        """
+        calls, watching, ours = [], [], {module.__file__ for module in (routine, delivery, cleaner)}
+
+        def github(method, *rest):
+            answer = self.hub(method, *rest)
+            if method == "POST":
+                watching.append(True)
+            return answer
+
+        def profile(frame, event, function):
+            if event == "return" and frame.f_code is routine._save.__code__:
+                watching.clear()
+            caller = {"c_call": frame, "call": frame.f_back}.get(event)
+            if watching and caller and caller.f_code.co_filename in ours:
+                calls.append((caller.f_code.co_name, function.__name__ if event == "c_call" else frame.f_code.co_name))
+                if len(calls) - 1 == fail_at:
+                    raise OSError("injected")
+
+        sys.setprofile(profile)
+        try:
+            ended = routine.tick(self.state, id, at(1), ("lab", github))["state"]
+        except OSError:
+            ended = "raised"
+        finally:
+            sys.setprofile(None)
+        return ended, calls
+
+    def test_d03_an_error_at_any_call_between_the_reply_and_its_save_never_confirms_a_contradicted_report(self):
+        self.assertEqual(self.tick(self.id, 1)["state"], "created")  # makes the ledger, so all runs below make the same calls
+        only_the_node = dict.fromkeys(("id", "number", "url", "repository_url", "html_url"))
+        for kind, fields in (("contradictory", {"node_id": "I_Abc1"}), ("partial", {"node_id": "I_Abc1"} | only_the_node),
+                             ("agreeing", None), ("partial, agreeing", only_the_node)):
+            good, name = kind.endswith("agreeing"), kind.replace(", ", "-")
+            id, _ = self.fresh(f"{name}-whole")
+            self.hub.change(reply=fields)
+            ended, calls = self.after_the_reply(id)
+            self.assertEqual(ended, "created" if good else "uncertain")  # control: no call failed
+            self.assertIn(("transport", "isinstance"), calls)
+            self.assertEqual(calls[-1], ("_save", "fsync"))
+            for number, call in enumerate(calls):
+                with self.subTest(kind, call=call, number=number):
+                    id, slug = self.fresh(f"{name}-{number}")
+                    self.hub.change(reply=fields)
+                    ended, reached = self.after_the_reply(id, number)
+                    self.assertEqual(reached[number], call)
+                    if not good:
+                        self.assertNotEqual(ended, "created")
+                    self.assertEqual(self.ended(id)[1], ended != "created")
+                    if ended != "created":
+                        again = self.apart("reconcile", id, 1, "18:05").get("state")
+                        if not good:
+                            self.assertNotEqual(again, "created")
+                        self.assertEqual(self.ended(id)[1], again != "created")
+                        ended = again
+                    credit = ({"created": 1}, {}) if ended == "created" else ({}, {"uncertain": 1})
+                    self.assertEqual((self.history(id, repo=f"github.com/{slug}"), self.posts()), ([credit], 1))
+        # Control: the reply was really lost, and so was the routine's own answer.
+        self.hub.change(reply="lost", issues={}, requests=[])
+        with failing(("routine.db", "before", 2)), self.assertRaises(OSError):
+            self.tick(self.id, 2)
+        self.assertEqual(self.apart("reconcile", self.id, 2, "18:05")["state"], "created")
+        self.assertIn("holds nothing", self.apart("reconcile", self.id, 2, "18:05")["refused"])
+        self.assertEqual((self.history(self.id, 2), self.posts()), ([({"created": 2}, {})], 1))
+
     def test_d03_a_reply_that_names_nothing_leaves_it_to_the_destination(self):
         for number, reply in enumerate((None, [], "words", {})):
             with self.subTest(reply=reply):
