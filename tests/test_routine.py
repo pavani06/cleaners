@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -235,6 +236,104 @@ def linger(state, id, entered, leave):
     routine.run_due(state, id, at(28), callback)
 
 
+def fork_during(state, id, moment, ending, ready, leave, log):
+    """An owner that forks at one moment of a call. The child stays and the owner dies, or the child ends and it goes on."""
+    main, opened, clocks, forked = os.getpid(), {}, [], []
+    real_open, real_close = os.open, os.close
+
+    def fork():
+        forked.append(1)
+        child = os.fork()
+        if child:
+            if ending == "stays":
+                return
+            os.waitpid(child, 0)
+            if ending == "nobody":
+                return
+            ready.set()
+            leave.wait(30)
+        elif ending == "stays":
+            log.with_suffix(".child").write_text(str(os.getpid()))
+            ready.set()
+            leave.wait(30)
+            os._exit(0)
+        elif ending == "nobody":
+            os._exit(0)
+        elif ending == "leaves":
+            os._exit(0)
+        else:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), 2)  # its traceback is expected
+            for _ in range(9):  # files of its own, which take every free number
+                real_open(state, os.O_RDONLY)
+            if ending == "unwinds":
+                raise SystemExit(0)
+
+    def happen(now):
+        if now != moment or forked or os.getpid() != main:
+            return
+        if moment in ("callback of a thread", "opening", "closing", "looking at an owner"):
+            thread = threading.Thread(target=fork)
+            thread.start()
+            thread.join(0.5)  # opening and closing keep a fork waiting, so it comes right after them
+            opened["thread"] = thread
+        else:
+            fork()
+            if ending in ("stays", "nobody"):
+                die_with_the_child()
+
+    def die_with_the_child():
+        if "thread" in opened:
+            opened["thread"].join(30)
+        if ending == "stays":
+            ready.wait(30)
+        os.kill(main, signal.SIGKILL)
+
+    def opening(path, *args, **more):
+        handle = real_open(path, *args, **more)
+        if str(path).endswith(".lock"):
+            opened["lock"] = handle
+            happen("opening")
+        return handle
+
+    def closing(handle):
+        if handle == opened.get("lock"):
+            happen("closing")
+        real_close(handle)
+
+    def clock():
+        clocks.append(1)
+        happen("first clock" if len(clocks) == 1 else "last clock")
+        return at(28)()
+
+    def callback(pair, when):
+        with open(log, "a", encoding="utf-8") as file:
+            file.write(f"{when}\n")
+        happen("callback")
+        happen("callback of a thread")
+        if "thread" in opened:
+            die_with_the_child()
+        return "noop"
+
+    def flock(handle, how):
+        real_flock(handle, how)
+        if how == fcntl.LOCK_SH | fcntl.LOCK_NB and opened.get("lock") in (handle, getattr(handle, "fileno", int)()):
+            happen("looking at an owner")
+
+    real_flock = fcntl.flock
+    with mock.patch.multiple(os, open=opening, close=closing), mock.patch.object(fcntl, "flock", flock):
+        if moment == "enrolling":
+            clocks.append(1)
+            routine.enroll(state, id, "docs-refs", EXAMPLE, lambda: happen("enrolling") or at(28)())
+        elif moment == "retiring":
+            routine.retire(state, id, lambda: happen("retiring") or at(28)())
+        elif moment in ("status", "looking at an owner"):
+            routine.status(state, lambda: happen("status") or at(28)())
+        else:
+            routine.run_due(state, id, clock, callback)
+    if ending in ("stays", "nobody"):
+        die_with_the_child()
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -403,6 +502,90 @@ class Once(Base):
         leave.set()
         process.join(30)
         self.assertEqual(self.states(at(28))[slot(28)], "noop")
+
+
+class Forked(Base):
+    """A lock ends with the call that took it, whatever copies of its descriptors a fork made."""
+
+    def locked(self):
+        """The names in the state, "." for the folder, that somebody has locked in any way. Asks the system alone."""
+        names = []
+        for path in (self.state, *sorted(self.state.glob("*.lock"))):
+            handle = os.open(path, os.O_RDONLY)
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                names.append("." if path == self.state else "owner")
+            finally:
+                os.close(handle)
+        return names
+
+    def fork(self, moment, ending):
+        self.state = self.folder / f"state-{moment}-{ending}"
+        id, log = self.enroll(), self.folder / f"{moment}-{ending}"
+        if moment == "looking at an owner":  # which needs an attempt that was interrupted
+            self.crash()
+        ready, leave = self.spawn.Event(), self.spawn.Event()
+        owner = self.process(fork_during, self.state, self.repo if moment == "enrolling" else id, moment, ending, ready,
+                             leave, log)
+        self.addCleanup(leave.set)  # before the kill, because it waits for whoever waits for it
+        return owner, ready, leave, log
+
+    def test_a_forked_child_keeps_no_lock_of_a_dead_owner(self):
+        for moment, state in (("first clock", "due"), ("last clock", "interrupted"), ("callback", "interrupted"),
+                              ("callback of a thread", "interrupted"), ("opening", "interrupted"), ("closing", "noop"),
+                              ("enrolling", "due"), ("retiring", "due"), ("status", "due"),
+                              ("looking at an owner", "interrupted")):
+            for ending in ("nobody", "stays"):  # the control has no child when the owner is dead
+                with self.subTest(moment, ending=ending):
+                    owner, ready, leave, log = self.fork(moment, ending)
+                    deadline = time.monotonic() + 30  # join would also wait for the child, which has its pipe
+                    while owner.exitcode is None and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertEqual(owner.exitcode, -signal.SIGKILL)
+                    if ending == "stays":
+                        os.kill(int(log.with_suffix(".child").read_text()), 0)  # the child is there
+                    self.assertEqual(self.locked(), [])
+                    self.assertEqual(self.states(at(28))[slot(28)], state)
+                    if state == "interrupted":
+                        self.resolve(slot(28), "failed")
+                    self.assertEqual(self.run_due(at(29))["state"], "noop")
+                    leave.set()
+
+    def test_a_forked_child_releases_no_lock_of_a_live_owner_and_cannot_go_on_with_its_call(self):
+        for moment, locks in (("first clock", ["."]), ("last clock", [".", "owner"]), ("callback", ["owner"]),
+                              ("enrolling", ["."]), ("retiring", ["."]), ("status", ["."])):
+            for ending in ("leaves", "unwinds", "goes on"):  # the first is the control
+                with self.subTest(moment, ending=ending):
+                    owner, ready, leave, log = self.fork(moment, ending)
+                    self.assertTrue(ready.wait(30))
+                    self.assertEqual(self.locked(), locks)
+                    leave.set()
+                    owner.join(30)
+                    self.assertEqual((owner.exitcode, self.locked()), (0, []))
+                    if moment in ("first clock", "last clock", "callback"):
+                        self.assertEqual(log.read_text(encoding="utf-8"), f"{slot(28)}\n")
+                        self.assertEqual(self.states(at(28))[slot(28)], "noop")
+
+    def test_a_child_forked_during_the_callback_reads_the_target_and_the_state(self):
+        (self.repo / "name").write_text("one")
+        self.enroll()
+        read, write = os.pipe()
+
+        def callback(pair, when):
+            child = os.fork()
+            if not child:
+                with contextlib.suppress(BaseException):
+                    seen = (pathlib.Path(pair[0].folder) / "name").read_text(), self.states(at(28))[slot(28)]
+                    os.write(write, repr(seen).encode())
+                os._exit(0)
+            os.waitpid(child, 0)
+            return "noop"
+
+        self.assertEqual(routine.run_due(self.state, self.id(), at(28), callback)["state"], "noop")
+        os.close(write)
+        with open(read, "rb") as answer:
+            self.assertEqual(answer.read().decode(), repr(("one", "running")))
 
 
 class Missed(Base):
@@ -1383,6 +1566,54 @@ class Reservation(Pairs):
         self.assertEqual(result, {"slot": slot(28), "state": "missed", "reason": "the minute ended before the start"})
         self.assertEqual(self.calls, [])
 
+    def test_p1_nothing_starts_after_its_minute_wherever_the_delay_is(self):
+        """The clock tells 18:00:59.8 and time passes at one place of the call."""
+        look, refusal, expected, enrolled = routine._look, routine._refusal, routine._expected, routine._enrolled
+        places = ("first clock", "first look", "enrollment", "second look", "rules", "schedule", "last look", "last clock")
+        for place, delay in [("none", 0)] + [(place, delay) for place in places for delay in (0.1, 0.35)]:
+            with self.subTest(place, delay=delay):
+                self.fresh()
+                self.resolve(slot(25), "failed")
+                passed, clocks, looks, late = [0], [], [], []
+
+                def now():
+                    return at(28)().replace(second=59, microsecond=800000) + timedelta(seconds=passed[0])
+
+                def happen(here):
+                    if here == place:
+                        passed[0] += delay
+
+                def clock():
+                    told = now()
+                    clocks.append(1)
+                    happen("first clock" if len(clocks) == 1 else "last clock")
+                    return told
+
+                def slow(function, here):
+                    def call(*args):
+                        answer = function(*args)
+                        if function is look:
+                            looks.append(1)
+                            happen({3: "first look", 4: "second look", 5: "last look"}.get(len(looks)))
+                        elif len(clocks) == 2:
+                            answer = list(answer) if function is expected else answer
+                            happen(here)
+                        return answer
+                    return call
+
+                def callback(pair, when):
+                    late.append(now().replace(second=0, microsecond=0).isoformat() != when)
+                    return "noop"
+
+                with mock.patch.multiple(routine, _look=slow(look, "look"), _refusal=slow(refusal, "rules"),
+                                         _expected=slow(expected, "schedule"), _enrolled=slow(enrolled, "enrollment")), \
+                        mock.patch.object(routine.time, "monotonic", lambda: passed[0]):
+                    result = routine.run_due(self.state, self.id(), clock, callback)
+                self.assertEqual(late, [False] if delay < 0.2 else [])
+                self.assertEqual(result, {"slot": slot(28), "state": "noop", "reason": ""} if delay < 0.2 else
+                                 {"slot": slot(28), "state": "missed", "reason": "the minute ended before the start"})
+                self.assertFalse(self.status(at(28))["held"])
+
     def test_p1_links_in_a_loop_end_only_that_slot(self):
         def loop():
             self.repo.rename(self.folder / "moved")
@@ -1942,6 +2173,58 @@ class Folder(Base):
             self.assertEqual([p["repo"] for p in routine.status(state, at(25))], [str(self.repo)])
         self.assertEqual(self.tree(self.repo), {k: v for k, v in before.items() if k.startswith(str(self.repo))})
 
+    def test_a_first_enrollment_in_a_folder_that_is_there_needs_a_plain_name_too(self):
+        store, clock = self.folder / "store", mock.Mock(side_effect=AssertionError("too late"))
+        (store / "sub").mkdir(parents=True)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(store)
+        others = (f"{store}/sub/..", f"{store}/", f"{store}/.", ".", "sub/..", "./", os.fsencode(f"{store}/"))
+        before = self.tree()
+        for state in (*others, "sub/.", "sub/"):
+            with self.subTest(state), self.assertRaisesRegex(routine.Refused, "plain name"):
+                routine.enroll(state, self.repo, "docs-refs", EXAMPLE, clock)
+            self.assertEqual(self.tree(), before)
+        id = routine.enroll(store, self.repo, "docs-refs", EXAMPLE, at(25))  # the control: its plain name
+        for state in others:  # once it has a database any spelling is the same state
+            with self.subTest(state, database=True):
+                self.assertEqual(routine.enroll(state, self.repo, "docs-refs", EXAMPLE, at(25)), id)
+                self.assertEqual([p["id"] for p in routine.status(state, at(25))], [id])
+        self.assertEqual(list((store / "sub").iterdir()), [])
+
+    def test_an_enrollment_reads_the_text_of_each_path_once(self):
+        class Turning(os.PathLike):
+            def __init__(self, first, then):
+                self.first, self.then, self.reads = str(first), str(then), 0
+
+            def __fspath__(self):
+                self.reads += 1
+                return self.then if self.reads > 1 and turned else self.first
+
+        turned, moved = [], self.folder / "moved"
+        two = self.target("two")
+
+        def clock():
+            turned.append(1)
+            self.repo.rename(moved)
+            return at(25)()
+
+        given = Turning(self.repo, moved)
+        with self.assertRaisesRegex(routine.Refused, "another place"):
+            routine.enroll(self.state, given, "docs-refs", EXAMPLE, clock)
+        self.assertEqual((given.reads, self.files()), (1, {}))
+        for there in (False, True):  # the state folder: a new one, and one that is there
+            state, other = self.folder / f"state-{there}", self.folder / f"other-{there}"
+            if there:
+                state.mkdir()
+            given, target = Turning(state, other), Turning(two, moved)
+            id = routine.enroll(given, target, "docs-refs", EXAMPLE, at(25))
+            self.assertEqual([(p["id"], p["repo"]) for p in routine.status(state, at(25))], [(id, str(two))])
+            self.assertEqual((given.reads, target.reads, other.exists()), (1, 1, False))
+        moved.rename(self.repo)
+        turned.clear()
+        same = Turning(self.repo, self.repo)  # the control: a path object that always answers the same
+        self.assertEqual(routine.enroll(self.state, same, "docs-refs", EXAMPLE, at(25)), self.enroll())
+
     def test_a_link_made_at_the_new_name_meanwhile_is_not_followed(self):
         mkdir, other = os.mkdir, self.folder / "other"
         other.mkdir()
@@ -2127,6 +2410,17 @@ class Folder(Base):
             with self.assertRaises(OSError):
                 operation()
         self.assertEqual((elsewhere.read_bytes(), len(self.calls)), (kept, 1))
+
+    def test_a_link_at_the_name_of_an_owner_file_says_nothing_about_the_owner(self):
+        self.enroll()
+        self.crash()
+        lock, elsewhere = self.state / f"{self.id()}.lock", self.folder / "elsewhere"
+        self.assertEqual(self.states(at(28))[slot(28)], "interrupted")
+        lock.rename(elsewhere)
+        lock.symlink_to(elsewhere)
+        for operation in (lambda: routine.status(self.state, at(28)), lambda: self.resolve(slot(28), "failed")):
+            with self.assertRaises(OSError):
+                operation()
 
     def test_only_an_enrollment_makes_a_state(self):
         for empty in (False, True):
@@ -2384,15 +2678,23 @@ class Observation(Base):
         self.crash(die_writing)
         file, pending = self.state / "routine.db", self.state / "routine.new"
         whole = pending.read_bytes()
+        both = [(slot(25), "missed"), (slot(28), "started")]
+
+        def stored():  # asked of the file and not of the routine, which works out a slot that is not there
+            with contextlib.closing(sqlite3.connect(file)) as db:
+                return db.execute("SELECT slot, state FROM slots ORDER BY slot").fetchall()
+
         cases = [(f"{size} bytes", whole[:size]) for size in (0, 1, 27, 512, 4096, 4097, len(whole) // 2, len(whole))]
         for name, new in cases + [("zeros", bytes(1024)), ("not a database", b"text")]:
             with self.subTest(name):
                 pending.write_bytes(new)
                 self.assertEqual(routine.status(self.state, at(28)), expected)
                 self.assertEqual((file.read_bytes(), pending.read_bytes()), (clean, new))
+                self.assertEqual(stored(), both)
                 routine.pause(self.state, self.id())
                 self.assertFalse(pending.exists())
                 self.assertEqual(routine.status(self.state, at(28)), [{**expected[0], "paused": True}])
+                self.assertEqual(stored(), both)
                 file.write_bytes(clean)
 
     def test_p2_a_write_is_flushed_before_it_is_seen_and_its_folder_after(self):
@@ -2413,6 +2715,27 @@ class Observation(Base):
             result = routine.run_due(self.state, self.id(), at(28), lambda pair, when: events.append("callback") or "noop")
         write = [("file", True), ("rename", True), ("folder", True)]
         self.assertEqual((result["state"], events), ("noop", [*write, "callback", *write]))
+
+    def test_p2_a_failed_write_of_the_answer_is_seen_by_the_side_of_the_rename_it_failed_on(self):
+        fsync = os.fsync
+        for failing, state, held in ((3, "interrupted", True), (4, "noop", False)):  # the file, then the folder
+            with self.subTest(failing=failing):
+                self.state, syncs = self.folder / f"state-{failing}", []
+                self.enroll()
+
+                def sync(handle):
+                    syncs.append(handle)
+                    if len(syncs) == failing:
+                        raise OSError("disk")
+                    fsync(handle)
+
+                with mock.patch.object(os, "fsync", sync), self.assertRaisesRegex(OSError, "disk"):
+                    self.run_due(at(28))
+                self.assertEqual((self.states(at(28))[slot(28)], self.status(at(28))["held"]), (state, held))
+        (self.state / "routine.db").write_bytes(b"damaged")
+        with self.assertRaises(sqlite3.Error) as raised:
+            routine.status(self.state, at(28))
+        self.assertNotIsInstance(raised.exception, OSError)
 
     def test_p2_a_call_with_nothing_to_record_writes_nothing(self):
         self.enroll()

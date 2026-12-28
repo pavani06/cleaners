@@ -8,13 +8,21 @@ For the caller:
   that id and no path, and status shows it. Enrolling the same target again returns the same id with its history, used
   slots, holds and pause. repo must be the target's own absolute path; a link, `..`, an extra slash or a relative path is
   refused, and so is a folder or a path that another active id of the same cleaner has.
-- Only enroll makes the state folder. Its parent must exist.
+- Only enroll makes the state folder. Its parent must exist, and the first enrollment must give its plain name last, not
+  `.`, `..` or a final slash.
 - run_due calls callback((repo, cleaner), slot). repo is the target's path as text, and repo.folder is a name for the very
   folder that was checked, for this process and its children until callback returns. Read the target only through
   repo.folder: the path may lead somewhere else by then.
 - A target moved, replaced or redirected before the start is not run: its slot ends blocked with not_sent.
-- A crash, an exception or a failed state write during an attempt leaves its slot started, which holds the id until
-  resolve() records what happened.
+- A crash or an exception during an attempt leaves its slot started, which holds the id until resolve() records what
+  happened. So does a failed write of the answer before its rename. One that fails after the rename raises too, but the
+  answer is stored and holds the id only if it says so.
+- After any error read status again: the call may have been recorded or not. Refused and other failures of the system are
+  an OSError. ValueError (such as a clock without offset or an unreadable receipt), sqlite3.Error (a damaged state) and
+  whatever clock or callback raises come too.
+- The time clock takes to answer counts as passed, so a slow one near the end of the minute can miss the slot.
+- A process forked during a call, by os.fork or multiprocessing, gets none of its locks and cannot go on with it: end it
+  with os._exit. A new call in it works.
 - To move a target or accept a new clone: resolve what is held, retire(state, id, clock), enroll again. The new id has its
   own history and no pause. retire is refused while a slot is held and in a minute whose slot the id used.
 
@@ -31,6 +39,7 @@ import re
 import secrets
 import sqlite3
 import sys
+import threading
 import time
 import tomllib
 from datetime import datetime, timedelta, timezone
@@ -42,6 +51,7 @@ import validate  # noqa: E402
 DISPOSITIONS = ("noop", "local_only", "created", "reused", "blocked", "failed", "uncertain")
 WAIT = 30  # seconds one call may wait for another to leave the state
 NO_STATE = "no routine state in this folder; enroll a pair first"
+NAMELESS = "a new state folder needs a plain name of its own"
 TRANSMISSIONS = ("not_sent", "attempted", "unknown")  # what a receipt proves about the send
 MOVED = "the path of the target now leads to another place"
 HANDLE = os.O_DIRECTORY | getattr(os, "O_PATH", 0)  # names a folder without reading it; only Linux has it
@@ -87,13 +97,41 @@ class Target(str):
     """The path of a target, with `folder`, a name for the folder that was checked there."""
 
 
+_guard = threading.RLock()  # no fork in another thread between opening or closing a descriptor and noting it
+_ours = set()  # every open descriptor that may carry a lock
+
+
+def _give_up():
+    """In a forked child, close the copies of the descriptors with locks. Unlocking would unlock the parent's."""
+    try:
+        for handle in _ours:
+            os.close(handle)
+        if _ours:
+            # The call that was copied still knows the numbers. On each one now, every use fails, unlocking included.
+            nothing = os.open(os.devnull, os.O_PATH)
+            for handle in _ours - {nothing}:
+                os.dup2(nothing, handle, inheritable=False)
+            if nothing not in _ours:
+                os.close(nothing)
+            _ours.clear()
+    finally:
+        _guard.release()
+
+
+os.register_at_fork(before=_guard.acquire, after_in_parent=_guard.release, after_in_child=_give_up)
+
+
 @contextlib.contextmanager
 def _opened(path, flags, inside=None):
-    handle = os.open(path, flags, dir_fd=inside)
+    with _guard:
+        handle = os.open(path, flags, 0o600, dir_fd=inside)
+        _ours.add(handle)
     try:
         yield handle
     finally:
-        os.close(handle)
+        with _guard:
+            _ours.discard(handle)
+            os.close(handle)
 
 
 @contextlib.contextmanager
@@ -108,7 +146,7 @@ def _state(state):
 
 
 def _file(folder, name, mode):
-    """Open one of the state's own files, which is never a link."""
+    """Open one of the state's own files, which is never a link. One to lock goes through _opened."""
     return open(name, mode, opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600, dir_fd=folder))
 
 
@@ -299,7 +337,7 @@ def _receipt(answer):
 def _live(folder, pair):
     """True while a process is inside this pair's callback. The system drops the lock when that process dies."""
     try:
-        with _file(folder, f"{pair['id']}.lock", "rb") as lock:
+        with _opened(f"{pair['id']}.lock", os.O_RDONLY | os.O_NOFOLLOW, folder) as lock:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except FileNotFoundError:
         return False
@@ -352,14 +390,17 @@ def enroll(state, repo, cleaner, schedule, clock):
     history.
     """
     _parse(schedule)
+    # The text of each path, taken once: a path object may answer something else the next time.
+    state, repo = str(os.fsdecode(state)), str(os.fspath(repo))
+    above, name = os.path.split(state)
+    plain = name not in ("", ".", "..")
     with contextlib.ExitStack() as opened:
         parent = None
         try:
             folder = opened.enter_context(_opened(state, os.O_RDONLY | os.O_DIRECTORY))
         except FileNotFoundError:
-            above, name = os.path.split(os.fsdecode(state))
-            if name in ("", ".", ".."):
-                raise Refused(f"the state folder needs a plain name of its own: {state}") from None
+            if not plain:
+                raise Refused(f"{NAMELESS}: {state}") from None
             parent = opened.enter_context(_opened(above or ".", HANDLE))
         target = _bind(repo)
         opened.callback(os.close, target)
@@ -374,8 +415,10 @@ def enroll(state, repo, cleaner, schedule, clock):
                 os.mkdir(name, 0o700, dir_fd=parent)
             folder = opened.enter_context(_opened(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, parent))
         with _write(folder, create=True) as db:
+            if not plain and not db.execute("SELECT 1 FROM pairs").fetchone():
+                raise Refused(f"{NAMELESS}: {state}")
             _outside(folder, {pair["folder"] for pair in _active(db)} | {identity})
-            now, repo = _now(clock), os.fspath(repo)
+            now = _now(clock)
             # The clock is the caller's code, and the wait for the state may be long.
             if _look(opened, {"repo": repo, "folder": identity}) is None:
                 raise Refused(f"{MOVED}: {repo}")
@@ -460,27 +503,30 @@ def run_due(state, id, clock, callback):
                 _record(db, pair, slot, "blocked", reason, transmission="not_sent")
                 return {"slot": slot, "state": "blocked", "reason": reason}
             # Locked before "started" is on disk and until the answer is, so started without the lock means interrupted.
-            fcntl.flock(attempt.enter_context(_file(folder, f"{pair['id']}.lock", "ab")), fcntl.LOCK_EX)
+            fcntl.flock(attempt.enter_context(
+                _opened(f"{pair['id']}.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, folder)), fcntl.LOCK_EX)
             _record(db, pair, slot, "started", hold=1)
         # Writing the start may take long, so everything is read again after it. The clock is the caller's code, so it
-        # comes first and nothing it changes escapes the checks, whose own time counts too.
+        # comes first and nothing it changes escapes the checks. Its own time and theirs count too.
         with _write(folder) as db:
             looks = [_look(attempt, pair)]
-            now, read = _now(clock), time.monotonic()
+            asked = time.monotonic()
+            now = _now(clock)
             looks.append(_look(attempt, pair))
             fresh = _enrolled(db, id)
             if None in looks:
                 reason = MOVED
             else:
                 reason = "paused" if fresh["paused"] else _refusal(looks[1], pair["cleaner"], fresh["schedule"])
+            due = slot in _expected(fresh["schedule"], fresh["enrolled"], now)
             # The last look fixes the folder callback gets. Only arithmetic comes after it.
             if not reason and (target := _look(attempt, pair)) is None:
                 reason = MOVED
-            now += timedelta(seconds=time.monotonic() - read)
+            now += timedelta(seconds=time.monotonic() - asked)
             result = {"slot": slot, "state": "blocked" if reason else "missed", "reason": reason}
             if not reason and now.replace(second=0, microsecond=0).isoformat() != slot:
                 result["reason"] = "the minute ended before the start"
-            elif not reason and slot not in _expected(fresh["schedule"], fresh["enrolled"], now):
+            elif not reason and not due:
                 result["reason"] = "the new schedule does not have this slot"
             if result["reason"]:
                 _settle(db, pair, slot, result["state"], result["reason"], transmission="not_sent")
