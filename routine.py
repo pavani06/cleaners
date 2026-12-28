@@ -828,13 +828,7 @@ def _attempt(folder, id, repo, name, slot, destination):
                 os.unlink(file, dir_fd=folder)
             raise
 
-    def asked(method, *rest):
-        answer = github(method, *rest)
-        if method != "GET" and isinstance(answer, dict):
-            transport.claimed = None  # a reply came, and until the recording has what it names nothing is confirmed
-        return answer
-
-    transport = delivery.recording(asked, record)
+    transport = delivery.recording(github, record)
     try:
         notes = _notes(folder)
     except (OSError, cleaner.Refused):

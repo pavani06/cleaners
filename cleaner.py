@@ -327,13 +327,19 @@ def github(method, path, token, payload=None):
                "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json"}
     try:
         # http.client follows no redirect, so the token goes to this host alone.
-        with contextlib.closing(http.client.HTTPSConnection("api.github.com", timeout=API_TIMEOUT)) as connection:
+        connection = http.client.HTTPSConnection("api.github.com", timeout=API_TIMEOUT)
+        try:
             connection.request(method, path, body=json.dumps(payload).encode() if payload else None, headers=headers)
             response = connection.getresponse()
             if response.status != (201 if method == "POST" else 200):
                 unsure = ". The issue may already exist" if method == "POST" and response.status >= 500 else ""
                 raise Undelivered(f"GitHub answered {method} with status {response.status}{unsure}")
             return json.loads(response.read())
+        finally:
+            try:
+                connection.close()
+            except Exception:  # it takes back neither the answer nor what went wrong before
+                pass
     except (OSError, http.client.HTTPException, ValueError, RecursionError) as error:
         unsure = "; the issue may exist, and the next run looks for it" if method == "POST" else ""
         raise Undelivered(f"no usable answer from GitHub to {method} ({type(error).__name__}){unsure}") from None
