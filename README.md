@@ -9,7 +9,7 @@ The project has two parts:
 - **the factory**, which makes a new cleaner and tests whether it gets things right;
 - **the runner**, which runs cleaners on a repository of yours.
 
-Script-only cleaners run in `shadow` (local notes) or `report` (GitHub issues). Neither edits the target checkout. Cleaners do not use AI models, send digests, open fix PRs, merge or run on a schedule yet.
+Script-only cleaners run in `shadow` (local notes) or `report` (GitHub issues). Neither edits the target checkout. Cleaners do not use AI models, send digests, open fix PRs, merge or run on a schedule yet. A scheduled run can only be [rehearsed](#rehearse-a-scheduled-run).
 
 You need Python 3.11 or newer and git. There is nothing to install.
 
@@ -82,6 +82,60 @@ A repository can add an `issue_note` before the findings and request one existin
 The runner prints the issue URL. It reuses an open issue with the same title, findings, note and any required label. If the same findings have a different note or the required label is missing, it stops with the issue URL for inspection. Changed findings can open a new issue. Old issues stay as they were. Run one copy at a time to avoid duplicates. A report above 65,536 characters stays local. A refusal or delivery failure exits with an error. If a request timed out, check the target before rerunning because GitHub may have created the issue.
 
 Use a clone with the needed files already downloaded. Missing Git objects fail the run. A run excluded from promotion evidence can still publish. To return to local notes, set the level to `shadow` and remove `outputs`, `issue_note` and `issue_label` in the same rules change.
+
+## Rehearse a scheduled run
+
+`routine.py` runs one enrolled cleaner at its scheduled minute, at most once per slot. **Nothing calls it for you:** this project installs no timer. **It has no live destination either:** the command line never sends anything, so a finding in `report` ends as `blocked`. It needs Linux. Use a practice repository.
+
+The whole path, seven simulated days included, runs offline against a make-believe GitHub:
+
+```sh
+python3 -m unittest discover -s tests -p test_pilot.py -v
+```
+
+To try the commands, commit the schedule in the practice repository's rules. The time is UTC and only a fixed minute and hour work, every day (`* * *`) or Monday to Friday (`* * 1-5`):
+
+```toml
+[cleaners.docs-refs]
+enabled = true
+level = "shadow"
+schedule = "0 18 * * 1-5"
+```
+
+Enroll it with the same schedule and the repository's full path. The state folder must be outside every enrolled repository, and so must this project. `enroll` prints an id, which every other command takes:
+
+```sh
+python3 routine.py enroll ../routine-state /full/path/practice-repo docs-refs "0 18 * * 1-5"
+python3 routine.py tick ../routine-state <id>
+python3 routine.py status ../routine-state
+```
+
+`tick` runs the cleaner only in its scheduled minute. At any other time it says that nothing was due. It prints the slot, how it ended and a fixed reason. The findings go to `runs/`, as in a manual run. A minute that passed without a `tick` shows in `status` as `missed` and is never replayed. An attempt that was cut short, or whose report may exist without proof, holds the id: later slots end as `blocked` until someone settles it.
+
+`value` sums up what the cleaner was worth in one repository, named as in the ledger:
+
+```sh
+python3 routine.py value ../routine-state <id> github.com/owner/practice-repo records.json
+```
+
+The last file is yours and has exactly these three lists. The fields of each record are in `summarize`, in [outcomes.py](outcomes.py). What you leave out counts as unknown, never as zero:
+
+```json
+{"observations": [], "judgments": [], "minutes": []}
+```
+
+**To pause,** use `pause`. An attempt already running goes on. `resume` replays nothing.
+
+**To go back,** pause, settle what is held and retire the id. Look at the destination before you settle a slot: `resolve` only acknowledges it as `failed` or `blocked` and never counts it as delivered. Take the slot from `status`. A retired id keeps its history and never runs again:
+
+```sh
+python3 routine.py pause ../routine-state <id>
+python3 routine.py resume ../routine-state <id>
+python3 routine.py resolve ../routine-state <id> 2026-12-28T18:00:00+00:00 failed "no report at the destination"
+python3 routine.py retire ../routine-state <id>
+```
+
+What this does not promise: that anything runs by itself, that a report reaches GitHub or that time is saved, because no real run has shown it. If the disk refuses three writes in a row, an attempt can look like one that died. Two copies of one repository, each with its own id, can report the same finding twice. A run that was killed can leave a `tmp` folder in the state folder. Delete it once nothing is running. After an error, read `status` before you try again.
 
 ## Make your own cleaner
 

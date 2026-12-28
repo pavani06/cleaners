@@ -224,20 +224,21 @@ def checked_paths(paths):
     return paths
 
 
-def is_plain_file(repo, path):
+def is_plain_file(repo, path, handle=False):
+    """handle says that repo is the routine's name for an open folder, which is itself a link to that folder."""
     source = repo / path
     try:
         source.lstat()
     except (FileNotFoundError, NotADirectoryError):
         return False  # tracked but gone from the working tree
     # A symlink, the file or a folder above it, could lead to what never_read names.
-    return source.is_file() and source.resolve() == source
+    return source.is_file() and source.resolve() == (repo.resolve() / path if handle else source)
 
 
-def copy_readable(repo, paths, hidden, folder):
+def copy_readable(repo, paths, hidden, folder, handle=False):
     copied = 0
     for path in paths:
-        if not hidden(path) and is_plain_file(repo, path):
+        if not hidden(path) and is_plain_file(repo, path, handle):
             Path(folder, path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(repo / path, Path(folder, path))
             copied += 1
@@ -281,8 +282,11 @@ def copy_commit(repo, commit, hidden, folder):
     return checked_paths(paths)
 
 
-def repo_name(repo):
-    """host/owner/name from the remote, so repos of one name on two hosts differ; else local/ and the folder's name."""
+def repo_name(repo, own=None):
+    """host/owner/name from the remote, so repos of one name on two hosts differ; else local/ and the folder's name.
+
+    own is the path of the repo when repo is only a name for its open folder.
+    """
     try:
         url = git(repo, "remote", "get-url", "origin").strip().rstrip("/").removesuffix(".git")
     except Refused:
@@ -291,7 +295,7 @@ def repo_name(repo):
     host, path = r"([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)", r"([\w.-]+(?:/[\w.-]+)+)"
     match = (re.fullmatch(rf"(?:https?|ssh|git)://(?:[^/]*@)?{host}/+{path}", url)
              or re.fullmatch(rf"(?:[^/@:]+@)?{host}:/*{path}", url))
-    return f"{match[1].lower()}/{match[2]}" if match else "local/" + re.sub(r"[^\w.-]", "-", repo.name)
+    return f"{match[1].lower()}/{match[2]}" if match else "local/" + re.sub(r"[^\w.-]", "-", Path(own or repo).name)
 
 
 def version():
@@ -345,8 +349,9 @@ def check_issue_label(issue, label, url):
         raise Undelivered(f"could not confirm the required label on {url}; check the issue before retrying")
 
 
-def open_issue(name, target, found, commit, rule):
+def open_issue(name, target, found, commit, rule, transport=None):
     """(URL, True when new) of the one open issue in target that holds found. Raises Refused when there is none."""
+    send = transport or github
     slug = re.fullmatch(r"github\.com/([A-Za-z0-9][A-Za-z0-9_-]{0,38}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100})", target)
     if not slug:
         raise Refused("the repo's origin is not a github.com repository, so nothing was sent")
@@ -362,14 +367,14 @@ def open_issue(name, target, found, commit, rule):
     if len(body) > ISSUE_LIMIT:
         raise Refused(f"the report takes {len(body)} characters and the limit is {ISSUE_LIMIT}; nothing was sent")
     # Without a ref the list starts at the default branch. A local branch cannot grant itself permission.
-    latest = github("GET", f"/repos/{slug[1]}/commits?per_page=1", token)
+    latest = send("GET", f"/repos/{slug[1]}/commits?per_page=1", token)
     if not isinstance(latest, list) or not latest or not isinstance(latest[0], dict) or not latest[0].get("sha"):
         raise Undelivered("GitHub did not identify the default branch tip")
     if latest[0]["sha"] != commit:
         raise Refused("check out the current default branch of the target before reporting")
     path, page = f"/repos/{slug[1]}/issues", 1
     while True:
-        issues = github("GET", f"{path}?state=open&per_page=100&page={page}", token)
+        issues = send("GET", f"{path}?state=open&per_page=100&page={page}", token)
         if not isinstance(issues, list):
             raise Undelivered("GitHub's list of issues is malformed; nothing was sent")
         for issue in issues:
@@ -392,24 +397,29 @@ def open_issue(name, target, found, commit, rule):
     payload = {"title": title, "body": body}
     if label:
         # GitHub can silently drop labels for callers without push access.
-        repo = github("GET", f"/repos/{slug[1]}", token)
+        repo = send("GET", f"/repos/{slug[1]}", token)
         permissions = repo.get("permissions") if isinstance(repo, dict) else None
         if not isinstance(permissions, dict) or permissions.get("push") is not True:
             raise Refused("cannot confirm push access for issue labels; nothing was sent")
-        current = github("GET", f"/repos/{slug[1]}/labels/{label}", token)
+        current = send("GET", f"/repos/{slug[1]}/labels/{label}", token)
         if not isinstance(current, dict) or current.get("name") != label or current.get("archived_at") is not None:
             raise Refused("cannot confirm an active issue label; nothing was sent")
         payload["labels"] = [label]
-    created = github("POST", path, token, payload)
+    created = send("POST", path, token, payload)
     url = f"https://github.com/{slug[1]}/issues/{issue_number(created)}"
     check_issue_label(created, label, url)
     return url, True
 
 
-def run_one(name, repo, hidden, rule, rules):
-    """Run one cleaner in shadow or report and record the run. True when it could check and, in report, tell."""
+def run_one(name, repo, hidden, rule, rules, transport=None, path=None, begun=None):
+    """Run one cleaner in shadow or report and record the run. Returns its ledger entry and the issue's address or None.
+
+    The last three are for a scheduled run. transport stands in for github. path is the target's own path when repo is only
+    the routine's name for its open folder. begun gets the entry once its metadata is valid and before anything is written
+    or sent; when it raises, so does this, and nothing was.
+    """
     level = rule["level"]
-    problem, found = None, []
+    problem, found, url = None, [], None
     try:
         if wrong := [case for case, expected, found in run_cases(name) if found != expected]:
             raise Refused(f"it fails its own cases ({', '.join(wrong)}); see: python3 cleaner.py test {name}")
@@ -422,17 +432,19 @@ def run_one(name, repo, hidden, rule, rules):
                 paths = copy_commit(repo, revision, hidden, folder)
             else:
                 paths = tracked(repo)
-                copy_readable(repo, paths, hidden, folder)
+                copy_readable(repo, paths, hidden, folder, handle=path is not None)
             found = detect(name, folder, paths)
     except (Refused, OSError) as error:
         problem = str(error)
-    now, target, commit = datetime.now().astimezone(), repo_name(repo), version()
+    now, target, commit = datetime.now().astimezone(), repo_name(repo, path), version()
     entry = {"ts": now.isoformat(timespec="seconds"), "cleaner": name, "repo": target, "version": commit, "level": level,
              "outcome": "failed" if problem else "reported" if found else "noop", "cost_usd": 0,
              "evidence": is_evidence(name, target, commit)}
     # Check the metadata before any publication, then validate the final outcome before appending it.
     if errors := validate.check_ledger(json.dumps(entry)):
         raise Refused(f"the ledger line is invalid: {errors}")
+    if begun:
+        begun(entry)
     RUNS.mkdir(exist_ok=True)
     if found:
         # Only owner and name: a whole address can make a file name the disk refuses.
@@ -443,7 +455,7 @@ def run_one(name, repo, hidden, rule, rules):
             print("  " + item.encode("utf-8", "replace").decode("utf-8"))
         if level == "report":
             try:
-                url, is_new = open_issue(name, target, found, revision, rule)
+                url, is_new = open_issue(name, target, found, revision, rule, *([transport] if transport else []))
                 print(f"{name}: {'opened' if is_new else 'already reported in'} {url}")
             except Refused as error:
                 problem, entry["outcome"] = str(error), "failed" if isinstance(error, Undelivered) else "blocked"
@@ -460,7 +472,7 @@ def run_one(name, repo, hidden, rule, rules):
         raise Refused(f"the ledger line is invalid: {errors}")
     with open(RUNS / "ledger.jsonl", "a", encoding="utf-8") as handle:
         handle.write(line + "\n")
-    return not problem
+    return entry, url
 
 
 def refuse_temp_inside(repo):
@@ -627,7 +639,7 @@ def run(target):
             print(f"{name}: REFUSED, the level report needs outputs.issue of 1 or more in .cleaners.toml")
             ok = False
         else:
-            ok &= run_one(name, repo, hidden, rule, source)
+            ok &= run_one(name, repo, hidden, rule, source)[0]["outcome"] not in ("blocked", "failed")
     return ok
 
 

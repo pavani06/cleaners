@@ -9,7 +9,7 @@ Este projeto tem duas partes:
 - **a fábrica**, que cria um cleaner novo e testa se ele acerta;
 - **o motor**, que roda os cleaners em um repositório seu.
 
-Cleaners feitos só de código rodam em `shadow` (anotações locais) ou `report` (issues no GitHub). Nenhum dos dois altera a pasta do repositório verificado. Os cleaners ainda não usam modelos de IA, enviam resumos, abrem PRs de correção, fazem merge ou rodam por agendamento.
+Cleaners feitos só de código rodam em `shadow` (anotações locais) ou `report` (issues no GitHub). Nenhum dos dois altera a pasta do repositório verificado. Os cleaners ainda não usam modelos de IA, enviam resumos, abrem PRs de correção, fazem merge ou rodam por agendamento. Uma rodada agendada só pode ser [ensaiada](#ensaiar-uma-rodada-agendada).
 
 Você precisa de Python 3.11 ou mais novo e de git. Não há nada para instalar.
 
@@ -82,6 +82,60 @@ O repositório pode incluir uma nota (`issue_note`) antes dos achados e pedir um
 O motor mostra o endereço da issue e reutiliza uma issue aberta com o mesmo título, os mesmos achados, a mesma nota e a etiqueta exigida, se houver. Se os mesmos achados estiverem com outra nota ou faltar a etiqueta exigida, o motor para e mostra o endereço para conferência. Se os achados mudarem, pode abrir outra. As anteriores ficam como estão. Rode uma cópia por vez para evitar duplicatas. Um relatório com mais de 65.536 caracteres fica só na máquina. Se houver recusa ou falha na entrega, o comando termina com erro. Se a resposta demorar além do limite, confira o repositório antes de repetir porque o GitHub pode já ter criado a issue.
 
 Use uma cópia com os arquivos necessários já baixados. Se faltarem objetos do Git, a execução falha. Mesmo uma rodada que não conta para promoção pode publicar. Para voltar às anotações locais, troque o nível para `shadow` e remova `outputs`, `issue_note` e `issue_label` na mesma alteração das regras.
+
+## Ensaiar uma rodada agendada
+
+O `routine.py` roda um cleaner inscrito no minuto marcado, no máximo uma vez por horário. **Nada o chama por você:** este projeto não instala agendador. **Também não há destino real:** a linha de comando nunca envia nada, então um achado em `report` termina como `blocked`. Ele precisa de Linux. Use um repositório de treino.
+
+O caminho inteiro, com sete dias simulados, roda sem rede contra um GitHub de mentira:
+
+```sh
+python3 -m unittest discover -s tests -p test_pilot.py -v
+```
+
+Para experimentar os comandos, salve no git o horário nas regras do repositório de treino. A hora é UTC e só vale minuto e hora fixos, todos os dias (`* * *`) ou de segunda a sexta (`* * 1-5`):
+
+```toml
+[cleaners.docs-refs]
+enabled = true
+level = "shadow"
+schedule = "0 18 * * 1-5"
+```
+
+Inscreva com o mesmo horário e o caminho completo do repositório. A pasta de estado precisa ficar fora de todo repositório inscrito, e este projeto também. O `enroll` mostra um id, que todos os outros comandos pedem:
+
+```sh
+python3 routine.py enroll ../routine-state /full/path/practice-repo docs-refs "0 18 * * 1-5"
+python3 routine.py tick ../routine-state <id>
+python3 routine.py status ../routine-state
+```
+
+O `tick` só roda o cleaner no minuto marcado. Em outra hora, diz que não havia nada a fazer. Ele mostra o horário, como terminou e um motivo fixo. Os achados vão para `runs/`, como em uma rodada manual. Um minuto que passou sem `tick` aparece no `status` como `missed` e nunca é refeito. Uma tentativa interrompida, ou cujo relatório pode existir sem prova, segura o id: os horários seguintes terminam como `blocked` até alguém resolver.
+
+O `value` resume quanto o cleaner valeu em um repositório, com o nome que aparece no registro:
+
+```sh
+python3 routine.py value ../routine-state <id> github.com/owner/practice-repo records.json
+```
+
+O último arquivo é seu e tem exatamente estas três listas. Os campos de cada item estão em `summarize`, no [outcomes.py](outcomes.py). O que você deixar de fora conta como desconhecido, nunca como zero:
+
+```json
+{"observations": [], "judgments": [], "minutes": []}
+```
+
+**Para pausar,** use `pause`. Uma tentativa que já começou continua. O `resume` não refaz nada.
+
+**Para voltar atrás,** pause, resolva o que está preso e encerre o id com `retire`. Olhe o destino antes de resolver um horário: o `resolve` só o reconhece como `failed` ou `blocked` e nunca o conta como entregue. Copie o horário do `status`. Um id encerrado guarda o histórico e nunca mais roda:
+
+```sh
+python3 routine.py pause ../routine-state <id>
+python3 routine.py resume ../routine-state <id>
+python3 routine.py resolve ../routine-state <id> 2026-12-28T18:00:00+00:00 failed "no report at the destination"
+python3 routine.py retire ../routine-state <id>
+```
+
+O que isto não promete: que algo rode sozinho, que um relatório chegue ao GitHub ou que haja tempo poupado, porque nenhuma rodada real mostrou isso. Se o disco recusar três gravações seguidas, uma tentativa pode parecer uma que morreu. Duas cópias de um repositório, cada uma com seu id, podem relatar o mesmo achado duas vezes. Uma rodada morta à força pode deixar uma pasta `tmp` na pasta de estado. Apague quando nada estiver rodando. Depois de um erro, leia o `status` antes de tentar de novo.
 
 ## Criar o seu cleaner
 
