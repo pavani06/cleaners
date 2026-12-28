@@ -41,7 +41,8 @@ def recording(github, record):
     """cleaner.github for one attempt, but record gets the exact report before the write. When record raises, nothing is sent.
 
     `transmission` on the result is not_sent until record has returned, and attempted from just before the write starts.
-    `claimed` holds what the reply to the write said names the issue, kept before open_issue can refuse that reply.
+    `claimed` holds what the reply to the write said names the issue, kept before open_issue can refuse that reply. It is
+    None from the start of the write until that is known, and {} when github raised or its reply names nothing.
     `read` gives settle the answer this attempt already got from a path, or GETs it now.
     open_issue reads its pages through here, so a list of issues that repeats ends its search too, before any write.
     """
@@ -59,14 +60,20 @@ def recording(github, record):
                 record({"path": path, **payload})
             except Exception as error:  # a full disk or a locked database is a refusal too, and the runner must see one
                 raise cleaner.Refused(f"could not save the report first, so nothing was sent: {error}") from error
-            transport.transmission = "attempted"
+            # None from before the send, so that no error between the reply and its names can pass for a lost reply.
+            transport.claimed, transport.transmission = None, "attempted"
+            try:
+                answer = github(method, path, token, payload)
+            except BaseException:  # no reply came
+                transport.claimed = {}
+                raise
+            transport.claimed = ({key: answer[key] for key in IDENTITY if answer.get(key) is not None}
+                                 if isinstance(answer, dict) else {})
+            return answer
         answer = github(method, path, token, payload)
-        if method == "GET":
-            answers[path], used = answer, token
-            if "/issues?" in path and isinstance(answer, list):
-                check_progress(answer, seen)
-        elif isinstance(answer, dict):
-            transport.claimed = {key: answer[key] for key in IDENTITY if answer.get(key) is not None}
+        answers[path], used = answer, token
+        if "/issues?" in path and isinstance(answer, list):
+            check_progress(answer, seen)
         return answer
     transport.transmission, transport.claimed, transport.read = "not_sent", {}, read
     return transport

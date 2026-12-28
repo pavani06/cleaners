@@ -824,6 +824,18 @@ class Delivery(Base):
         self.assert_receipt(self.deliver(save=save), "blocked")  # this slot only: the first intent keeps the pair on hold
         self.assertEqual((self.hub.requests, self.hub.issues, intent.read_bytes()), (CREATES[:-1], [], saved))
 
+    def test_a_reply_read_before_the_close_failed_keeps_its_say(self):
+        def close():
+            if self.hub.requests[-1][0] == "POST":
+                raise OSError("not closed")
+
+        for changes, disposition in (({"node_id": "I_other"}, "uncertain"), ({}, "created")):
+            with self.subTest(disposition), mock.patch.object(self.hub, "close", close):
+                self.hub.issues, self.hub.on_post = [], (1, changes)
+                self.assert_receipt(self.deliver(), "uncertain")
+                self.assertEqual(self.transport.claimed["node_id"], changes.get("node_id", "I_1"))
+                self.assert_receipt(self.reconcile(), disposition, URL + "1" if disposition == "created" else None)
+
     def test_p3_an_interrupted_write_is_attempted_and_a_restart_only_reads(self):
         self.hub.on_post = "interrupted"
         with self.assertRaises(KeyboardInterrupt):

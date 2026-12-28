@@ -803,6 +803,22 @@ class Report(Base):
         self.assertNotIn("test-token", out)
         self.assertEqual(self.ledger()[-1]["outcome"], "failed")
 
+    def test_a_failure_to_close_the_connection_loses_no_answer(self):
+        self.findings()
+        for error in (OSError("test-token"), RuntimeError("test-token")):
+            with self.subTest(type(error).__name__):
+                self.http.close.side_effect = error
+                self.replies((200, []), (201, {"number": 7}))
+                code, out = self.call("run", self.repo)
+                self.assertEqual((code, self.ledger()[-1]["outcome"]), (0, "reported"), out)
+                self.assertIn("opened https://github.com/team/project/issues/7", out)
+                # What went wrong before the close is what the run tells.
+                self.replies((200, []), (500, {}))
+                code, out = self.call("run", self.repo)
+                self.assertEqual((code, self.ledger()[-1]["outcome"]), (1, "failed"), out)
+                self.assertIn("status 500", out)
+                self.assertNotIn("test-token", out)
+
     def test_too_large_for_one_issue_stays_local(self):
         self.make("look", PASSES + "print('x' * 65537)")
         code, out = self.call("run", self.repo)

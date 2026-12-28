@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from datetime import datetime
 from unittest import mock
@@ -1512,6 +1513,95 @@ class D03(Base):
         self.assertEqual(self.apart("reconcile", self.id, 1, "18:05")["state"], "created")
         self.assertIn("holds nothing", self.apart("reconcile", self.id, 1, "18:05")["refused"])
         self.assertEqual((self.history(self.id), self.posts()), ([({"created": 1}, {})], 1))
+
+    def after_the_reply(self, id, fail_at=None):
+        """Tick once. Returns how it ended and every call that routine, delivery and cleaner made from the reply to its save.
+
+        The call with the number fail_at raises instead of running. The interpreter tells the calls, so none has to be listed.
+        """
+        calls, watching, ours = [], [], {module.__file__ for module in (routine, delivery, cleaner)}
+        profiled = types.FunctionType, types.MethodType, types.BuiltinFunctionType, types.MethodDescriptorType
+        monitoring = getattr(sys, "monitoring", None)  # new in Python 3.12; on 3.11 the calls of a type stay untried
+
+        def github(method, *rest):
+            answer = self.hub(method, *rest)
+            if method == "POST":
+                watching.append(True)
+            return answer
+
+        def reach(code, name):
+            if watching and code.co_filename in ours:
+                calls.append((code.co_name, name))
+                if len(calls) - 1 == fail_at:
+                    raise OSError("injected")
+
+        def profile(frame, event, function):
+            if event == "return" and frame.f_code is routine._save.__code__:
+                watching.clear()
+            if event == "c_call":
+                reach(frame.f_code, function.__name__)
+            elif event == "call" and frame.f_back:
+                reach(frame.f_back.f_code, frame.f_code.co_name)
+
+        def unprofiled(code, _, function, __):
+            """The profiler says nothing of a call of a type, such as type(x), str(x) or an exception."""
+            if not isinstance(function, profiled):
+                reach(code, getattr(function, "__name__", type(function).__name__))
+
+        if monitoring:
+            monitoring.use_tool_id(monitoring.PROFILER_ID, "pilot")
+            monitoring.register_callback(monitoring.PROFILER_ID, monitoring.events.CALL, unprofiled)
+            monitoring.set_events(monitoring.PROFILER_ID, monitoring.events.CALL)
+        sys.setprofile(profile)
+        try:
+            ended = routine.tick(self.state, id, at(1), ("lab", github))["state"]
+        except OSError:
+            ended = "raised"
+        finally:
+            sys.setprofile(None)
+            if monitoring:
+                monitoring.set_events(monitoring.PROFILER_ID, 0)
+                monitoring.free_tool_id(monitoring.PROFILER_ID)
+        return ended, calls
+
+    def test_d03_an_error_at_any_call_between_the_reply_and_its_save_never_confirms_a_contradicted_report(self):
+        self.assertEqual(self.tick(self.id, 1)["state"], "created")  # makes the ledger, so all runs below make the same calls
+        only_the_node = dict.fromkeys(("id", "number", "url", "repository_url", "html_url"))
+        for kind, fields in (("contradictory", {"node_id": "I_Abc1"}), ("partial", {"node_id": "I_Abc1"} | only_the_node),
+                             ("agreeing", None), ("partial, agreeing", only_the_node)):
+            good, name = kind.endswith("agreeing"), kind.replace(", ", "-")
+            id, _ = self.fresh(f"{name}-whole")
+            self.hub.change(reply=fields)
+            ended, calls = self.after_the_reply(id)
+            self.assertEqual(ended, "created" if good else "uncertain")  # control: no call failed
+            self.assertIn(("transport", "isinstance"), calls)
+            if hasattr(sys, "monitoring"):
+                self.assertIn(("issue_number", "type"), calls)
+            self.assertEqual(calls[-1], ("_save", "fsync"))
+            for number, call in enumerate(calls):
+                with self.subTest(kind, call=call, number=number):
+                    id, slug = self.fresh(f"{name}-{number}")
+                    self.hub.change(reply=fields)
+                    ended, reached = self.after_the_reply(id, number)
+                    self.assertEqual(reached[number], call)
+                    if not good:
+                        self.assertNotEqual(ended, "created")
+                    self.assertEqual(self.ended(id)[1], ended != "created")
+                    if ended != "created":
+                        again = self.apart("reconcile", id, 1, "18:05").get("state")
+                        if not good:
+                            self.assertNotEqual(again, "created")
+                        self.assertEqual(self.ended(id)[1], again != "created")
+                        ended = again
+                    credit = ({"created": 1}, {}) if ended == "created" else ({}, {"uncertain": 1})
+                    self.assertEqual((self.history(id, repo=f"github.com/{slug}"), self.posts()), ([credit], 1))
+        # Control: the reply was really lost, and so was the routine's own answer.
+        self.hub.change(reply="lost", issues={}, requests=[])
+        with failing(("routine.db", "before", 2)), self.assertRaises(OSError):
+            self.tick(self.id, 2)
+        self.assertEqual(self.apart("reconcile", self.id, 2, "18:05")["state"], "created")
+        self.assertIn("holds nothing", self.apart("reconcile", self.id, 2, "18:05")["refused"])
+        self.assertEqual((self.history(self.id, 2), self.posts()), ([({"created": 2}, {})], 1))
 
     def test_d03_a_reply_that_names_nothing_leaves_it_to_the_destination(self):
         for number, reply in enumerate((None, [], "words", {})):
