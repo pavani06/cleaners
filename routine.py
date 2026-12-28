@@ -37,13 +37,16 @@ One attempt end to end, over the calls above:
 - A held slot whose report may exist: reconcile(state, id, clock, destination) reads the destination, never sends, and
   resolves the slot as created only when the destination shows that one report. Until then the slot stays held, and a
   person can look there and call resolve. After an interrupted attempt, created means the destination has exactly one open
-  issue with this report's text; who opened it stays unknown.
+  issue with this report's text; who opened it stays unknown. So look there before you trust it.
 - value(state, id, clock, repo, records) sums up what the cleaner was worth, from status, the attempts and the person's
   records. A held slot counts as uncertain, and so does an attempt at shadow that somebody resolved as created or reused.
 - Two private files per id stay in the state folder: <id>.attempts, a row for each attempt that got far enough to be
   counted, and <id>.report, the last report about to be sent and what the reply to it said. Only a running tick writes them.
-- Accepted limit: when the disk refuses the save of the report or of its reply, then its removal and then the answer of the
-  attempt, all three, nothing on disk tells that from a sudden death, and reconcile treats it as one.
+- Two accepted limits, where that created can be wrong. A process stopped or killed after the destination answered and
+  before the reply is in <id>.report loses that reply, also when <id>.report.new has a copy, so one that named another
+  issue no longer counts. And when the disk refuses the save of a report after its rename, then its removal and then the
+  answer of the attempt, all three, nothing was sent, but an identical issue of somebody else is taken for it. The same
+  three failures at the save of a reply lose that reply too.
 - During a tick this process has its temporary files in the state folder and prints nothing. A killed one can leave a tmp*
   folder there, which nothing reads.
 

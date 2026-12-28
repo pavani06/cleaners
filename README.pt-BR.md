@@ -112,7 +112,7 @@ python3 routine.py status ../routine-state
 
 O `tick` só roda o cleaner no minuto marcado. Em outra hora, diz que não havia nada a fazer. Ele mostra o horário, como terminou e um motivo fixo. Os achados vão para `runs/`, como em uma rodada manual. Um minuto que passou sem `tick` aparece no `status` como `missed` e nunca é refeito. Uma tentativa interrompida, ou cujo relatório pode existir sem prova, segura o id: os horários seguintes terminam como `blocked` até alguém resolver.
 
-No ensaio, onde há um destino de mentira, toda resposta e todo motivo guardado dizem `simulated`. Depois de uma tentativa interrompida, `created` quer dizer que o destino tem exatamente uma issue aberta com o texto deste relatório. Quem a abriu continua desconhecido.
+No ensaio, onde há um destino de mentira, toda resposta e todo motivo guardado dizem `simulated`.
 
 O `value` resume quanto o cleaner valeu em um repositório, com o nome que aparece no registro:
 
@@ -137,7 +137,7 @@ python3 routine.py resolve ../routine-state <id> 2026-12-28T18:00:00+00:00 faile
 python3 routine.py retire ../routine-state <id>
 ```
 
-O que isto não promete: que algo rode sozinho, que um relatório chegue ao GitHub ou que haja tempo poupado, porque nenhuma rodada real mostrou isso. Se o disco recusar três gravações seguidas, uma tentativa pode parecer uma que morreu. Duas cópias de um repositório, cada uma com seu id, podem relatar o mesmo achado duas vezes. Uma rodada morta à força pode deixar uma pasta `tmp` na pasta de estado. Apague quando nada estiver rodando. Depois de um erro, leia o `status` antes de tentar de novo.
+O que isto não promete: que algo rode sozinho, que um relatório chegue ao GitHub ou que haja tempo poupado, porque nenhuma rodada real mostrou isso. Depois de uma tentativa interrompida, `created` quer dizer que o destino tem exatamente uma issue aberta com o texto deste relatório. Não se sabe quem a abriu, então olhe o destino antes de confiar. Ele pode estar errado em dois casos raros. Se o processo parou depois que o destino respondeu e antes de guardar a resposta, ela se perde, mesmo que citasse outra issue. Se o disco recusou três gravações seguidas, essa resposta também pode se perder, ou nada foi enviado e uma issue idêntica de outra pessoa é tomada por este relatório. Duas cópias de um repositório, cada uma com seu id, podem relatar o mesmo achado duas vezes. Uma rodada morta à força pode deixar uma pasta `tmp` na pasta de estado. Apague quando nada estiver rodando. Depois de um erro, leia o `status` antes de tentar de novo.
 
 ## Criar o seu cleaner
 
