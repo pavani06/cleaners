@@ -7,6 +7,7 @@ Automatic repository maintenance by agents: each cleaner does one kind of upkeep
 ## Initiative
 Keep the maintainer's repositories healthy with little work from them.
 - We'll know it worked when goals 1 to 3 of [What we expect from it](README.md#what-we-expect-from-it) hold: looking after the cleaners takes less time than they save, at most 2 of every 10 judged findings are false, and no cleaner goes beyond what its repository allows.
+- Before drafting or revising a mission, read the [project vision](docs/vision.md). Cite the outcome and the evidence of progress in the contract. Check the current milestone and approved scope separately.
 
 ## Project
 - Owner and decider: @pavani06

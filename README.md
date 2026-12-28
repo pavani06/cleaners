@@ -148,6 +148,8 @@ This prevents accidents, but it is not a cage: a detector is an ordinary program
 
 ## What we expect from it
 
+[Path to autonomy](docs/vision.md) (in Portuguese) explains the five proposed missions and how to judge progress.
+
 Goals, not a description of what works today.
 
 1. **Less work for the owner.** Maintenance problems show up without the owner looking for them, and looking after the cleaners takes less time than they save. How to measure this is still open.
