@@ -32,8 +32,8 @@ TABLES = ("CREATE TABLE IF NOT EXISTS pairs (id INTEGER PRIMARY KEY, repo TEXT N
           "CREATE TABLE IF NOT EXISTS slots (pair INTEGER NOT NULL, slot TEXT NOT NULL, state TEXT NOT NULL,"
           " reason TEXT NOT NULL DEFAULT '', hold INTEGER NOT NULL DEFAULT 0, transmission TEXT, resolution TEXT,"
           " evidence TEXT, PRIMARY KEY (pair, slot))",
-          # each path with a link in it that was used for an enrolled target, and the target it led to
-          "CREATE TABLE IF NOT EXISTS links (path TEXT PRIMARY KEY, repo TEXT NOT NULL)")
+          # what each step of the paths used for enrolled targets was: a folder ('') or a link, and to where; in bytes
+          "CREATE TABLE IF NOT EXISTS steps (path BLOB NOT NULL, link BLOB NOT NULL, PRIMARY KEY (path, link))")
 
 
 class Refused(OSError):  # cleaner.py cannot be imported here without a cycle, and its main already reports an OSError
@@ -166,50 +166,87 @@ def _read(state):
         yield db
 
 
-def _names(repo):
-    """Every path the links lead through, from the one given to the real one, which is last."""
-    path, names = os.path.join(os.getcwd(), repo), []
-    while len(names) <= 40:  # the links Linux follows in one path
-        real, parts = "/", [part for part in path.split("/") if part not in ("", ".")]
-        for number, part in enumerate(parts, 1):
-            if part == "..":
-                real = os.path.dirname(real)
-                continue
-            step = os.path.join(real, part)
-            try:
-                target = os.readlink(step)
-            except OSError:  # not a link
-                real = step
-                continue
-            names.append(os.path.join(step, *parts[number:]))
-            path = os.path.join(real, target, *parts[number:])
-            break
+def _link(path):
+    """Where the link at this path points, or empty when there is none."""
+    try:
+        return os.readlink(path)
+    except OSError:
+        return ""
+
+
+def _ends(path, links):
+    """Every place this absolute path can lead to, when links(folder, step) gives each thing that step may be."""
+    todo, seen, ends = [("/", tuple(path.split("/")), 0)], set(), set()
+    while todo:
+        real, parts, count = todo.pop()
+        if (real, parts) in seen or count > 40:  # a loop, or more links than Linux follows in one path
+            continue
+        seen.add((real, parts))
+        if len(seen) > 100_000:  # links that led through each other at different times can double it at every turn
+            raise Refused(f"the links in this path changed too often to tell where it led; use the target's own: {path}")
+        if not parts:
+            ends.add(real)
+        elif parts[0] in ("", ".", ".."):
+            todo.append((os.path.dirname(real) if parts[0] == ".." else real, parts[1:], count))
         else:
-            return [*names, real]
+            step = os.path.join(real, parts[0])
+            for link in links(real, step):
+                if link:
+                    todo.append(("/" if link[0] == "/" else real, (*link.split("/"), *parts[1:]), count + 1))
+                else:
+                    todo.append((step, parts[1:], count))
+    return ends
+
+
+def _look(repo):
+    """(the target this path leads to now, the path made absolute, {step: its link or empty} on the way)."""
+    path, steps = os.fspath(repo), {}
+    if not os.path.isabs(path):
+        path = os.path.join(os.getcwd(), path)
+
+    def now(_, step):
+        steps[step] = _link(step)
+        return [steps[step]]
+
+    for end in _ends(path, now):
+        return end, path, steps
     raise Refused(f"the links in the path of the target loop or are too many: {repo}")
 
 
-def _remember(db, names):
-    """Keep which target these links led to, so that one pointed at another target later is noticed."""
-    db.executemany("INSERT OR IGNORE INTO links (path, repo) VALUES (?, ?)", [(name, names[-1]) for name in names[:-1]])
+def _remember(db, steps):
+    db.executemany("INSERT OR IGNORE INTO steps (path, link) VALUES (?, ?)",
+                   [(os.fsencode(step), os.fsencode(link)) for step, link in steps.items()])
 
 
-def _named(db, names, cleaner):
-    """The pair enrolled at the last of these names, or None. Refused when another of them belongs to another target."""
-    for name in names[:-1]:
-        for known in db.execute("SELECT repo FROM pairs WHERE repo = ? UNION SELECT repo FROM links WHERE path = ?",
-                                (name, name)):
-            if known["repo"] != names[-1]:
-                raise Refused(f"{MOVED}: {name}")
-    pair = db.execute("SELECT * FROM pairs WHERE cleaner = ? AND repo = ?", (cleaner, names[-1])).fetchone()
+def _named(db, look, cleaner):
+    """The pair enrolled where this look ended, or None.
+
+    Refused when the same path, over the steps as any earlier use found them, leads to another enrolled target. Every
+    use of a path for an enrolled target leaves its steps here, the target's own folders among them, so a path that led
+    to one target never comes to mean another, and neither does a new path that crosses a step that changed.
+    """
+    end, path, steps = look
+    known = {}
+    for row in db.execute("SELECT path, link FROM steps"):
+        known.setdefault(os.fsdecode(row["path"]), []).append(os.fsdecode(row["link"]))
+
+    def before(folder, step):
+        if f"{end}/".startswith(f"{step}/"):
+            return [""]  # a folder of the target found now, so the path goes by its present name
+        # What is below a folder that is gone cannot be looked at, so it counts as folders.
+        return known.get(step) or [_link(step) if os.path.realpath(folder) == folder else ""]
+
+    if (_ends(path, before) - {end}) & {row["repo"] for row in db.execute("SELECT repo FROM pairs")}:
+        raise Refused(f"{MOVED}: {path}")
+    pair = db.execute("SELECT * FROM pairs WHERE cleaner = ? AND repo = ?", (cleaner, end)).fetchone()
     if pair:
-        _remember(db, names)
+        _remember(db, steps)
     return pair
 
 
 def _pair(db, repo, cleaner):
     """The pair enrolled at this path, or None. Refused when the path led to an enrolled target and now leads elsewhere."""
-    return _named(db, _names(repo), cleaner)
+    return _named(db, _look(repo), cleaner)
 
 
 def _folder(repo):
@@ -221,11 +258,11 @@ def _folder(repo):
     return found.st_dev, found.st_ino
 
 
-def _still_there(db, pair, folder):
-    """True while the reserved pair's path leads to the same enrollment and the same folder."""
+def _still_there(db, pair, repo, folder):
+    """True while the given path leads to the reserved enrollment, at its own path and in the same folder."""
     try:
-        live = _pair(db, pair["repo"], pair["cleaner"])
-    except Refused:
+        live = _pair(db, repo, pair["cleaner"])
+    except OSError:  # Refused, or a relative path whose working folder is gone
         return False
     return live is not None and live["id"] == pair["id"] and _folder(pair["repo"]) == folder
 
@@ -337,17 +374,17 @@ def _refusal(repo, cleaner, schedule):
 def enroll(state, repo, cleaner, schedule, clock):
     """Let this pair run at this exact schedule, from now on. A new schedule replaces the old one and keeps its history."""
     _parse(schedule)
-    given, repo, state = repo, Path(_names(repo)[-1]), Path(state).resolve()
+    given, repo, state = repo, Path(_look(repo)[0]), Path(state).resolve()
     if state.is_relative_to(repo):
         raise Refused(f"keep the routine state outside {repo}")
     if reason := _refusal(repo, cleaner, schedule):
         raise Refused(f"cannot enroll {cleaner} for {repo}: {reason}")
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with _write(state, create=True) as db:
-        now, names = _now(clock), _names(given)  # one lookup, after the caller's clock, for every write below
-        if names[-1] != str(repo):
+        now, look = _now(clock), _look(given)  # one lookup, after the caller's clock, for every write below
+        if look[0] != str(repo):
             raise Refused(f"{MOVED}: {given}")
-        pair = _named(db, names, cleaner)
+        pair = _named(db, look, cleaner)
         if pair and pair["schedule"] == schedule:
             return
         enrolled = now.isoformat()
@@ -361,7 +398,7 @@ def enroll(state, repo, cleaner, schedule, clock):
         db.execute("INSERT INTO pairs (repo, cleaner, schedule, enrolled) VALUES (?, ?, ?, ?) ON CONFLICT (repo, cleaner)"
                    " DO UPDATE SET schedule = excluded.schedule, enrolled = excluded.enrolled",
                    (str(repo), cleaner, schedule, enrolled))
-        _remember(db, names)
+        _remember(db, look[2])
 
 
 def _set_paused(state, repo, cleaner, paused):
@@ -394,7 +431,7 @@ def run_due(state, repo, cleaner, clock, callback):
             pair = _pair(db, repo, cleaner)
             if not pair:
                 return None
-            now = _now(clock)
+            folder, now = _folder(pair["repo"]), _now(clock)
             slot = now.replace(second=0, microsecond=0).isoformat()
             slots = list(_expected(pair["schedule"], pair["enrolled"], now))
             _mark_missed(db, pair, [past for past in slots if past != slot])
@@ -405,18 +442,17 @@ def run_due(state, repo, cleaner, clock, callback):
                 reason = "an earlier slot is unresolved"
                 _record(db, pair, slot, "blocked", reason, transmission="not_sent")
                 return {"slot": slot, "state": "blocked", "reason": reason}
-            folder = _folder(pair["repo"])
             # Locked before "started" is on disk and until the answer is, so started without the lock means interrupted.
             fcntl.flock(attempt.enter_context(open(_lock_file(state, pair), "ab")), fcntl.LOCK_EX)
             _record(db, pair, slot, "started", hold=1)
         # Writing the start may take long, so the clock, the enrollment, the rules and the path are read after it, right
-        # before the callback. The enrollment is read by its id; the path only has to still lead to it. The clock is the
-        # caller's code, so it comes first and nothing it changes escapes the checks, whose own time counts too.
+        # before the callback. The enrollment is read by its id; the given path only has to still lead to it. The clock is
+        # the caller's code, so it comes first and nothing it changes escapes the checks, whose own time counts too.
         with _write(state) as db:
             now, read = _now(clock), time.monotonic()
             fresh = db.execute("SELECT * FROM pairs WHERE id = ?", (pair["id"],)).fetchone()
             reason = "paused" if fresh["paused"] else _refusal(pair["repo"], cleaner, fresh["schedule"])
-            if not _still_there(db, pair, folder):
+            if not _still_there(db, pair, repo, folder):
                 reason = MOVED
             now += timedelta(seconds=time.monotonic() - read)
             result = {"slot": slot, "state": "blocked" if reason else "missed", "reason": reason}
@@ -467,14 +503,14 @@ def status(state, clock):
     last_observed is the last slot that is neither missed nor due, or None when there is none.
     """
     with _read(state) as db:
-        now, pairs = _now(clock), []
-        minute = now.replace(second=0, microsecond=0).isoformat()
         started = db.execute("SELECT DISTINCT pair AS id FROM slots WHERE state = 'started'").fetchall()
         # _read keeps writers out, so an attempt can neither start nor end here, but its process can die at any time.
-        # Two equal looks in a row mean that all of it was true at once between them.
+        # So two equal looks with the clock read between them mean that all of it was true at the time the clock told.
+        # Each round but the last saw a process die, so there is at most one more than there are attempts.
         before, live = None, {pair["id"]: _live(state, pair) for pair in started}
         while before != live:
-            before, live = live, {pair["id"]: _live(state, pair) for pair in started}
+            now, before, live = _now(clock), live, {pair["id"]: _live(state, pair) for pair in started}
+        pairs, minute = [], now.replace(second=0, microsecond=0).isoformat()
         for pair in db.execute("SELECT * FROM pairs ORDER BY repo, cleaner").fetchall():
             slots = {row["slot"]: dict(row) for row in db.execute(
                 "SELECT slot, state, reason, hold, transmission, resolution, evidence FROM slots WHERE pair = ?",

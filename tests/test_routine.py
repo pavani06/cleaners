@@ -452,6 +452,62 @@ class Missed(Base):
                 self.assertIn(seen, moments)
                 self.assertEqual([p["last_observed"]["state"] for p in routine.status(self.state, at(28))], moments[2])
 
+    def test_a03_status_is_one_moment_when_the_minute_ends_or_an_owner_dies_during_it(self):
+        two, entered, leave = self.target("two"), self.spawn.Event(), self.spawn.Event()
+        self.enroll()
+        self.enroll(two)
+        for events in ((), ("minute",), ("death",), ("minute", "death"), ("death", "minute")):
+            with self.subTest(events):
+                self.database("DELETE FROM slots")
+                entered.clear()
+                owner = self.process(linger, self.state, self.repo, entered, leave)
+                self.assertTrue(entered.wait(30))
+                now, reads = [at(28)().replace(second=59, microsecond=999999)], []
+
+                def look(clock):
+                    one, other = routine.status(self.state, clock)
+                    return one["last_observed"]["state"], one["held"], other["last_expected"]["state"]
+
+                def clock():  # the time is read first, then the world goes on before the status gets it
+                    reads.append(now[0])
+                    if len(reads) == 1:
+                        for event in events:
+                            if event == "minute":
+                                now[0] += timedelta(microseconds=1)
+                            else:
+                                owner.kill()
+                                owner.join(30)
+                            moments.append(look(lambda: now[0]))
+                    return reads[-1]
+
+                moments = [look(lambda: now[0])]
+                self.assertEqual(moments, [("running", True, "due")])
+                self.assertIn(look(clock), moments)
+                self.assertEqual(len(reads), 2 if "death" in events else 1)
+                self.assertEqual(look(lambda: now[0]), moments[-1])
+                owner.kill()
+                owner.join(30)
+
+    def test_a03_status_ends_with_a_clock_that_never_stops_and_owners_that_keep_dying(self):
+        repos, leave = [self.repo, self.target("two"), self.target("three")], self.spawn.Event()
+        owners, reads = {}, []
+        for repo in repos:
+            self.enroll(repo)
+        for repo in repos:
+            entered = self.spawn.Event()
+            owners[str(repo)] = self.process(linger, self.state, repo, entered, leave)
+            self.assertTrue(entered.wait(30))
+
+        def clock():  # one more owner dies and one more minute ends at each read
+            reads.append(at(28)() + timedelta(minutes=len(reads)))
+            for owner in list(owners.values())[len(reads) - 1:len(reads)]:
+                owner.kill()
+                owner.join(30)
+            return reads[-1]
+
+        self.assertEqual([p["last_observed"]["state"] for p in routine.status(self.state, clock)], ["interrupted"] * 3)
+        self.assertEqual(len(reads), 4)  # one for each death, and one with none
+
     def test_a03_status_without_state_says_so_and_creates_nothing(self):
         with self.assertRaisesRegex(routine.Refused, "no routine state"):
             routine.status(self.state, at(28))
@@ -1069,6 +1125,302 @@ class Reservation(Base):
         self.unlink()
         self.assertEqual(self.run_due(at(29))["state"], "noop")
         self.assertEqual(self.calls, [((str(self.repo), "docs-refs"), slot(29))])
+
+    def fresh(self):
+        """Both pairs enrolled by their own path in a new state, each held on its own, and nothing known of any other path."""
+        self.state = self.folder / f"state-{len(list(self.folder.glob('state*')))}"
+        for repo in (self.repo, self.two):
+            self.enroll(repo)
+            routine.run_due(self.state, repo, "docs-refs", at(25), lambda pair, when: "uncertain")
+        self.calls.clear()
+
+    def spellings(self):
+        """Paths of every form that lead to the first target."""
+        for repo in (self.repo, self.two):
+            (repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "out").mkdir(exist_ok=True)
+        self.alias("two/out", self.folder / "two" / "docs")  # a folder in one target, a link in the other
+        for name in (b"plain", b"plain\xff"):
+            (self.folder / os.fsdecode(name)).mkdir(exist_ok=True)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.folder)
+        alias, home = self.alias("alias", self.repo), self.alias("home", self.folder)
+        return {"canonical": self.repo, "text": f"{self.repo}//./", "parent": self.repo / "docs" / "..",
+                "parent of a gone folder": self.repo / "gone" / "..", "parent of a link elsewhere": self.repo / "out" / "..",
+                "through a sibling": self.folder / "plain" / ".." / "one", "relative": "one", "relative parent": "one/docs/..",
+                "alias": alias, "alias and parent": alias / "docs" / "..", "chain": self.alias("chain", alias),
+                "relative link": self.alias("near", "one/docs/.."), "linked parent": home / "one",
+                "linked parent and parent": home / "one" / "docs" / "..", "way round": home / "one" / "docs" / "../../one",
+                "name that is not text": self.folder / os.fsdecode(b"plain\xff") / ".." / "one",
+                "alias to a parent step": self.alias("steps", self.repo / "docs" / "..")}
+
+    def operations(self, path, day=29):
+        return (("resolve the other's slot", lambda: routine.resolve(self.state, path, "docs-refs", slot(25), "failed", "none")),
+                ("pause", lambda: routine.pause(self.state, path, "docs-refs")),
+                ("resume", lambda: routine.resume(self.state, path, "docs-refs")),
+                ("enroll", lambda: self.enroll(path, clock=at(day))), ("run", lambda: self.run_due(at(day), path)))
+
+    def changes_nothing(self, path):
+        before = self.rows(self.repo), self.rows(self.two)
+        for name, operation in self.operations(path):
+            with self.subTest(name):
+                with self.assertRaisesRegex(routine.Refused, self.MOVED):
+                    operation()
+                self.assertEqual((self.rows(self.repo), self.rows(self.two), self.calls), (*before, []))
+
+    def works(self, path):
+        """The control: every operation through this path is one on the first pair alone."""
+        held = self.rows(self.two)
+        for _, operation in self.operations(path):
+            operation()
+        self.assertEqual(self.calls, [((str(self.repo), "docs-refs"), slot(29))])
+        self.assertIsNone(self.run_due(at(29)))
+        self.assertEqual(self.rows(self.two), held)
+
+    def test_p1_no_spelling_through_a_redirected_target_changes_a_pair(self):
+        for name, path in self.spellings().items():
+            for seen in (False, True):
+                with self.subTest(name, seen=seen):
+                    self.fresh()
+                    if seen:
+                        routine.pause(self.state, path, "docs-refs")
+                    self.link()
+                    try:
+                        self.changes_nothing(path)
+                    finally:
+                        self.unlink()
+                    self.works(path)
+
+    def test_p1_a_spelling_whose_steps_changed_changes_no_pair(self):
+        other = self.folder / "other"
+        (other / "deep").mkdir(parents=True)
+        (other / "one").symlink_to(self.two)
+        (other / "three").symlink_to(self.two)
+        (other / "two").symlink_to(self.repo)
+        self.spellings()
+        alias, home, plain = self.folder / "alias", self.folder / "home", self.folder / "plain"
+
+        def swap():
+            plain.rename(self.folder / "plain-before")
+            plain.symlink_to(other / "deep")
+
+        def swap_back():
+            plain.unlink()
+            (self.folder / "plain-before").rename(plain)
+
+        def fold():
+            self.folder.joinpath("jump").unlink()
+            self.folder.joinpath("jump").mkdir()
+
+        def fold_back():
+            self.folder.joinpath("jump").rmdir()
+            self.alias("jump", other / "deep")
+
+        jump = self.alias("jump", other / "deep")
+        to_two, to_one = (lambda: self.alias("alias", self.two)), (lambda: self.alias("alias", self.repo))
+        away, home_again = (lambda: self.alias("home", other)), (lambda: self.alias("home", self.folder))
+        self.alias("chain", alias)
+        for name, used, path, change, back in (
+                ("a folder that became a link", plain / ".." / "one", plain / ".." / "one", swap, swap_back),
+                ("a link that became a folder", jump / ".." / "two", jump / ".." / "two", fold, fold_back),
+                ("a known link, another spelling", alias, alias / "docs" / "..", to_two, to_one),
+                ("a known link, by a new one", alias, self.folder / "chain", to_two, to_one),
+                ("a known folder link, another spelling", home / "one", home / "deep" / ".." / "one", away, home_again)):
+            with self.subTest(name):
+                self.fresh()
+                routine.pause(self.state, used, "docs-refs")
+                change()
+                try:
+                    self.changes_nothing(path)
+                finally:
+                    back()
+                self.works(used)
+
+    def test_p1_a_known_folder_link_does_not_lead_from_one_target_to_another(self):
+        three, other, home = self.target("three"), self.folder / "other", self.alias("home", self.folder)
+        other.mkdir()
+        (other / "three").symlink_to(self.two)
+        self.enroll(three)
+        routine.pause(self.state, home / "one", "docs-refs")
+        self.alias("home", other)
+        self.changes_nothing(home / "three")  # it led to the third target, though nobody used it for that
+        self.enroll(self.target("other/new"))
+        self.assertEqual(self.run_due(at(28), home / "new")["state"], "noop")  # the control: it led to no target
+        self.assertEqual([pair[0] for pair, _ in self.calls], [str(other / "new")])
+
+    def test_p1_the_given_path_must_agree_after_every_clock_and_write(self):
+        paths, other = self.spellings(), self.folder / "other"
+        (other / "deep").mkdir(parents=True)
+        (other / "one").symlink_to(self.two)
+        gone = self.folder / "cwd"
+
+        def swap():
+            (self.folder / "plain").rename(self.folder / "plain-before")
+            (self.folder / "plain").symlink_to(other / "deep")
+
+        def swap_back():
+            (self.folder / "plain").unlink()
+            (self.folder / "plain-before").rename(self.folder / "plain")
+
+        def lose_the_folder():
+            gone.mkdir()
+            os.chdir(gone)
+            gone.rmdir()
+
+        to_two, to_one = (lambda: self.alias("alias", self.two)), (lambda: self.alias("alias", self.repo))
+        away, home = (lambda: self.alias("home", other)), (lambda: self.alias("home", self.folder))
+        leave, enter = (lambda: os.chdir(other)), (lambda: os.chdir(self.folder))
+        cases = [("canonical", self.link, self.unlink), ("alias", self.link, self.unlink), ("parent", self.link, self.unlink),
+                 ("alias", to_two, to_one), ("alias", lambda: self.alias("alias", self.folder), to_one),
+                 ("alias", lambda: self.alias("alias", "alias"), to_one), ("alias", (self.folder / "alias").unlink, to_one),
+                 ("alias and parent", to_two, to_one), ("chain", to_two, to_one), ("linked parent", away, home),
+                 ("linked parent and parent", away, home), ("through a sibling", swap, swap_back),
+                 ("relative", leave, enter), ("relative parent", leave, enter), ("relative", lose_the_folder, enter)]
+        for number, (name, change, back) in enumerate(cases):
+            for moment in ("first clock", "reserved", "last clock"):
+                with self.subTest(name, case=number, moment=moment):
+                    self.fresh()
+                    self.resolve(slot(25), "failed")
+                    held, write, happened = self.rows(self.two), routine._write, []
+
+                    def happen(what):
+                        happened.append(what)
+                        if happened.count(what) == {"first clock": 1, "reserved": 2, "last clock": 2}[moment] and \
+                                what == ("write" if moment == "reserved" else "clock"):
+                            change()
+
+                    def clock():
+                        happen("clock")
+                        return at(28)()
+
+                    def writing(*args, **more):
+                        happen("write")
+                        return write(*args, **more)
+
+                    try:
+                        with mock.patch.object(routine, "_write", writing):
+                            result = self.run_due(clock, paths[name])
+                    finally:
+                        back()
+                    self.refused(result, held)
+                    self.assertEqual(self.status(at(28))["last_observed"]["transmission"], "not_sent")
+                    self.assertIsNone(self.run_due(at(28), paths[name]))
+                    self.assertEqual(self.run_due(at(29), paths[name])["state"], "noop")
+                    self.assertEqual(self.calls, [((str(self.repo), "docs-refs"), slot(29))])
+                    self.assertEqual(self.rows(self.two), held)
+
+    def test_p1_another_folder_moved_to_the_path_during_the_first_clock_starts_nothing(self):
+        def clock():
+            if not (self.folder / "moved").exists():
+                self.repo.rename(self.folder / "moved")
+                self.two.rename(self.repo)
+            return at(28)()
+
+        held = self.rows(self.two)
+        self.refused(self.run_due(clock), held)
+
+    def test_p1_an_absolute_path_does_not_need_the_working_folder(self):
+        paths, gone = self.spellings(), self.folder / "cwd"
+
+        def lose_the_folder():
+            gone.mkdir()
+            os.chdir(gone)
+            gone.rmdir()
+
+        for name in ("canonical", "parent", "alias", "linked parent"):
+            for moment in (0, 1, 2):  # before the call, or during one of its clock reads
+                with self.subTest(name, moment=moment):
+                    self.fresh()
+                    self.resolve(slot(25), "failed")
+                    reads = []
+
+                    def clock():
+                        reads.append(1)
+                        if len(reads) == moment:
+                            lose_the_folder()
+                        return at(28)()
+
+                    try:
+                        if not moment:
+                            lose_the_folder()
+                        self.assertEqual(self.run_due(clock, paths[name])["state"], "noop")
+                        for _, operation in self.operations(paths[name])[1:]:
+                            operation()
+                    finally:
+                        os.chdir(self.folder)
+                    self.assertEqual([when for _, when in self.calls], [slot(28), slot(29)])
+
+    def test_p1_a_folder_where_a_link_was_goes_by_its_own_name(self):
+        self.enroll(self.alias("alias", self.repo))
+        (self.folder / "alias").unlink()
+        new = self.target("alias")
+        (new / "docs").mkdir()
+        self.enroll(new / "docs" / "..")
+        self.assertEqual(self.run_due(at(28), new / "docs" / "..")["state"], "noop")
+        self.assertEqual(self.calls, [((str(new), "docs-refs"), slot(28))])
+        self.calls.clear()
+        new.rename(self.folder / "new")
+        kept = self.rows(new)
+        for back_to in (self.repo, self.two):
+            self.changes_nothing(self.alias("alias", back_to))
+            self.changes_nothing(self.folder / "alias" / "docs" / "..")
+        self.assertEqual(self.rows(new), kept)
+
+    def test_p1_a_given_path_that_changed_but_still_leads_to_the_target_runs(self):
+        paths = self.spellings()
+
+        def clock():
+            self.alias("alias", self.folder / "near")
+            return at(28)()
+
+        self.assertEqual(self.run_due(clock, paths["alias and parent"])["state"], "noop")
+        self.assertEqual(self.calls, [((str(self.repo), "docs-refs"), slot(28))])
+
+    def test_p1_links_that_once_led_to_each_other_do_not_hang_a_lookup(self):
+        first, others = self.alias("first", self.repo), [self.folder / f"other-{number}" for number in range(3)]
+        for other in others:
+            self.alias(other.name, self.repo)
+            self.alias("first", other)
+            routine.pause(self.state, first, "docs-refs")
+        self.alias("first", self.repo)
+        for other in others:
+            self.alias(other.name, first)
+            routine.resume(self.state, other, "docs-refs")
+        self.assertEqual(self.run_due(at(28), first)["state"], "noop")
+
+    def test_p1_a_path_with_more_earlier_meanings_than_can_be_followed_is_refused(self):
+        first, second = self.alias("first", self.repo), self.alias("second", self.repo)
+        for name in "xy":
+            (self.repo / name).mkdir()
+            self.alias("first", f"second/{name}")
+            routine.pause(self.state, first / "..", "docs-refs")
+        self.alias("first", self.repo)
+        self.alias("second", first)
+        routine.resume(self.state, second, "docs-refs")  # now each leads through the other, once more at every turn
+        held = self.rows(self.two)
+        with self.assertRaisesRegex(routine.Refused, "changed too often"):
+            self.run_due(at(28), first)
+        self.assertEqual((self.calls, self.rows(self.two)), ([], held))
+        self.assertEqual(self.run_due(at(28))["state"], "noop")  # the target's own path has one meaning
+
+    def test_p1_a_path_may_have_as_many_links_as_the_system_follows(self):
+        last = self.repo
+        for number in range(41):
+            last = self.alias(f"link-{number}", last)
+        self.assertEqual(self.run_due(at(28), self.folder / "link-39")["state"], "noop")
+        self.assertTrue(os.path.exists(self.folder / "link-39"))
+        self.assertFalse(os.path.exists(last))
+        with self.assertRaisesRegex(routine.Refused, "loop or are too many"):
+            self.run_due(at(29), last)
+
+    def test_p1_starts_by_many_spellings_at_once_execute_once(self):
+        paths = [path for path in self.spellings().values() if os.path.isabs(path)][::3]
+        held, log, barrier = self.rows(self.two), self.folder / "log", self.spawn.Barrier(len(paths))
+        for process in [self.process(contend, self.state, path, log, barrier) for path in paths]:
+            process.join(60)
+            self.assertEqual(process.exitcode, 0)
+        self.assertEqual(log.read_text(encoding="utf-8"), f"docs-refs {slot(28)}\n")
+        self.assertEqual(self.rows(self.two), held)
 
     def test_p1_consent_withdrawn_after_the_reservation_blocks_only_that_pair(self):
         held = self.rows(self.two)
