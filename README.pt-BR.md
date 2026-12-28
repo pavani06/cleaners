@@ -148,6 +148,8 @@ Isso evita acidentes, mas não é uma prisão: um detector é um programa comum,
 
 ## O que esperamos dele
 
+O [Caminho até a autonomia](docs/vision.md) apresenta as cinco missões propostas e as evidências de avanço.
+
 São objetivos, não a descrição do que já funciona.
 
 1. **Menos trabalho para o dono.** Os problemas de manutenção aparecem sem o dono procurar, e cuidar dos cleaners toma menos tempo do que eles poupam. Como medir isso ainda está em aberto.
