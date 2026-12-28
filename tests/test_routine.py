@@ -422,6 +422,36 @@ class Missed(Base):
         thread.join(30)
         self.assertEqual(self.states(at(28))[slot(28)], "noop")
 
+    def test_a03_status_never_combines_owners_that_were_not_alive_together(self):
+        two, entered, leave = self.target("two"), [self.spawn.Event(), self.spawn.Event()], self.spawn.Event()
+        for repo in (self.repo, two):
+            self.enroll(repo)
+        for order in ((0, 1), (1, 0)):
+            with self.subTest(order=order):
+                self.database("DELETE FROM slots")
+                owners, live, looks = [], routine._live, []
+                for repo, event in zip((self.repo, two), entered):
+                    event.clear()
+                    owners.append(self.process(linger, self.state, repo, event, leave))
+                    self.assertTrue(event.wait(30))
+                self.assertEqual([p["last_observed"]["state"] for p in routine.status(self.state, at(28))], ["running"] * 2)
+                moments = [["running"] * 2, ["interrupted" if n == order[0] else "running" for n in (0, 1)],
+                           ["interrupted"] * 2]
+
+                def probe(state, pair):
+                    alive = live(state, pair)
+                    if not looks:  # right after the first look, the owners die one after the other
+                        for n in order:
+                            owners[n].kill()
+                            owners[n].join(30)
+                    looks.append(pair["id"])
+                    return alive
+
+                with mock.patch.object(routine, "_live", probe):
+                    seen = [p["last_observed"]["state"] for p in routine.status(self.state, at(28))]
+                self.assertIn(seen, moments)
+                self.assertEqual([p["last_observed"]["state"] for p in routine.status(self.state, at(28))], moments[2])
+
     def test_a03_status_without_state_says_so_and_creates_nothing(self):
         with self.assertRaisesRegex(routine.Refused, "no routine state"):
             routine.status(self.state, at(28))
@@ -875,6 +905,171 @@ class Reservation(Base):
         self.assertEqual(self.calls, [((str(self.repo), "docs-refs"), slot(28))])
         self.assertIsNone(self.run_due(at(28)))
 
+    def redirected(self, path, change, back):
+        """Every operation through a path that led to the first pair and, after change(), leads to the held one."""
+        self.crash()
+        for step in (routine.pause, routine.resume):  # while it leads to the first pair it is that pair
+            step(self.state, path, "docs-refs")
+        change()
+        first, held = self.rows(self.repo), self.rows(self.two)
+        for name, operation in (
+                ("resolve the held slot", lambda: routine.resolve(self.state, path, "docs-refs", slot(25), "failed", "none")),
+                ("resolve", lambda: routine.resolve(self.state, path, "docs-refs", slot(28), "failed", "none")),
+                ("pause", lambda: routine.pause(self.state, path, "docs-refs")),
+                ("resume", lambda: routine.resume(self.state, path, "docs-refs")),
+                ("enroll", lambda: self.enroll(path, clock=at(28))), ("run", lambda: self.run_due(at(29), path))):
+            with self.subTest(name):
+                with self.assertRaisesRegex(routine.Refused, self.MOVED):
+                    operation()
+                self.assertEqual((self.rows(self.repo), self.rows(self.two), self.calls), (first, held, []))
+        self.assertEqual(self.run_due(at(29), self.two)["reason"], "an earlier slot is unresolved")
+        held = self.rows(self.two)
+        back()
+        routine.resolve(self.state, path, "docs-refs", slot(28), "failed", "none")
+        self.assertEqual(self.run_due(at(29), path)["state"], "noop")
+        self.assertEqual(self.calls, [((str(self.repo), "docs-refs"), slot(29))])
+        self.assertEqual(self.rows(self.two), held)
+
+    def alias(self, name, to):
+        """A link at this name, or the same link pointed somewhere else."""
+        (self.folder / name).unlink(missing_ok=True)
+        (self.folder / name).symlink_to(to)
+        return self.folder / name
+
+    def test_p1_a_link_to_a_redirected_path_changes_neither_pair(self):
+        self.redirected(self.alias("alias", self.repo), self.link, self.unlink)
+
+    def test_p1_a_redirected_path_below_a_linked_folder_changes_neither_pair(self):
+        self.redirected(self.alias("home", self.folder) / "one", self.link, self.unlink)
+
+    def test_p1_the_link_used_to_enroll_changes_neither_pair_once_redirected(self):
+        self.enroll(self.alias("alias", self.repo))
+        self.redirected(self.folder / "alias", lambda: self.alias("alias", self.two), lambda: self.alias("alias", self.repo))
+
+    def test_p1_the_linked_folder_used_to_enroll_changes_neither_pair_once_redirected(self):
+        other = self.folder / "other"
+        other.mkdir()
+        (other / "one").symlink_to(self.two)
+        path = self.alias("home", self.folder) / "one"
+        self.enroll(path)
+        self.redirected(path, lambda: self.alias("home", other), lambda: self.alias("home", self.folder))
+
+    def test_p1_a_link_first_used_to_run_changes_neither_pair_once_redirected(self):
+        alias = self.alias("alias", self.repo)
+        self.assertEqual(self.run_due(at(25), alias)["state"], "noop")
+        self.alias("alias", self.two)
+        held = self.rows(self.two)
+        with self.assertRaisesRegex(routine.Refused, self.MOVED):
+            routine.resolve(self.state, alias, "docs-refs", slot(25), "failed", "none")
+        self.assertEqual(self.rows(self.two), held)
+
+    def test_p1_a_link_that_first_enrolled_a_target_changes_no_other_once_redirected(self):
+        alias = self.alias("alias", self.target("three"))
+        self.enroll(alias)
+        self.alias("alias", self.two)
+        held = self.rows(self.two)
+        with self.assertRaisesRegex(routine.Refused, self.MOVED):
+            routine.resolve(self.state, alias, "docs-refs", slot(25), "failed", "none")
+        self.assertEqual(self.rows(self.two), held)
+
+    def test_p1_a_redirected_path_does_not_reach_another_cleaner_of_the_other_target(self):
+        self.database(f"INSERT INTO pairs (repo, cleaner, schedule, enrolled) SELECT repo, 'other', schedule, enrolled"
+                      f" FROM pairs WHERE repo = '{self.two}'")
+        self.link()
+        with self.assertRaisesRegex(routine.Refused, self.MOVED):
+            routine.pause(self.state, self.repo, "other")
+        routine.pause(self.state, self.two, "other")
+
+    def test_p1_a_new_target_at_the_path_of_an_old_link_can_be_enrolled(self):
+        self.enroll(self.alias("alias", self.repo))
+        (self.folder / "alias").unlink()
+        new = self.target("alias")
+        self.assertIsNone(self.run_due(at(28), new))
+        self.enroll(new)
+        self.assertEqual(self.run_due(at(28), new)["state"], "noop")
+        self.assertEqual(self.calls, [((str(new), "docs-refs"), slot(28))])
+
+    def test_p1_a_path_redirected_while_it_is_enrolled_changes_no_pair(self):
+        three, later = self.target("three"), "0 19 * * 1-5"
+        self.enroll(three)
+        alias = self.alias("alias", self.repo)
+        self.rules(schedule=later)
+        for name, path, change, back in (
+                ("held", alias, lambda: self.alias("alias", self.two), lambda: self.alias("alias", self.repo)),
+                ("due", alias, lambda: self.alias("alias", three), lambda: self.alias("alias", self.repo)),
+                ("not enrolled", alias, lambda: self.alias("alias", self.folder), lambda: self.alias("alias", self.repo)),
+                ("the target itself", self.repo, self.link, self.unlink)):
+            with self.subTest(name):
+                def clock():
+                    change()
+                    return at(28)()
+
+                before = [self.rows(repo) for repo in (self.repo, self.two, three)]
+                try:
+                    with self.assertRaisesRegex(routine.Refused, self.MOVED):
+                        self.enroll(path, later, clock)
+                finally:
+                    back()
+                self.assertEqual([self.rows(repo) for repo in (self.repo, self.two, three)], before)
+        self.assertEqual(self.run_due(at(28), three)["state"], "noop")
+        self.enroll(alias, later, at(28))  # the control: the same change through a link that stays
+        self.assertEqual(self.states(at(28)), {slot(25): "missed", slot(28): "missed"})
+        self.assertEqual(self.status(at(28))["schedule"], later)
+
+    def test_p1_a_change_during_the_last_clock_read_stops_the_start(self):
+        for day, change, back, reason in ((28, self.link, self.unlink, self.MOVED),
+                                          (29, lambda: self.rules(enabled="false"), self.rules, "disabled in the rules"),
+                                          (30, lambda: None, lambda: None, "")):
+            with self.subTest(reason):
+                held, events, still_there = self.rows(self.two), [], routine._still_there
+
+                def clock():
+                    events.append("clock")
+                    if events.count("clock") == 2:
+                        change()
+                    return at(day)()
+
+                def check(*args):
+                    events.append("check")
+                    return still_there(*args)
+
+                with mock.patch.object(routine, "_still_there", check):
+                    result = self.run_due(clock)
+                back()
+                self.assertEqual(result, {"slot": slot(day), "state": "blocked" if reason else "noop", "reason": reason})
+                self.assertEqual(self.calls, [] if reason else [((str(self.repo), "docs-refs"), slot(day))])
+                self.assertEqual(events, ["clock", "clock", "check"])  # the caller's code runs before the checks, not after
+                self.assertFalse(self.status(at(day))["held"])
+                self.assertEqual(self.rows(self.two), held)
+
+    def test_p1_checks_that_outlast_the_minute_start_nothing(self):
+        refusal, monotonic, passed = routine._refusal, routine.time.monotonic, [0]
+
+        def slow(*args):
+            passed[0] = 31  # the clock said 18:00:30
+            return refusal(*args)
+
+        with mock.patch.object(routine, "_refusal", slow), \
+                mock.patch.object(routine.time, "monotonic", lambda: monotonic() + passed[0]):
+            result = self.run_due(at(28))
+        self.assertEqual(result, {"slot": slot(28), "state": "missed", "reason": "the minute ended before the start"})
+        self.assertEqual(self.calls, [])
+
+    def test_p1_links_in_a_loop_end_only_that_slot(self):
+        def loop():
+            self.repo.rename(self.folder / "moved")
+            self.repo.symlink_to(self.repo)
+
+        held = self.rows(self.two)
+        self.refused(self.reserve_then(loop), held)
+        for operation in (lambda: self.run_due(at(29)), lambda: self.enroll(clock=at(29)),
+                          lambda: routine.pause(self.state, self.repo, "docs-refs")):
+            with self.assertRaisesRegex(routine.Refused, "loop"):
+                operation()
+        self.unlink()
+        self.assertEqual(self.run_due(at(29))["state"], "noop")
+        self.assertEqual(self.calls, [((str(self.repo), "docs-refs"), slot(29))])
+
     def test_p1_consent_withdrawn_after_the_reservation_blocks_only_that_pair(self):
         held = self.rows(self.two)
         result = self.reserve_then(lambda: self.rules(enabled="false"))
@@ -928,6 +1123,46 @@ class Receipt(Base):
                 self.assertIsNone(self.run_due(at(25)))  # never the same slot again
                 self.assertEqual(self.run_due(at(28))["state"], "blocked" if held else "noop")
                 self.assertEqual([when for _, when in self.calls], [] if held else [slot(28)])
+
+    def test_a05_a_receipt_without_transmission_holds_unless_it_says_the_report_exists(self):
+        for number, disposition in enumerate(routine.DISPOSITIONS):
+            with self.subTest(disposition):
+                self.state, held = self.folder / f"state-{number}", disposition not in ("created", "reused")
+                self.enroll()
+                self.answer = {"disposition": disposition}
+                self.assertEqual(self.run_due(at(25))["state"], disposition)
+                row = self.status(at(25))["last_observed"]
+                self.assertEqual((row["state"], row["transmission"], row["hold"]), (disposition, "unknown", held))
+                self.answer = "noop"
+                self.assertEqual(self.run_due(at(28))["state"], "blocked" if held else "noop")
+
+    def test_a05_a_resolution_cannot_contradict_what_the_slot_recorded(self):
+        def receipt(disposition, *transmission):
+            return {"disposition": disposition, **{"transmission": value for value in transmission}}
+
+        for number, (answer, refused, allowed) in enumerate((
+                (receipt("failed", "attempted"), ("created", "reused", "noop", "local_only", "blocked"), "failed"),
+                (receipt("failed", "unknown"), ("created", "reused"), "failed"),
+                (receipt("failed"), ("created", "reused"), "failed"),
+                (receipt("blocked", "attempted"), ("created", "reused", "failed"), "blocked"),
+                (receipt("uncertain", "not_sent"), ("created",), "reused"),  # a report that was already there
+                (receipt("uncertain", "not_sent"), ("created",), "failed"),
+                (receipt("uncertain", "attempted"), (), "created"), (receipt("uncertain"), (), "created"),
+                (receipt("noop", "attempted"), (), "created"))):
+            with self.subTest(answer=answer, allowed=allowed):
+                self.state = self.folder / f"state-{number}"
+                self.enroll()
+                self.answer = answer
+                self.run_due(at(25))
+                before = self.status(at(25))
+                for disposition in refused:
+                    with self.assertRaises(routine.Refused, msg=disposition):
+                        self.resolve(slot(25), disposition)
+                    self.assertEqual(self.status(at(25)), before)
+                self.assertTrue(before["held"])
+                self.resolve(slot(25), allowed)
+                row = self.status(at(25))["last_observed"]
+                self.assertEqual((row["state"], row["resolution"], row["hold"]), (answer["disposition"], allowed, False))
 
     def test_a05_an_unreadable_receipt_holds_the_pair(self):
         for bad in ({}, {"transmission": "not_sent"}, {"disposition": "ok", "transmission": "not_sent"},

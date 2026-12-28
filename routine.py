@@ -31,7 +31,9 @@ TABLES = ("CREATE TABLE IF NOT EXISTS pairs (id INTEGER PRIMARY KEY, repo TEXT N
           " schedule TEXT NOT NULL, enrolled TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0, UNIQUE (repo, cleaner))",
           "CREATE TABLE IF NOT EXISTS slots (pair INTEGER NOT NULL, slot TEXT NOT NULL, state TEXT NOT NULL,"
           " reason TEXT NOT NULL DEFAULT '', hold INTEGER NOT NULL DEFAULT 0, transmission TEXT, resolution TEXT,"
-          " evidence TEXT, PRIMARY KEY (pair, slot))")
+          " evidence TEXT, PRIMARY KEY (pair, slot))",
+          # each path with a link in it that was used for an enrolled target, and the target it led to
+          "CREATE TABLE IF NOT EXISTS links (path TEXT PRIMARY KEY, repo TEXT NOT NULL)")
 
 
 class Refused(OSError):  # cleaner.py cannot be imported here without a cycle, and its main already reports an OSError
@@ -164,14 +166,50 @@ def _read(state):
         yield db
 
 
+def _names(repo):
+    """Every path the links lead through, from the one given to the real one, which is last."""
+    path, names = os.path.join(os.getcwd(), repo), []
+    while len(names) <= 40:  # the links Linux follows in one path
+        real, parts = "/", [part for part in path.split("/") if part not in ("", ".")]
+        for number, part in enumerate(parts, 1):
+            if part == "..":
+                real = os.path.dirname(real)
+                continue
+            step = os.path.join(real, part)
+            try:
+                target = os.readlink(step)
+            except OSError:  # not a link
+                real = step
+                continue
+            names.append(os.path.join(step, *parts[number:]))
+            path = os.path.join(real, target, *parts[number:])
+            break
+        else:
+            return [*names, real]
+    raise Refused(f"the links in the path of the target loop or are too many: {repo}")
+
+
+def _remember(db, names):
+    """Keep which target these links led to, so that one pointed at another target later is noticed."""
+    db.executemany("INSERT OR IGNORE INTO links (path, repo) VALUES (?, ?)", [(name, names[-1]) for name in names[:-1]])
+
+
+def _named(db, names, cleaner):
+    """The pair enrolled at the last of these names, or None. Refused when another of them belongs to another target."""
+    for name in names[:-1]:
+        for known in db.execute("SELECT repo FROM pairs WHERE repo = ? UNION SELECT repo FROM links WHERE path = ?",
+                                (name, name)):
+            if known["repo"] != names[-1]:
+                raise Refused(f"{MOVED}: {name}")
+    pair = db.execute("SELECT * FROM pairs WHERE cleaner = ? AND repo = ?", (cleaner, names[-1])).fetchone()
+    if pair:
+        _remember(db, names)
+    return pair
+
+
 def _pair(db, repo, cleaner):
-    """The pair enrolled at this path, or None. Refused when the path is an enrolled target that now leads elsewhere."""
-    real, given = str(Path(repo).resolve()), os.path.abspath(repo)
-    found = {row["repo"]: row for row in db.execute("SELECT * FROM pairs WHERE cleaner = ? AND repo IN (?, ?)",
-                                                    (cleaner, real, given))}
-    if given != real and given in found:
-        raise Refused(f"{MOVED}: {given}")
-    return found.get(real)
+    """The pair enrolled at this path, or None. Refused when the path led to an enrolled target and now leads elsewhere."""
+    return _named(db, _names(repo), cleaner)
 
 
 def _folder(repo):
@@ -299,14 +337,17 @@ def _refusal(repo, cleaner, schedule):
 def enroll(state, repo, cleaner, schedule, clock):
     """Let this pair run at this exact schedule, from now on. A new schedule replaces the old one and keeps its history."""
     _parse(schedule)
-    given, repo, state = repo, Path(repo).resolve(), Path(state).resolve()
+    given, repo, state = repo, Path(_names(repo)[-1]), Path(state).resolve()
     if state.is_relative_to(repo):
         raise Refused(f"keep the routine state outside {repo}")
     if reason := _refusal(repo, cleaner, schedule):
         raise Refused(f"cannot enroll {cleaner} for {repo}: {reason}")
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with _write(state, create=True) as db:
-        now, pair = _now(clock), _pair(db, given, cleaner)
+        now, names = _now(clock), _names(given)  # one lookup, after the caller's clock, for every write below
+        if names[-1] != str(repo):
+            raise Refused(f"{MOVED}: {given}")
+        pair = _named(db, names, cleaner)
         if pair and pair["schedule"] == schedule:
             return
         enrolled = now.isoformat()
@@ -320,6 +361,7 @@ def enroll(state, repo, cleaner, schedule, clock):
         db.execute("INSERT INTO pairs (repo, cleaner, schedule, enrolled) VALUES (?, ?, ?, ?) ON CONFLICT (repo, cleaner)"
                    " DO UPDATE SET schedule = excluded.schedule, enrolled = excluded.enrolled",
                    (str(repo), cleaner, schedule, enrolled))
+        _remember(db, names)
 
 
 def _set_paused(state, repo, cleaner, paused):
@@ -343,6 +385,7 @@ def run_due(state, repo, cleaner, clock, callback):
     callback returns a receipt: a dict with `disposition`, one of DISPOSITIONS, `transmission`, one of TRANSMISSIONS, and
     an optional `reason`; its other keys are not read. A plain disposition counts as an unknown transmission. The pair is
     held after uncertain, after blocked unless not_sent, and after a receipt of failed, noop or local_only unless not_sent.
+    created and reused never hold it, even with an unknown transmission, so callback must confirm the report before either.
     Returns {slot, state, reason} for the slot this call settled, or None when there was none: not enrolled, not due, or
     the slot was already taken. Earlier unused slots are marked missed.
     """
@@ -366,14 +409,17 @@ def run_due(state, repo, cleaner, clock, callback):
             # Locked before "started" is on disk and until the answer is, so started without the lock means interrupted.
             fcntl.flock(attempt.enter_context(open(_lock_file(state, pair), "ab")), fcntl.LOCK_EX)
             _record(db, pair, slot, "started", hold=1)
-        # Writing the start may take long, so the enrollment, the rules, the path and the clock are read after it, right
-        # before the callback. The enrollment is read by its id; the path only has to still lead to it.
+        # Writing the start may take long, so the clock, the enrollment, the rules and the path are read after it, right
+        # before the callback. The enrollment is read by its id; the path only has to still lead to it. The clock is the
+        # caller's code, so it comes first and nothing it changes escapes the checks, whose own time counts too.
         with _write(state) as db:
+            now, read = _now(clock), time.monotonic()
             fresh = db.execute("SELECT * FROM pairs WHERE id = ?", (pair["id"],)).fetchone()
             reason = "paused" if fresh["paused"] else _refusal(pair["repo"], cleaner, fresh["schedule"])
             if not _still_there(db, pair, folder):
                 reason = MOVED
-            result, now = {"slot": slot, "state": "blocked" if reason else "missed", "reason": reason}, _now(clock)
+            now += timedelta(seconds=time.monotonic() - read)
+            result = {"slot": slot, "state": "blocked" if reason else "missed", "reason": reason}
             if not reason and now.replace(second=0, microsecond=0).isoformat() != slot:
                 result["reason"] = "the minute ended before the start"
             elif not reason and slot not in _expected(fresh["schedule"], fresh["enrolled"], now):
@@ -390,6 +436,7 @@ def run_due(state, repo, cleaner, clock, callback):
 def resolve(state, repo, cleaner, slot, disposition, evidence):
     """Record what a held slot turned out to have done, which frees the pair. The slot keeps its own state beside it.
 
+    A slot that ended blocked or failed can only be acknowledged as that, and one that sent nothing created nothing.
     evidence is a text that says how that is known, such as the address of the report found at the destination. It is
     kept as given: who calls this answers for having looked.
     """
@@ -399,13 +446,16 @@ def resolve(state, repo, cleaner, slot, disposition, evidence):
         raise Refused("a resolution needs evidence of what happened")
     with _write(state) as db:
         pair = _enrolled(db, repo, cleaner)
-        row = db.execute("SELECT state FROM slots WHERE pair = ? AND slot = ? AND hold", (pair["id"], slot)).fetchone()
+        row = db.execute("SELECT state, transmission FROM slots WHERE pair = ? AND slot = ? AND hold",
+                         (pair["id"], slot)).fetchone()
         if not row:
             raise Refused(f"{slot} holds nothing for {cleaner} in {repo}")
         if row["state"] == "started" and _live(state, pair):
             raise Refused(f"the attempt of {slot} is still running")
-        if row["state"] == "blocked" and disposition != "blocked":
-            raise Refused("a refused check can only be acknowledged as blocked")
+        if row["state"] in ("blocked", "failed") and disposition != row["state"]:
+            raise Refused(f"a refused or failed check can only be acknowledged as {row['state']}")
+        if row["transmission"] == "not_sent" and disposition == "created":
+            raise Refused(f"the attempt of {slot} sent nothing, so it created nothing")
         db.execute("UPDATE slots SET state = replace(state, 'started', 'interrupted'), hold = 0, resolution = ?,"
                    " evidence = ? WHERE pair = ? AND slot = ?", (disposition, evidence, pair["id"], slot))
 
@@ -419,6 +469,12 @@ def status(state, clock):
     with _read(state) as db:
         now, pairs = _now(clock), []
         minute = now.replace(second=0, microsecond=0).isoformat()
+        started = db.execute("SELECT DISTINCT pair AS id FROM slots WHERE state = 'started'").fetchall()
+        # _read keeps writers out, so an attempt can neither start nor end here, but its process can die at any time.
+        # Two equal looks in a row mean that all of it was true at once between them.
+        before, live = None, {pair["id"]: _live(state, pair) for pair in started}
+        while before != live:
+            before, live = live, {pair["id"]: _live(state, pair) for pair in started}
         for pair in db.execute("SELECT * FROM pairs ORDER BY repo, cleaner").fetchall():
             slots = {row["slot"]: dict(row) for row in db.execute(
                 "SELECT slot, state, reason, hold, transmission, resolution, evidence FROM slots WHERE pair = ?",
@@ -429,8 +485,8 @@ def status(state, clock):
             slots = [slots[slot] for slot in sorted(slots)]
             for row in slots:
                 row["hold"] = bool(row["hold"])
-                if row["state"] == "started":  # _read keeps writers out, so the attempt cannot end before this look
-                    row["state"] = "running" if _live(state, pair) else "interrupted"
+                if row["state"] == "started":
+                    row["state"] = "running" if live[pair["id"]] else "interrupted"
             observed = [row for row in slots if row["state"] not in ("missed", "due")]
             pairs.append({"repo": pair["repo"], "cleaner": pair["cleaner"], "schedule": pair["schedule"],
                           "paused": bool(pair["paused"]), "held": any(row["hold"] for row in slots),
