@@ -1,4 +1,5 @@
 """One scheduled attempt end to end, offline: real detector, commits and processes, a fake destination and a given clock."""
+import builtins
 import contextlib
 import copy
 import errno
@@ -1317,6 +1318,212 @@ class D03(Base):
                 self.tick(self.id, day)
             self.assertEqual((self.ended(self.id, day), self.posts()), (ended, 1))
         self.assertEqual(self.reconcile(self.id, 2)["state"], "created")
+
+    # A check that failed publishes nothing
+
+    def fresh(self, name, **rules):
+        """The id of a new target with one finding, and its slug, with an empty destination."""
+        slug = f"team/{name}"
+        self.hub.change(issues={}, requests=[], reply=None)
+        return self.enroll(self.target(name, slug, BROKEN, **rules)), slug
+
+    def breaking(self, left, owner, name, when=lambda *_: True, after=False):
+        """Make the first such call raise what left holds, before or after its work. A builtin breaks in that module alone."""
+        real = getattr(owner, name, None) or getattr(builtins, name)
+
+        def call(*args, **more):
+            hit = left and when(*args)
+            if hit and not after:
+                raise left.pop()
+            done = real(*args, **more)
+            if hit:
+                raise left.pop()
+            return done
+        return mock.patch.object(owner, name, call, create=True)
+
+    def stuck(self, left, target):
+        """Make the removal of a temporary folder fail: the one with the target's copy, or the first of a planted case."""
+        return self.breaking(left, tempfile.TemporaryDirectory, "cleanup", after=True,
+                             when=lambda folder: (pathlib.Path(folder.name) / cleaner.RULES).exists() == target)
+
+    def test_d03_a_check_that_failed_at_any_step_publishes_and_reuses_nothing(self):
+        def of_target(name, folder, paths):
+            return cleaner.RULES in paths
+
+        def uncommitted(repo):
+            with open(repo / cleaner.RULES, "a", encoding="utf-8") as file:
+                file.write("# not committed")
+
+        steps = {"nothing": lambda left: contextlib.nullcontext(),
+                 "a planted case is wrong": lambda left: mock.patch.object(cleaner, "run_cases", lambda _: [("a", ["x"], [])]),
+                 "a planted case cannot run": lambda left: self.breaking(left, cleaner, "load_cases"),
+                 "the cleanup of a planted case": lambda left: self.stuck(left, target=False),
+                 "the folder for the copy": lambda left: self.breaking(
+                     left, tempfile, "TemporaryDirectory", when=lambda: not list(self.state.glob("tmp*")) and cases == [1]),
+                 "the committed rules": lambda left: contextlib.nullcontext(),
+                 "the copy": lambda left: self.breaking(left, cleaner, "copy_commit", after=True),
+                 "the detector": lambda left: self.breaking(left, cleaner, "detect", when=of_target),
+                 "the cleanup after the detector": lambda left: self.stuck(left, target=True)}
+        errors = (OSError(errno.EACCES, "no access"), OSError(), cleaner.Refused("it could not check"), ValueError("other"))
+        real, number = cleaner.run_cases, 0
+        for step, broken in steps.items():
+            injected = step not in ("nothing", "a planted case is wrong", "the committed rules")
+            for error in errors if injected else errors[:1]:
+                for level, identical in (("report", False), ("report", True), ("shadow", False)):
+                    if level == "shadow" and step in ("the committed rules", "the copy"):
+                        continue  # report alone has these steps
+                    with self.subTest(step, error=repr(error), level=level, identical=identical):
+                        number += 1
+                        id, slug = self.fresh(f"step{number}", level=level)
+                        if identical:
+                            self.hub.add(slug, TITLE, BODY)
+                        if step == "the committed rules":
+                            uncommitted(self.folder / f"step{number}")
+                        lines, left, cases = len(self.ledger()), [error], []
+
+                        def run_cases(name):
+                            yield from real(name)
+                            cases.append(1)
+
+                        with mock.patch.object(cleaner, "run_cases", run_cases), broken(left):
+                            got = self.tick(id, 1)
+                        added, repo = self.ledger()[lines:], f"github.com/{slug}"
+                        if step == "nothing":  # control: the check succeeds
+                            state = "local_only" if level == "shadow" else "reused" if identical else "created"
+                            self.assertEqual((got["state"], self.posts()), (state, int(state == "created")))
+                            self.assertEqual([line["outcome"] for line in added], ["reported"])
+                            self.assertEqual(self.history(id, repo=repo), [({state: 1}, {})])
+                            continue
+                        self.assertEqual(left, [] if injected else [error])
+                        self.assertEqual((got["state"], self.hub.count()), ("failed", 0))
+                        self.assertEqual(self.ended(id), ("failed", False, "not_sent", None))
+                        self.assertFalse((self.state / f"{id}.report").exists())
+                        # An error that no check is known to raise ends the attempt before it is counted.
+                        counted = not isinstance(error, ValueError)
+                        self.assertEqual([line["outcome"] for line in added], ["failed"] * counted)
+                        self.assertEqual(self.history(id, repo=repo), [({}, {"failed": 1})] * counted)
+                        self.assertEqual(self.value(id, repo=repo)["without_attempt"], {} if counted else {"failed": 1})
+                        self.refused("holds nothing", self.reconcile, id)
+
+    def test_d03_a_failed_check_whose_note_name_is_taken_still_ends_blocked(self):
+        when = datetime.fromisoformat("2026-12-01T18:00:30.123456+00:00")
+        note = self.tool / f"runs/{when.astimezone():%Y%m%dT%H%M%S%f}-team-one-docs-refs.txt"
+        note.parent.mkdir()
+        note.write_text("mine", encoding="utf-8")
+        with mock.patch.object(cleaner, "datetime", wraps=datetime) as clock, self.stuck([OSError("x")], target=True):
+            clock.now.return_value = when
+            self.assertEqual(self.tick(self.id, 1)["state"], "blocked")
+        self.assertEqual((self.ended(self.id), self.hub.count()), (("blocked", False, "not_sent", None), 0))
+        self.assertEqual(note.read_text(encoding="utf-8"), "mine")
+
+    def test_d03_a_manual_run_whose_check_failed_does_what_it_did_before(self):
+        # The texts, codes and requests are those of cleaner.py at a3c26dd.
+        for error, code, outcome, posts in ((OSError("no access"), 1, "failed", 1), (OSError(), 0, "reported", 1)):
+            self.hub.change(issues={}, requests=[])
+            out = io.StringIO()
+            with mock.patch.object(cleaner, "github", self.hub), self.stuck([error], target=True), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(cleaner.main(["cleaner.py", "run", str(self.repo)]), code)
+            self.assertIn("docs-refs: opened https://github.com/team/one/issues/1\n", out.getvalue())
+            self.assertEqual((self.ledger()[-1]["outcome"], self.posts()), (outcome, posts))
+
+    # Nothing else that fails loses a reply
+
+    def test_d03_no_error_after_the_reply_loses_it(self):
+        def private(_, name, *__):
+            return self.posts() and name == f"{id}.report"
+
+        def sent(*_):
+            return self.posts()
+
+        def notes(handle):
+            return self.posts() and os.readlink(f"/proc/self/fd/{handle}") == str(self.tool / "runs")
+
+        def saved_errors(handle, *_):
+            return self.posts() and handle == copies[-1]
+
+        def dup(handle):
+            copies.append(real_dup(handle))
+            return copies[-1]
+
+        save, back = (routine, "_save", private), (routine, "_saved", private)
+        remove = (os, "unlink", lambda name: self.posts() and name == f"{id}.report")
+        restore = (os, "dup2", saved_errors, True)
+        # What breaks, how the slot of an agreeing reply ends, and what a new process then makes of it.
+        steps = {"what the reply names is taken": ([(delivery, "isinstance", sent)], "uncertain", "uncertain"),
+                 "the number is read": ([(cleaner, "issue_number", sent)], "created", None),
+                 "the label is checked": ([(cleaner, "check_issue_label", sent)], "created", None),
+                 "a line is printed": ([(cleaner, "print", sent)], "created", None),
+                 "the ledger line is checked": ([(cleaner.validate, "check_ledger", sent)], "created", None),
+                 "the ledger is opened": ([(cleaner, "own_ledger", sent)], "created", None),
+                 "the reply is saved": ([save], "uncertain", NO_REPORT),
+                 "and read back": ([save, back], "uncertain", NO_REPORT),
+                 "and removed": ([save, remove], "uncertain", "could not be kept"),
+                 "and removed, then the errors put back": ([save, remove, restore], "uncertain", "could not be kept"),
+                 "the notes are closed": ([(os, "close", notes, True)], "created", None),
+                 "the errors are put back": ([restore], "created", None),
+                 "their copy is closed": ([(os, "close", saved_errors, True)], "created", None)}
+        nothing_else = dict.fromkeys(("id", "number", "url", "repository_url", "html_url"))
+        replies = {"contradictory": {"node_id": "I_Abc1"}, "partial, contradictory": {"node_id": "I_Abc1"} | nothing_else,
+                   "agreeing": None, "partial, agreeing": nothing_else}
+        real_dup, copies, number = os.dup, [], 0
+        self.patch(mock.patch.object(tempfile, "tempdir", tempfile.tempdir))  # a stop below may leave another
+        for step, (breaks, state, after) in steps.items():
+            for kind in (OSError, MemoryError, KeyboardInterrupt):
+                if kind is KeyboardInterrupt and save in breaks:
+                    continue  # a stop before the reply is saved is an accepted limit
+                for reply, fields in replies.items():
+                    if kind is not OSError and reply.startswith("partial"):
+                        continue
+                    with self.subTest(step, error=kind.__name__, reply=reply), contextlib.ExitStack() as patches:
+                        number += 1
+                        id, slug = self.fresh(f"reply{number}")
+                        self.hub.change(reply=fields)
+                        patches.enter_context(mock.patch.object(os, "dup", dup))
+                        lefts = []
+                        for owner, name, when, *late in breaks:
+                            lefts.append([kind("injected")])
+                            patches.enter_context(self.breaking(lefts[-1], owner, name, when, *late))
+                        try:
+                            got = self.tick(id, 1)["state"]
+                        except (Exception, KeyboardInterrupt) as error:
+                            got = type(error).__name__
+                        patches.pop_all().close()
+                        self.assertEqual(self.posts(), 1)
+                        if not reply.startswith("partial"):  # that one ends the run before some steps
+                            self.assertEqual(lefts, [[]] * len(breaks))
+                        good = reply.endswith("agreeing")
+                        stopped = kind is KeyboardInterrupt
+                        self.assertEqual(got, "KeyboardInterrupt" if stopped else state if good else "uncertain")
+                        self.assertEqual(self.ended(id)[:2], ("interrupted", True) if stopped else (got, got != "created"))
+                        if got != "created":
+                            again = self.apart("reconcile", id, 1, "18:05")
+                            confirmed = good and after is None
+                            self.assertIn(after or ("created" if good else "uncertain"),
+                                          again.get("state", again.get("refused")))
+                            self.assertEqual(self.ended(id)[1], not confirmed)
+                        credit = good and after is None
+                        self.assertEqual(self.history(id, repo=f"github.com/{slug}"),
+                                         [({"created": 1}, {}) if credit else ({}, {"uncertain": 1})])
+                        self.assertEqual(self.posts(), 1)
+        # Control: the reply was really lost, and one exact issue is there
+        self.hub.change(reply=None, issues={}, requests=[])
+        self.kill(self.start("tick", self.id, 1, point="stored"))
+        self.assertEqual(self.apart("reconcile", self.id, 1, "18:05")["state"], "created")
+        self.assertIn("holds nothing", self.apart("reconcile", self.id, 1, "18:05")["refused"])
+        self.assertEqual((self.history(self.id), self.posts()), ([({"created": 1}, {})], 1))
+
+    def test_d03_a_reply_that_names_nothing_leaves_it_to_the_destination(self):
+        for number, reply in enumerate((None, [], "words", {})):
+            with self.subTest(reply=reply):
+                id, _ = self.fresh(f"silent{number}")
+
+                def github(method, *rest):
+                    answer = self.hub(method, *rest)
+                    return reply if method == "POST" else answer
+
+                self.assertEqual(routine.tick(self.state, id, at(1), ("lab", github))["state"], "created")
+                self.assertEqual(self.posts(), 1)
 
     # Doubt at the destination
 

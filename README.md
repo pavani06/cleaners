@@ -110,7 +110,7 @@ python3 routine.py tick ../routine-state <id>
 python3 routine.py status ../routine-state
 ```
 
-`tick` runs the cleaner only in its scheduled minute. At any other time it says that nothing was due. It prints the slot, how it ended and a fixed reason. The findings go to `runs/`, as in a manual run. When something there already has the name of the new note, or the ledger is not an ordinary file, the slot ends as `blocked`, nothing is sent and what was there stays as it was. A minute that passed without a `tick` shows in `status` as `missed` and is never replayed. An attempt that was cut short, or whose report may exist without proof, holds the id: later slots end as `blocked` until someone settles it.
+`tick` runs the cleaner only in its scheduled minute. At any other time it says that nothing was due. It prints the slot, how it ended and a fixed reason. The findings go to `runs/`, as in a manual run. When something there already has the name of the new note, or the ledger is not an ordinary file before the run, the slot ends as `blocked`, nothing is sent and what was there stays as it was. A minute that passed without a `tick` shows in `status` as `missed` and is never replayed. An attempt that was cut short, or whose report may exist without proof, holds the id: later slots end as `blocked` until someone settles it.
 
 Stopping `tick`, with Ctrl+C or a signal, ends that process. Later scheduled work starts in a new one, from what was saved.
 

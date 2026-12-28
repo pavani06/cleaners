@@ -34,9 +34,12 @@ One attempt end to end, over the calls above:
 - One tick at a time in a process: a second one, in another thread or inside the first, is Refused and uses no slot.
 - A stop during a tick, by Ctrl+C or a signal, ends that process: start later scheduled work in a new one. To catch the stop
   and go on in the same process is not supported.
+- A check that failed at any step ends its slot failed with not_sent, also when it has findings or the destination already
+  shows them.
 - The notes and the ledger line go to `runs` beside the tool, or where that leads. When this could be in an enrolled target,
-  or the ledger is not an ordinary file with one name, the slot ends blocked with not_sent and nothing is written there. So
-  it does when something already has the name of the new note, and that is left as it was.
+  or the ledger is not an ordinary file with one name before the run, the slot ends blocked with not_sent and nothing is
+  written there. The line goes only to a file that is ordinary and has one name when it is opened for the line. A new note
+  whose name something already has ends the slot blocked too, and that is left as it was.
 - A held slot whose report may exist: reconcile(state, id, clock, destination) reads the destination, never sends, and
   resolves the slot as created only when the destination shows that one report. Until then the slot stays held, and a
   person can look there and call resolve. After an interrupted attempt, created means the destination has exactly one open
@@ -732,8 +735,9 @@ def _confined(temp):
         with contextlib.redirect_stdout(io.StringIO()):
             yield
     finally:
-        os.dup2(errors, 2)
-        os.close(errors)
+        with contextlib.suppress(Exception):  # the answer of the attempt must still be stored
+            os.dup2(errors, 2)
+            os.close(errors)
         tempfile.tempdir = before
 
 
@@ -824,7 +828,13 @@ def _attempt(folder, id, repo, name, slot, destination):
                 os.unlink(file, dir_fd=folder)
             raise
 
-    transport = delivery.recording(github, record)
+    def asked(method, *rest):
+        answer = github(method, *rest)
+        if method != "GET" and isinstance(answer, dict):
+            transport.claimed = None  # a reply came, and until the recording has what it names nothing is confirmed
+        return answer
+
+    transport = delivery.recording(asked, record)
     try:
         notes = _notes(folder)
     except (OSError, cleaner.Refused):
@@ -837,17 +847,20 @@ def _attempt(folder, id, repo, name, slot, destination):
     except Exception:
         entry, url = {"outcome": "failed", "level": rule["level"]}, None
     finally:  # also when this process is told to stop
-        os.close(notes)
-        if transport.transmission == "attempted":
-            reply = report | {"transmission": transport.transmission, "claimed": transport.claimed}
+        if transport.transmission == "attempted":  # first of all, so that no other error comes before the reply is saved
             try:
-                _save(folder, file, reply)
+                _save(folder, file, report | {"transmission": transport.transmission, "claimed": transport.claimed})
                 kept = True
             except Exception:
                 # A report without its reply must not look like one whose process died before any reply came.
-                if _saved(folder, file) != reply:
-                    with contextlib.suppress(OSError):
+                whole = False
+                with contextlib.suppress(Exception):
+                    whole = "claimed" in _saved(folder, file)
+                if not whole:
+                    with contextlib.suppress(Exception):
                         os.unlink(file, dir_fd=folder)
+        with contextlib.suppress(Exception):
+            os.close(notes)
     receipt = delivery.settle(entry, transport.transmission, url, simulated=simulated, read=transport.read,
                               label=rule.get("issue_label"))
     if receipt["disposition"] == "uncertain" and kept:
