@@ -18,7 +18,8 @@ For the caller, one recording per pair and slot:
 3. After a restart, an intent without a saved transmission is unknown. Reconcile with the saved `claimed` exactly as it was:
    {} only when no reply was kept, None when one came but could not be kept, which holds the pair.
 4. A run that found its report already open is reused only when every page confirms that one issue, so give settle the
-   recording's `read`. Otherwise the receipt is failed, although the run's own output and ledger entry name the issue.
+   recording's `read` and, as `label`, the label its rule asked for or None. Otherwise the receipt is failed, although the
+   run's own output names the issue. Its ledger entry says reported, with no number or address.
 """
 import re
 
@@ -42,8 +43,9 @@ def recording(github, record):
     `transmission` on the result is not_sent until record has returned, and attempted from just before the write starts.
     `claimed` holds what the reply to the write said names the issue, kept before open_issue can refuse that reply.
     `read` gives settle the answer this attempt already got from a path, or GETs it now.
+    open_issue reads its pages through here, so a list of issues that repeats ends its search too, before any write.
     """
-    answers, used = {}, None
+    answers, used, seen = {}, None, set()
 
     def read(path):
         return answers[path] if path in answers else github("GET", path, used)
@@ -61,6 +63,8 @@ def recording(github, record):
         answer = github(method, path, token, payload)
         if method == "GET":
             answers[path], used = answer, token
+            if "/issues?" in path and isinstance(answer, list):
+                check_progress(answer, seen)
         elif isinstance(answer, dict):
             transport.claimed = {key: answer[key] for key in IDENTITY if answer.get(key) is not None}
         return answer
@@ -68,10 +72,11 @@ def recording(github, record):
     return transport
 
 
-def settle(entry, transmission, url, *, simulated, read=None):
+def settle(entry, transmission, url, *, simulated, read=None, label=...):
     """The receipt of a finished run: its ledger entry, its recording's transmission, and the URL open_issue returned.
 
-    read is the recording's. Without it no reuse is confirmed.
+    read is the recording's, and label is the one the run's rule asked for, None when it asked for none. Without both no
+    reuse is confirmed: a caller that leaves label out has not said that none was asked.
     """
     outcome = entry["outcome"]
     if transmission == "not_sent":
@@ -79,7 +84,7 @@ def settle(entry, transmission, url, *, simulated, read=None):
             return receipt("local_only", transmission, simulated)
         if outcome == "reported" and url:
             try:
-                return receipt("reused", transmission, simulated, reused(url, read))
+                return receipt("reused", transmission, simulated, reused(url, read, label))
             except Exception:  # nothing was sent, so any doubt ends this slot alone
                 return receipt("failed", transmission, simulated)
         if outcome in ("noop", "blocked", "failed"):
@@ -88,14 +93,16 @@ def settle(entry, transmission, url, *, simulated, read=None):
     return held(transmission, simulated, "the issue may exist, but no later read has confirmed it")
 
 
-def reused(url, read):
+def reused(url, read, label):
     """url, once every page confirms the issue that open_issue stopped at. Raises on any doubt."""
+    if label is not None and not label:  # it would turn the label check off; settle's default is no label's name
+        raise cleaner.Undelivered("the caller did not say which label was asked")
     slug, number = re.fullmatch(r"https://github\.com/([^/]+/[^/]+)/issues/([0-9]+)", url).groups()
     path = f"/repos/{slug}/issues"
     issues = listed(path, read)
-    # open_issue matched this issue's text and label, so they are what the report holds.
+    # open_issue matched this issue's text, so it is what the report holds.
     found = next(issue for issue in issues if issue["number"] == int(number))
-    expected = {"path": path, "title": found["title"], "body": text(found), "labels": [item["name"] for item in found["labels"]]}
+    expected = {"path": path, "title": found["title"], "body": text(found), "labels": [label] if label else []}
     return confirm(expected, issues, {"html_url": url})
 
 
@@ -117,8 +124,8 @@ def reconcile(expected, get, *, claimed, transmission, simulated):
 
 
 def listed(path, get):
-    """Every entry on every page of the open issues at path. Raises when one is unreadable."""
-    entries, page = [], 1
+    """Every entry on every page of the open issues at path. Raises when one is unreadable or the pages repeat."""
+    entries, page, seen = [], 1, set()
     while True:
         issues = get(f"{path}?state=open&per_page=100&page={page}")
         if not isinstance(issues, list):
@@ -130,7 +137,16 @@ def listed(path, get):
         entries += issues
         if len(issues) < 100:
             return entries
+        check_progress(issues, seen)
         page += 1
+
+
+def check_progress(issues, seen):
+    """Add this page's issue numbers to seen. Raises when a full page has no new one: reading on might never end."""
+    new = {issue["number"] for issue in issues if isinstance(issue, dict) and type(issue.get("number")) is int} - seen
+    if len(issues) >= 100 and not new:
+        raise cleaner.Undelivered("GitHub's list of issues repeats: a full page has no new issue")
+    seen |= new
 
 
 def text(issue):

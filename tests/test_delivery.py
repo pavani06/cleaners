@@ -122,6 +122,7 @@ class Delivery(Base):
         self.called counts the calls to record, self.sent holds what it saved, and hub.requests every request.
         """
         self.called, self.sent, self.hub.requests, urls = 0, [], [], []
+        self.label = None  # the label the rule asked open_issue for
 
         def record(expected):
             self.called += 1
@@ -130,6 +131,7 @@ class Delivery(Base):
             self.sent.append(expected)
 
         def spy(*args):
+            self.label = args[-1].get("issue_label")
             url, is_new = publish(*args)
             urls.append(url)
             return url, is_new
@@ -140,7 +142,8 @@ class Delivery(Base):
             self.code, self.out = self.call("run", self.repo)
         entry, = self.ledger()[before:]
         self.url = urls[0] if urls else None
-        return delivery.settle(entry, self.transport.transmission, self.url, simulated=True, read=self.transport.read)
+        return delivery.settle(entry, self.transport.transmission, self.url, simulated=True, read=self.transport.read,
+                               label=self.label)
 
     def reconcile(self, expected=None):
         self.hub.requests = []
@@ -178,13 +181,16 @@ class Delivery(Base):
             return page if isinstance(page, tuple) else (200, page)
         return mock.patch.object(self.hub, "reply", scripted)
 
-    def assert_reuse(self, *pages, valid):
-        """Two runs against these pages write nothing, and both name issue 1 or neither names any."""
+    def assert_reuse(self, *pages, valid, reads=None):
+        """Two runs against these pages write nothing, and both name issue 1 or neither names any.
+
+        Each reads every page once, or only the first `reads` pages.
+        """
         with self.listing(*pages):
             for _ in range(2):
                 self.assert_receipt(self.deliver(), *(("reused", URL + "1") if valid else ("failed",)))
                 self.assertEqual((self.called, self.hub.issues), (0, []))
-                self.assertEqual(self.hub.requests, [LISTS[0]] + [LISTS[1]] * len(pages))
+                self.assertEqual(self.hub.requests, [LISTS[0]] + [LISTS[1]] * (reads or len(pages)))
 
     def assert_receipt(self, got, disposition, url=None, transmission=None):
         """transmission defaults to what the disposition implies when the send was watched."""
@@ -304,11 +310,51 @@ class Delivery(Base):
 
     def test_b02_an_address_alone_is_no_evidence_of_a_reuse(self):
         entry = {"outcome": "reported", "level": "report"}
-        self.assert_receipt(delivery.settle(entry, "not_sent", URL + "1", simulated=True), "failed")
+        self.assert_receipt(delivery.settle(entry, "not_sent", URL + "1", simulated=True, label="maintenance"), "failed")
         # Nor is an address the list gives to something else, though another issue holds the same text.
         for listed in ([remote_issue(7)], [remote_issue(1) | {"pull_request": {}}, remote_issue(7)]):
-            got = delivery.settle(entry, "not_sent", URL + "1", simulated=True, read=lambda path: listed)
+            got = delivery.settle(entry, "not_sent", URL + "1", simulated=True, read=lambda path: listed, label="maintenance")
             self.assert_receipt(got, "failed")
+
+    def test_b02_a_reuse_needs_the_asked_label_on_every_sighting_and_no_other(self):
+        others = [remote_issue(n, title="Other") for n in range(200, 299)]
+        ours, extra = remote_issue(1), {"name": "triage"}
+        asked = ours["labels"]
+        for name, first, second in (("the same", asked, asked), ("another goes", [*asked, extra], asked),
+                                    ("another comes", asked, [extra, *asked]),
+                                    ("another changes", [*asked, extra], [*asked, {"name": "bug"}]),
+                                    ("another is malformed", [*asked, None, "triage", {}], asked)):
+            with self.subTest(name):
+                self.assert_reuse([*others, ours | {"labels": first}], [ours | {"labels": second}], valid=True)
+        for name, labels in (("none", []), ("another", [extra]), ("another letter case", [{"name": "Maintenance"}]),
+                             ("plain text", ["maintenance"]), ("null", None)):
+            with self.subTest(name, sighting="second"):
+                self.assert_reuse([*others, ours | {"labels": [*asked, extra]}], [ours | {"labels": labels}], valid=False)
+            with self.subTest(name, sighting="first"):  # open_issue itself refuses this one
+                self.assert_reuse([*others, ours | {"labels": labels}], [ours], valid=False, reads=1)
+
+    def test_b02_with_no_label_asked_a_reuse_ignores_the_labels(self):
+        self.configure(extra=f'outputs = {{ issue = 1 }}\nissue_note = """{NOTE}"""\n')
+        others = [remote_issue(n, title="Other") for n in range(200, 299)]
+        ours = remote_issue(1, labels=())
+        absent = {key: ours[key] for key in ours if key != "labels"}
+        self.assert_reuse([*others, ours], [ours], valid=True)
+        for labels in ([{"name": "triage"}], None, ["triage"], [None], [{}], "triage", 1):
+            for first, second in ((ours, ours | {"labels": labels}), (ours | {"labels": labels}, absent)):
+                with self.subTest(labels=labels, first=first.get("labels")):
+                    self.assert_reuse([*others, first], [second], valid=True)
+
+    def test_b02_a_caller_that_does_not_say_which_label_was_asked_confirms_no_reuse(self):
+        def settle(labels=("maintenance",), **said):
+            return delivery.settle({"outcome": "reported", "level": "report"}, "not_sent", URL + "1", simulated=True,
+                                   read=lambda path: [remote_issue(1, labels=labels)], **said)
+        self.assert_receipt(settle(label="maintenance"), "reused", URL + "1")
+        self.assert_receipt(settle(label=None), "reused", URL + "1")
+        self.assert_receipt(settle(label=None, labels=()), "reused", URL + "1")
+        self.assert_receipt(settle(), "failed")
+        for label in ("other", "", False, 0, [], ["maintenance"], {}):
+            with self.subTest(label=label):
+                self.assert_receipt(settle(label=label), "failed")
 
     # B03
 
@@ -431,6 +477,69 @@ class Delivery(Base):
         got, _ = self.reconcile_pages([*others[1:], ours], [remote_issue(200)])
         self.assert_receipt(got, "uncertain")
         self.assertIn("2 open issues", got["reason"])
+
+    def test_b03_a_full_page_without_a_new_issue_ends_the_reading_in_doubt(self):
+        self.hub.on_post = "lost reply"
+        self.assert_receipt(self.deliver(), "uncertain")
+        self.assertEqual(self.hub.requests, CREATES)
+        sent, self.hub.issues, self.hub.on_post = self.sent, [], None
+        ours, others = remote_issue(1), [remote_issue(n, title="Other") for n in range(200, 400)]
+        full, next_page = [ours, *others[:99]], others[99:199]
+        bad = [ours | {"id": False}, *others[:99]]
+        # The pages, which start over until the ninth, and how many of them may be read. The tenth is empty, so every read ends.
+        for name, pages, reads in (("the same page", [full], 2), ("another order", [full, full[::-1]], 2),
+                                   ("another text", [full, [ours, *(dict(issue, body="Edited") for issue in others[:99])]], 2),
+                                   ("alternating", [full, next_page], 3), ("back in another order", [full, next_page, full[::-1]], 3),
+                                   ("half of each", [full, next_page, full[:50] + next_page[50:]], 3),
+                                   ("malformed identity", [bad], 2)):
+            pages = (pages * 9)[:9] + [[]]
+            with self.subTest(name, by="reuse"):
+                self.assert_reuse(*pages, valid=False, reads=reads)
+            for transmission in ("attempted", "unknown"):
+                with self.subTest(name, by="reconcile", was=transmission), self.listing(*pages):
+                    self.transport.claimed, self.transport.transmission = {}, transmission
+                    got = self.reconcile(sent[0])
+                    self.assertEqual(self.hub.requests, [LISTS[1]] * reads)
+                    self.assert_receipt(got, "uncertain", transmission=transmission)
+                    self.assertIn("no new issue", got["reason"])
+        # Pages may overlap as long as each full one brings something new, and the last may bring nothing.
+        pages = full, [*full[1:], others[99]], [*full[2:], *others[99:101]], [ours]
+        with self.subTest("overlap", by="reuse"):
+            self.assert_reuse(*pages, valid=True)
+        with self.subTest("overlap", by="reconcile"), self.listing(*pages):
+            self.transport.transmission = "unknown"
+            self.assert_receipt(self.reconcile(sent[0]), "created", URL + "1")
+            self.assertEqual(self.hub.requests, [LISTS[1]] * 4)
+
+    def test_b03_a_search_before_the_write_ends_too(self):
+        others = [remote_issue(n, title="Other") for n in range(200, 400)]
+        for name, pages, reads in (("the same page", [others[:100]], 2), ("alternating", [others[:100], others[100:]], 3)):
+            with self.subTest(name), self.listing(*(pages * 9)[:9], []):
+                got = self.deliver()
+                self.assertEqual(self.hub.requests, [LISTS[0]] + [LISTS[1]] * reads)
+                self.assert_receipt(got, "failed")
+                self.assertIn("no new issue", self.out)
+                self.assertEqual((self.called, self.hub.issues), (0, []))
+
+    def test_b03_overlapping_pages_and_other_long_lists_do_not_stop_a_new_report(self):
+        others, reply = [remote_issue(n, title="Other") for n in range(200, 301)], self.hub.reply
+
+        def many_commits(method, path, query, payload):
+            status, data = reply(method, path, query, payload)
+            return status, data * 100 if path == LISTS[0][1] else data
+        with mock.patch.object(self.hub, "reply", many_commits), self.listing(others[:100], others[1:], others[:1]):
+            self.assert_receipt(self.deliver(), "uncertain")
+        self.assertEqual(self.hub.requests, [LISTS[0]] + [LISTS[1]] * 3 + CREATES[2:])
+        self.assertEqual(len(self.hub.issues), 1)
+
+    def test_b03_an_unreadable_page_still_gets_the_refusal_of_the_search_itself(self):
+        others = [remote_issue(n, title="Other") for n in range(200, 299)]
+        for page, why in ((None, "malformed"), ({}, "malformed"), ([*others, None], "no number"),
+                          ([*others, {"number": [1]}], "no number"), ([*others, {"number": True}], "no number")):
+            with self.subTest(why, last=page[-1:] if isinstance(page, list) else page), self.listing((200, page)):
+                self.assert_receipt(self.deliver(), "failed")
+                self.assertIn(why, self.out)
+                self.assertEqual((self.called, self.hub.requests), (0, LISTS))
 
     def test_b03_two_sightings_of_one_issue_that_disagree_keep_the_hold(self):
         self.hub.on_post = "lost reply"
