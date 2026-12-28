@@ -26,6 +26,38 @@ For the caller:
 - To move a target or accept a new clone: resolve what is held, retire(state, id, clock), enroll again. The new id has its
   own history and no pause. retire is refused while a slot is held and in a minute whose slot the id used.
 
+One attempt end to end, over the calls above:
+- tick(state, id, clock, destination) is run_due with the cleaner of the id as callback. destination is (name, github), and
+  no live one exists: leave it out and nothing is ever sent. It returns what run_due returns, with a fixed text as reason,
+  and `simulated`. With a destination that is True, and every reason it stores begins with "simulated: ", as do those of
+  reconcile and the evidence it gives. What a person gives resolve stays as given.
+- One tick at a time in a process: a second one, in another thread or inside the first, is Refused and uses no slot.
+- A stop during a tick, by Ctrl+C or a signal, ends that process: start later scheduled work in a new one. To catch the stop
+  and go on in the same process is not supported.
+- A check that failed at any step ends its slot failed with not_sent, also when it has findings or the destination already
+  shows them.
+- The notes and the ledger line go to `runs` beside the tool, or where that leads. When this could be in an enrolled target,
+  or the ledger is not an ordinary file with one name before the run, the slot ends blocked with not_sent and nothing is
+  written there. The line goes only to a file that is ordinary and has one name when it is opened for the line. A new note
+  whose name something already has ends the slot blocked too, and that is left as it was.
+- A held slot whose report may exist: reconcile(state, id, clock, destination) reads the destination, never sends, and
+  resolves the slot as created only when the destination shows that one report. Until then the slot stays held, and a
+  person can look there and call resolve. After an interrupted attempt, created means the destination has exactly one open
+  issue with this report's text; who opened it stays unknown. So look there before you trust it.
+- value(state, id, clock, repo, records) sums up what the cleaner was worth, from status, the attempts and the person's
+  records. A held slot counts as uncertain, and so does an attempt at shadow that somebody resolved as created or reused.
+- Two private files per id stay in the state folder: <id>.attempts, a row for each attempt that got far enough to be
+  counted, and <id>.report, the last report about to be sent and what the reply to it said. Only a running tick writes them.
+- Three accepted limits, where that created can be wrong:
+  - The process is stopped or killed after the destination answered and before the reply is in <id>.report. That reply is
+    lost, also when <id>.report.new has a copy, so one that named another issue no longer counts.
+  - The save of the report fails after its rename, then the removal of the saved report fails, then the answer of the
+    attempt cannot be stored. Nothing was sent, but an identical issue of somebody else is taken for it.
+  - The report was sent, the save of its reply fails, then the removal of the saved report fails, then the answer of the
+    attempt cannot be stored. That reply is lost, also when <id>.report.new has a copy.
+- During a tick this process has its temporary files in the state folder and prints nothing. A killed one can leave a tmp*
+  folder there, which nothing reads.
+
 Not promised: a change to the target during callback is not looked for, nor one made and undone between two looks. The
 state folder must stay where it is during a call, nobody may move the target between the last check and the start of
 callback, and the clock must never go back between two calls. A second mount of a target or of the state folder is not
@@ -34,18 +66,23 @@ looked for. It needs Linux with /proc and a file system that keeps birth times; 
 import contextlib
 import ctypes
 import fcntl
+import io
+import json
 import os
 import re
 import secrets
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import tomllib
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "schema"))
+sys.dont_write_bytecode = True  # no __pycache__ beside the tool, which may be in a target
 import validate  # noqa: E402
 
 DISPOSITIONS = ("noop", "local_only", "created", "reused", "blocked", "failed", "uncertain")
@@ -495,13 +532,14 @@ def retire(state, id, clock):
         db.execute("UPDATE pairs SET retired = ? WHERE id = ?", (now.isoformat(), id))
 
 
-def run_due(state, id, clock, callback):
+def run_due(state, id, clock, callback, mark=""):
     """Call callback((repo, cleaner), slot) if this minute is an unused slot of the id and its rules allow it now.
 
     callback returns a receipt: a dict with `disposition`, one of DISPOSITIONS, `transmission`, one of TRANSMISSIONS, and
     an optional `reason`; its other keys are not read. A plain disposition counts as an unknown transmission. The id is
     held after uncertain, after blocked unless not_sent, and after a receipt of failed, noop or local_only unless not_sent.
     created and reused never hold it, even with an unknown transmission, so callback must confirm the report before either.
+    mark is put before every reason.
     Returns {slot, state, reason} for the slot this call settled, or None when there was none: not due, or the slot was
     already taken. Earlier unused slots are marked missed.
     """
@@ -518,8 +556,8 @@ def run_due(state, id, clock, callback):
                                                (pair["id"], slot)).fetchone():
                 return None
             if reason := "an earlier slot is unresolved" if _held(db, pair) else MOVED if None in looks else "":
-                _record(db, pair, slot, "blocked", reason, transmission="not_sent")
-                return {"slot": slot, "state": "blocked", "reason": reason}
+                _record(db, pair, slot, "blocked", mark + reason, transmission="not_sent")
+                return {"slot": slot, "state": "blocked", "reason": mark + reason}
             # Locked before "started" is on disk and until the answer is, so started without the lock means interrupted.
             fcntl.flock(attempt.enter_context(
                 _opened(f"{pair['id']}.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, folder)), fcntl.LOCK_EX)
@@ -547,14 +585,15 @@ def run_due(state, id, clock, callback):
             elif not reason and not due:
                 result["reason"] = "the new schedule does not have this slot"
             if result["reason"]:
+                result["reason"] = mark + result["reason"]
                 _settle(db, pair, slot, result["state"], result["reason"], transmission="not_sent")
                 return result
         repo = Target(pair["repo"])
         repo.folder = _name(target)
         disposition, reason, hold, sent = _receipt(callback((repo, pair["cleaner"]), slot))
         with _write(folder) as db:
-            _settle(db, pair, slot, disposition, reason, hold, sent)
-    return {"slot": slot, "state": disposition, "reason": reason}
+            _settle(db, pair, slot, disposition, mark + reason, hold, sent)
+    return {"slot": slot, "state": disposition, "reason": mark + reason}
 
 
 def resolve(state, id, slot, disposition, evidence):
@@ -620,3 +659,342 @@ def status(state, clock):
                           "last_expected": slots[-1] if slots else None,
                           "last_observed": observed[-1] if observed else None, "slots": slots})
         return pairs
+
+
+# One scheduled attempt end to end. Only laboratory callers give it a destination.
+
+NO_RECORD = "the record of the attempts is unreadable"
+SIMULATED = "simulated: "  # begins every reason and evidence that came from a laboratory destination
+NO_REPORT = "no saved report for this slot; look at the destination before you acknowledge it"
+REASONS = {"noop": "nothing to report", "local_only": "the findings are in the local notes",
+           "created": "the destination confirms the report", "reused": "the destination already had this report",
+           "blocked": "the report was refused before anything was sent",
+           "failed": "the check or the delivery failed and nothing was sent",
+           "uncertain": "the report may exist; the slot is held until that is known"}
+USAGE = """usage, with the time of this machine in UTC:
+    python3 routine.py enroll <state> <repo> <cleaner> <schedule>
+    python3 routine.py tick <state> <id>
+    python3 routine.py status <state>
+    python3 routine.py value <state> <id> <repo> <records.json>
+    python3 routine.py pause|resume|retire <state> <id>
+    python3 routine.py resolve <state> <id> <slot> failed|blocked <evidence>"""
+
+
+def _utc():
+    return datetime.now(timezone.utc)
+
+
+def _save(folder, name, data):
+    """Replace one private record. A death leaves the old file or the new one, whole."""
+    text = json.dumps(data).encode()
+    with contextlib.suppress(FileNotFoundError):  # a leftover, which may be another name of somebody's file
+        os.unlink(f"{name}.new", dir_fd=folder)
+    with _file(folder, f"{name}.new", "xb") as file:
+        file.write(text)
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(f"{name}.new", name, src_dir_fd=folder, dst_dir_fd=folder)
+    os.fsync(folder)
+
+
+def _saved(folder, name):
+    """The private record with this name, or None when it is absent or unreadable."""
+    try:
+        with _file(folder, name, "rb") as file:
+            return json.loads(file.read())
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _attempts(folder, id):
+    """The attempts of this id by slot, none when no file is there. Raises Refused on a file that says anything else."""
+    import outcomes
+    name = f"{id}.attempts"
+    try:
+        os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return {}
+    checks = {field: outcomes.ATTEMPT[field] for field in ("repo", "level", "version", "evidence")}
+    checks["simulated"] = checks["evidence"]
+    rows = _saved(folder, name)
+    if not isinstance(rows, dict) or not all(
+            isinstance(row, dict) and row.keys() == checks.keys() and all(checks[field](row[field]) for field in checks)
+            for row in rows.values()):
+        raise Refused(NO_RECORD)
+    return rows
+
+
+@contextlib.contextmanager
+def _confined(temp):
+    """Print nothing, not even through a child, and make temporary files only in temp."""
+    before, errors = tempfile.tempdir, os.dup(2)
+    try:
+        tempfile.tempdir = temp  # set like this, Python tries no other folder and writes no probe
+        with open(os.devnull, "wb") as nothing:
+            os.dup2(nothing.fileno(), 2)
+        with contextlib.redirect_stdout(io.StringIO()):
+            yield
+    finally:
+        with contextlib.suppress(Exception):  # the answer of the attempt must still be stored
+            os.dup2(errors, 2)
+            os.close(errors)
+        tempfile.tempdir = before
+
+
+_ticking = threading.Lock()  # held by the one tick of this process, which changes settings all of it shares
+
+
+def _tick_anew():
+    """A forked child has no tick of its own yet, whatever its parent was doing."""
+    global _ticking
+    _ticking = threading.Lock()
+
+
+os.register_at_fork(after_in_child=_tick_anew)
+
+
+def _nowhere(*_):
+    import cleaner
+    raise cleaner.Refused("there is no destination")
+
+
+def _reader(github):
+    """A GET of its own, with the token open_issue would use."""
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    return lambda path: github("GET", path, token)
+
+
+def _notes(folder):
+    """Open the folder for the notes and the ledger, made when missing. The run writes through it, wherever its path leads.
+
+    Raises unless it is outside every active target and a ledger there is an ordinary file.
+    """
+    import cleaner
+    with contextlib.closing(_load(folder)) as db:
+        targets = {pair["folder"] for pair in _active(db)}
+    if not os.path.lexists(cleaner.RUNS):
+        with _opened(cleaner.ROOT, HANDLE) as root:
+            _outside(root, targets)
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(cleaner.RUNS.name, dir_fd=root)
+    runs = os.open(cleaner.RUNS, HANDLE)
+    try:
+        _outside(runs, targets)
+        with contextlib.suppress(FileNotFoundError):
+            os.close(cleaner.own_ledger(f"{_name(runs)}/ledger.jsonl", os.O_PATH))  # looks at it without opening it to write
+    except BaseException:
+        os.close(runs)
+        raise
+    return runs
+
+
+def _attempt(folder, id, repo, name, slot, destination):
+    """The callback of run_due: run this cleaner once, keep its private records and return its receipt."""
+    import cleaner
+    import delivery
+
+    def blocked(reason):
+        return {"disposition": "blocked", "transmission": "not_sent", "reason": reason}
+
+    try:
+        rows = _attempts(folder, id)
+    except Refused as error:
+        return blocked(str(error))
+    root = Path(repo.folder)
+    try:
+        source = (root / cleaner.RULES).read_text(encoding="utf-8")
+        rules = tomllib.loads(source)
+        rule = None if validate.check_rules(rules) else rules.get("cleaners", {}).get(name)
+    except (OSError, ValueError, RecursionError):
+        rule = None
+    if not (rule and rule["enabled"] and (rule["level"] == "shadow" or rule["level"] == "report"
+                                          and rule.get("outputs", {}).get("issue"))):
+        return blocked("the rules do not allow this cleaner now")
+    hidden = cleaner.never_read_filter(rules["privacy"].get("never_read", []))
+    simulated, (where, github) = destination is not None, destination or ("", _nowhere)
+    file, report, kept = f"{id}.report", None, False
+
+    def begun(entry):
+        rows[slot] = {field: entry[field] for field in ("repo", "level", "version", "evidence")} | {"simulated": simulated}
+        _save(folder, f"{id}.attempts", rows)
+
+    def record(expected):
+        nonlocal report
+        report = {"slot": slot, "destination": where, "expected": expected}
+        try:
+            _save(folder, file, report)
+        except BaseException:  # the save may have got as far as the rename, and nothing will be sent
+            with contextlib.suppress(OSError):
+                os.unlink(file, dir_fd=folder)
+            raise
+
+    def asked(method, *rest):
+        answer = github(method, *rest)
+        if method != "GET" and isinstance(answer, dict):
+            transport.claimed = None  # a reply came, and until the recording has what it names nothing is confirmed
+        return answer
+
+    transport = delivery.recording(asked, record)
+    try:
+        notes = _notes(folder)
+    except (OSError, cleaner.Refused):
+        return blocked("the notes of this tool could land in an enrolled target")
+    try:
+        entry, url = cleaner.run_one(name, root, hidden, rule, source, transport=transport, path=str(repo), begun=begun,
+                                     runs=Path(_name(notes)))
+    except cleaner.Occupied:
+        return blocked("the name of the next note is taken")
+    except Exception:
+        entry, url = {"outcome": "failed", "level": rule["level"]}, None
+    finally:  # also when this process is told to stop
+        if transport.transmission == "attempted":  # first of all, so that no other error comes before the reply is saved
+            try:
+                _save(folder, file, report | {"transmission": transport.transmission, "claimed": transport.claimed})
+                kept = True
+            except Exception:
+                # A report without its reply must not look like one whose process died before any reply came.
+                whole = False
+                with contextlib.suppress(Exception):
+                    whole = "claimed" in _saved(folder, file)
+                if not whole:
+                    with contextlib.suppress(Exception):
+                        os.unlink(file, dir_fd=folder)
+        with contextlib.suppress(Exception):
+            os.close(notes)
+    receipt = delivery.settle(entry, transport.transmission, url, simulated=simulated, read=transport.read,
+                              label=rule.get("issue_label"))
+    if receipt["disposition"] == "uncertain" and kept:
+        receipt = delivery.reconcile(report["expected"], _reader(github), claimed=transport.claimed,
+                                     transmission=transport.transmission, simulated=simulated)
+    return receipt | {"reason": REASONS[receipt["disposition"]]}
+
+
+def tick(state, id, clock, destination=None):
+    """Run the cleaner of this id if its slot is due now, and return what run_due returns, with `simulated`.
+
+    destination is (name, github): a text and a function with the signature of cleaner.github. Without one every request
+    is refused, so a finding at report ends blocked. Refused while this process is in another tick.
+    """
+    simulated, alone = destination is not None, _ticking
+
+    def callback(pair, slot):
+        with _confined(_name(folder)):
+            return _attempt(folder, id, *pair, slot, destination)
+
+    if not alone.acquire(blocking=False):
+        raise Refused("this process is already in a tick")
+    try:
+        with _state(state) as folder:
+            done = run_due(_name(folder), id, clock, callback, SIMULATED if simulated else "")
+        return done and done | {"simulated": simulated}
+    finally:
+        alone.release()
+
+
+def _shown(folder, id, clock):
+    """What status says of this id."""
+    for pair in status(_name(folder), clock):
+        if pair["id"] == id:
+            return pair
+    raise Refused(f"{id!r} is not enrolled")
+
+
+def reconcile(state, id, clock, destination):
+    """Look at the destination for the saved report of the held slot and, once it is confirmed, resolve it as created.
+
+    Returns {slot, state, url, reason, simulated}. Anything but created leaves the slot held. It only reads the destination
+    and writes no private record. After an interrupted attempt nobody knows who opened the issue it confirms.
+    """
+    import delivery
+    where, github = destination
+    with _state(state) as folder:
+        held = next((row for row in _shown(folder, id, clock)["slots"] if row["hold"]), None)
+        if not held:
+            raise Refused(f"{id} holds nothing")
+        slot = held["slot"]
+        if held["state"] == "running":
+            raise Refused(f"the attempt of {slot} is still running")
+        # That attempt ended and no other starts while the slot is held, so this file is final.
+        report = _saved(folder, f"{id}.report")
+        if not isinstance(report, dict) or report.get("slot") != slot:
+            raise Refused(NO_REPORT)
+        if report.get("destination") != where:
+            raise Refused("the report of this slot was for another destination")
+        if "transmission" not in report:
+            if held["state"] != "interrupted":
+                raise Refused("the reply to this report could not be kept, so only a person can settle the slot")
+            report |= {"transmission": "unknown", "claimed": {}}
+        receipt = delivery.reconcile(report.get("expected"), _reader(github), claimed=report.get("claimed"),
+                                     transmission=report["transmission"], simulated=True)
+        created = receipt["disposition"] == "created"
+        if created:
+            resolve(_name(folder), id, slot, "created", SIMULATED + receipt["url"])
+        disposition = "created" if created else "uncertain"
+        return {"slot": slot, "state": disposition, "url": receipt["url"], "reason": SIMULATED + REASONS[disposition],
+                "simulated": True}
+
+
+def value(state, id, clock, repo, records):
+    """What this id's cleaner was worth in repo, named as in the ledger. Writes nothing.
+
+    records is a dict with exactly the lists observations, judgments and minutes, as outcomes.summarize takes them.
+    """
+    import outcomes
+    if not isinstance(records, dict) or records.keys() != {"observations", "judgments", "minutes"}:
+        raise Refused("the records need exactly observations, judgments and minutes")
+    with _state(state) as folder:
+        pair = _shown(folder, id, clock)  # before the attempts, so one that starts later is left out
+        rows = _attempts(folder, id)
+    slots = {row["slot"]: row for row in pair["slots"] if row["state"] != "due"}
+
+    def disposition(slot, level):
+        known = slots[slot]["resolution"] or slots[slot]["state"]
+        # A shadow attempt sends nothing, so no report can be its own, whatever a person resolved.
+        return "uncertain" if slots[slot]["hold"] or level == "shadow" and known in ("created", "reused") else known
+
+    tried = [{"cleaner": pair["cleaner"], "id": f"{id} {slot}", "disposition": disposition(slot, row["level"]),
+              **{field: row[field] for field in ("repo", "level", "version", "evidence")}}
+             for slot, row in rows.items() if slot in slots]
+    without = Counter(row["state"] for slot, row in slots.items() if slot not in rows)
+    return {"cleaner": pair["cleaner"], "repo": repo,
+            "summary": outcomes.summarize(pair["cleaner"], repo, **records, attempts=tried),
+            "simulated": any(rows[slot]["simulated"] for slot in slots if slot in rows and rows[slot]["repo"] == repo),
+            "other_repositories": sum(row["repo"] != repo for row in tried), "without_attempt": dict(without)}
+
+
+def main(argv):
+    try:
+        match argv[1:]:
+            case ["enroll", state, repo, name, schedule]:
+                print(enroll(state, repo, name, schedule, _utc))
+            case ["tick", state, id]:
+                done = tick(state, id, _utc)
+                print(f"{done['slot']} {done['state']}: {done['reason']}" if done else "nothing was due")
+                return 1 if done and done["state"] in ("blocked", "failed", "uncertain", "missed") else 0
+            case ["status", state]:
+                print(json.dumps(status(state, _utc), indent=2))
+            case ["value", state, id, repo, records]:
+                print(json.dumps(value(state, id, _utc, repo, json.loads(Path(records).read_text(encoding="utf-8"))), indent=2))
+            case ["pause", state, id]:
+                pause(state, id)
+            case ["resume", state, id]:
+                resume(state, id)
+            case ["retire", state, id]:
+                retire(state, id, _utc)
+            case ["resolve", state, id, slot, disposition, evidence]:
+                if disposition not in ("failed", "blocked"):
+                    raise Refused("this command only acknowledges a slot as failed or blocked")
+                resolve(state, id, slot, disposition, evidence)
+            case _:
+                print(USAGE, file=sys.stderr)
+                return 2
+        return 0
+    except Refused as error:
+        print(error, file=sys.stderr)
+    except Exception as error:  # its text could name a file, a finding or an address
+        print(f"{type(error).__name__}; read `status` before you go on", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
