@@ -253,6 +253,8 @@ def fork_during(state, id, moment, ending, ready, leave, log):
             ready.set()
             leave.wait(30)
         elif ending == "stays":
+            if moment == "a signal in the child":
+                os._exit(1)  # its own child is the one that stays
             log.with_suffix(".child").write_text(str(os.getpid()))
             ready.set()
             leave.wait(30)
@@ -276,6 +278,10 @@ def fork_during(state, id, moment, ending, ready, leave, log):
             thread.start()
             thread.join(0.5)  # opening and closing keep a fork waiting, so it comes right after them
             opened["thread"] = thread
+        elif moment.startswith("a signal"):  # its handler forks in this same thread, which nothing keeps waiting
+            signal.signal(signal.SIGUSR1, lambda *_: fork())
+            signal.raise_signal(signal.SIGUSR1)
+            opened["signal"] = ending in ("stays", "nobody")  # then the owner dies later, with the lock
         else:
             fork()
             if ending in ("stays", "nobody"):
@@ -293,16 +299,39 @@ def fork_during(state, id, moment, ending, ready, leave, log):
         if str(path).endswith(".lock"):
             opened["lock"] = handle
             happen("opening")
+            happen("a signal opening the lock")
+        elif str(path) == str(state):
+            happen("a signal opening the state")
         return handle
 
     def closing(handle):
         if handle == opened.get("lock"):
             happen("closing")
+            happen("a signal closing the lock")
         real_close(handle)
+        if moment.startswith("a signal opening") and forked and os.getpid() == main and "taken" not in opened:
+            opened["taken"] = real_open(os.devnull, os.O_RDONLY)  # so the next try gets another number
+        if moment == "a signal in the child" and ending == "stays" and os.getpid() != main and len(forked) == 1 \
+                and handle in routine._ours:  # the first copy it gives up; other hooks close files of their own
+            forked.append(1)
+            signal.signal(signal.SIGUSR1, lambda *_: fork_again())
+            signal.raise_signal(signal.SIGUSR1)
+
+    def fork_again():
+        if os.fork():
+            os._exit(0)
+        log.with_suffix(".child").write_text(str(os.getpid()))
+        ready.set()
+        leave.wait(30)
+        os._exit(0)
 
     def clock():
         clocks.append(1)
         happen("first clock" if len(clocks) == 1 else "last clock")
+        if len(clocks) == 2:
+            happen("a signal in the child")
+        if moment in ("a signal opening the state", "a signal in the child") and opened.get("signal"):
+            die_with_the_child()
         return at(28)()
 
     def callback(pair, when):
@@ -310,16 +339,20 @@ def fork_during(state, id, moment, ending, ready, leave, log):
             file.write(f"{when}\n")
         happen("callback")
         happen("callback of a thread")
-        if "thread" in opened:
+        if "thread" in opened or opened.get("signal"):
             die_with_the_child()
         return "noop"
 
     def flock(handle, how):
+        if how == fcntl.LOCK_UN and handle == opened.get("lock"):
+            happen("a signal unlocking the lock")
+            if moment == "a signal unlocking the lock" and opened.get("signal"):
+                die_with_the_child()
         real_flock(handle, how)
         if how == fcntl.LOCK_SH | fcntl.LOCK_NB and opened.get("lock") in (handle, getattr(handle, "fileno", int)()):
             happen("looking at an owner")
 
-    real_flock = fcntl.flock
+    real_flock, descriptors = fcntl.flock, os.listdir("/proc/self/fd")
     with mock.patch.multiple(os, open=opening, close=closing), mock.patch.object(fcntl, "flock", flock):
         if moment == "enrolling":
             clocks.append(1)
@@ -332,6 +365,10 @@ def fork_during(state, id, moment, ending, ready, leave, log):
             routine.run_due(state, id, clock, callback)
     if ending in ("stays", "nobody"):
         die_with_the_child()
+    if "taken" in opened:
+        os.close(opened["taken"])
+    if (os.listdir("/proc/self/fd"), routine._ours) != (descriptors, set()):
+        raise AssertionError("the call left a descriptor open or noted")
 
 
 class Base(unittest.TestCase):
@@ -535,7 +572,9 @@ class Forked(Base):
         for moment, state in (("first clock", "due"), ("last clock", "interrupted"), ("callback", "interrupted"),
                               ("callback of a thread", "interrupted"), ("opening", "interrupted"), ("closing", "noop"),
                               ("enrolling", "due"), ("retiring", "due"), ("status", "due"),
-                              ("looking at an owner", "interrupted")):
+                              ("looking at an owner", "interrupted"), ("a signal opening the state", "due"),
+                              ("a signal opening the lock", "interrupted"), ("a signal closing the lock", "noop"),
+                              ("a signal unlocking the lock", "noop"), ("a signal in the child", "interrupted")):
             for ending in ("nobody", "stays"):  # the control has no child when the owner is dead
                 with self.subTest(moment, ending=ending):
                     owner, ready, leave, log = self.fork(moment, ending)
@@ -554,7 +593,8 @@ class Forked(Base):
 
     def test_a_forked_child_releases_no_lock_of_a_live_owner_and_cannot_go_on_with_its_call(self):
         for moment, locks in (("first clock", ["."]), ("last clock", [".", "owner"]), ("callback", ["owner"]),
-                              ("enrolling", ["."]), ("retiring", ["."]), ("status", ["."])):
+                              ("enrolling", ["."]), ("retiring", ["."]), ("status", ["."]),
+                              ("a signal opening the state", []), ("a signal opening the lock", ["."])):
             for ending in ("leaves", "unwinds", "goes on"):  # the first is the control
                 with self.subTest(moment, ending=ending):
                     owner, ready, leave, log = self.fork(moment, ending)
@@ -563,7 +603,7 @@ class Forked(Base):
                     leave.set()
                     owner.join(30)
                     self.assertEqual((owner.exitcode, self.locked()), (0, []))
-                    if moment in ("first clock", "last clock", "callback"):
+                    if moment not in ("enrolling", "retiring", "status"):
                         self.assertEqual(log.read_text(encoding="utf-8"), f"{slot(28)}\n")
                         self.assertEqual(self.states(at(28))[slot(28)], "noop")
 
@@ -586,6 +626,34 @@ class Forked(Base):
         os.close(write)
         with open(read, "rb") as answer:
             self.assertEqual(answer.read().decode(), repr(("one", "running")))
+
+    def test_a_child_of_a_forked_child_keeps_the_files_its_parent_opened_on_the_old_numbers(self):
+        name, seen = self.folder / "name", self.folder / "seen"
+        name.write_text("one")
+        self.enroll()
+
+        def read(files):
+            with contextlib.suppress(OSError):
+                return [os.pread(file, 9, 0) for file in files]
+
+        def callback(pair, when):
+            child, numbers = os.fork(), set(routine._ours)
+            if not child:
+                with contextlib.suppress(BaseException):
+                    os.closerange(3, 64)  # as a daemon does
+                    files = [os.open(name, os.O_RDONLY) for _ in range(40)]
+                    control = read(files) == [b"one"] * 40
+                    if not os.fork():
+                        seen.write_text(repr((control, read(files) == [b"one"] * 40)))
+                        os._exit(0)
+                    os.wait()
+                os._exit(0)
+            os.waitpid(child, 0)
+            self.assertTrue(numbers and numbers <= set(range(3, 43)), numbers)  # so the files took them
+            return "noop"
+
+        self.assertEqual(routine.run_due(self.state, self.id(), at(28), callback)["state"], "noop")
+        self.assertEqual(seen.read_text(), "(True, True)")
 
 
 class Missed(Base):

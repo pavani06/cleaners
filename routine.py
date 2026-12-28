@@ -99,13 +99,21 @@ class Target(str):
 
 _guard = threading.RLock()  # no fork in another thread between opening or closing a descriptor and noting it
 _ours = set()  # every open descriptor that may carry a lock
+_forks = 0  # how many this process began; a signal handler can fork inside _guard, in the thread that has it
+
+
+def _before_fork():
+    global _forks
+    _guard.acquire()
+    _forks += 1
 
 
 def _give_up():
     """In a forked child, close the copies of the descriptors with locks. Unlocking would unlock the parent's."""
     try:
         for handle in _ours:
-            os.close(handle)
+            with contextlib.suppress(OSError):  # closed already, when a child forks again while it is in here
+                os.close(handle)
         if _ours:
             # The call that was copied still knows the numbers. On each one now, every use fails, unlocking included.
             nothing = os.open(os.devnull, os.O_PATH)
@@ -118,18 +126,28 @@ def _give_up():
         _guard.release()
 
 
-os.register_at_fork(before=_guard.acquire, after_in_parent=_guard.release, after_in_child=_give_up)
+os.register_at_fork(before=_before_fork, after_in_parent=_guard.release, after_in_child=_give_up)
 
 
 @contextlib.contextmanager
 def _opened(path, flags, inside=None):
     with _guard:
-        handle = os.open(path, flags, 0o600, dir_fd=inside)
-        _ours.add(handle)
+        while True:
+            forks = _forks
+            handle = os.open(path, flags, 0o600, dir_fd=inside)
+            _ours.add(handle)
+            if forks == _forks:
+                break
+            # A child may have a copy it does not know of, so nothing is ever locked through this one.
+            _ours.discard(handle)
+            os.close(handle)
     try:
         yield handle
     finally:
         with _guard:
+            # Unlocked while it is still noted, so a child forked from here on copies no lock. An O_PATH one refuses.
+            with contextlib.suppress(OSError):
+                fcntl.flock(handle, fcntl.LOCK_UN)
             _ours.discard(handle)
             os.close(handle)
 
