@@ -32,8 +32,11 @@ One attempt end to end, over the calls above:
   and `simulated`. With a destination that is True, and every reason it stores begins with "simulated: ", as do those of
   reconcile and the evidence it gives. What a person gives resolve stays as given.
 - One tick at a time in a process: a second one, in another thread or inside the first, is Refused and uses no slot.
+- A stop during a tick, by Ctrl+C or a signal, ends that process: start later scheduled work in a new one. To catch the stop
+  and go on in the same process is not supported.
 - The notes and the ledger line go to `runs` beside the tool, or where that leads. When this could be in an enrolled target,
-  or the ledger file is a link, the slot ends blocked with not_sent and nothing is written there.
+  or the ledger is not an ordinary file with one name, the slot ends blocked with not_sent and nothing is written there. So
+  it does when something already has the name of the new note, and that is left as it was.
 - A held slot whose report may exist: reconcile(state, id, clock, destination) reads the destination, never sends, and
   resolves the slot as created only when the destination shows that one report. Until then the slot stays held, and a
   person can look there and call resolve. After an interrupted attempt, created means the destination has exactly one open
@@ -42,11 +45,13 @@ One attempt end to end, over the calls above:
   records. A held slot counts as uncertain, and so does an attempt at shadow that somebody resolved as created or reused.
 - Two private files per id stay in the state folder: <id>.attempts, a row for each attempt that got far enough to be
   counted, and <id>.report, the last report about to be sent and what the reply to it said. Only a running tick writes them.
-- Two accepted limits, where that created can be wrong. A process stopped or killed after the destination answered and
-  before the reply is in <id>.report loses that reply, also when <id>.report.new has a copy, so one that named another
-  issue no longer counts. And when the disk refuses the save of a report after its rename, then its removal and then the
-  answer of the attempt, all three, nothing was sent, but an identical issue of somebody else is taken for it. The same
-  three failures at the save of a reply lose that reply too.
+- Three accepted limits, where that created can be wrong:
+  - The process is stopped or killed after the destination answered and before the reply is in <id>.report. That reply is
+    lost, also when <id>.report.new has a copy, so one that named another issue no longer counts.
+  - The save of the report fails after its rename, then the removal of the saved report fails, then the answer of the
+    attempt cannot be stored. Nothing was sent, but an identical issue of somebody else is taken for it.
+  - The report was sent, the save of its reply fails, then the removal of the saved report fails, then the answer of the
+    attempt cannot be stored. That reply is lost, also when <id>.report.new has a copy.
 - During a tick this process has its temporary files in the state folder and prints nothing. A killed one can leave a tmp*
   folder there, which nothing reads.
 
@@ -64,7 +69,6 @@ import os
 import re
 import secrets
 import sqlite3
-import stat
 import sys
 import tempfile
 import threading
@@ -680,7 +684,9 @@ def _utc():
 def _save(folder, name, data):
     """Replace one private record. A death leaves the old file or the new one, whole."""
     text = json.dumps(data).encode()
-    with _file(folder, f"{name}.new", "wb") as file:
+    with contextlib.suppress(FileNotFoundError):  # a leftover, which may be another name of somebody's file
+        os.unlink(f"{name}.new", dir_fd=folder)
+    with _file(folder, f"{name}.new", "xb") as file:
         file.write(text)
         file.flush()
         os.fsync(file.fileno())
@@ -754,16 +760,28 @@ def _reader(github):
     return lambda path: github("GET", path, token)
 
 
-def _check_notes(folder):
-    """Raise an OSError unless what cleaner.run_one writes stays out of every active target, wherever its folder leads."""
+def _notes(folder):
+    """Open the folder for the notes and the ledger, made when missing. The run writes through it, wherever its path leads.
+
+    Raises unless it is outside every active target and a ledger there is an ordinary file.
+    """
     import cleaner
-    runs = cleaner.RUNS if os.path.lexists(cleaner.RUNS) else cleaner.ROOT  # run_one makes a missing one there
-    with contextlib.closing(_load(folder)) as db, _opened(runs, HANDLE) as reached:
-        _outside(reached, {pair["folder"] for pair in _active(db)})
+    with contextlib.closing(_load(folder)) as db:
+        targets = {pair["folder"] for pair in _active(db)}
+    if not os.path.lexists(cleaner.RUNS):
+        with _opened(cleaner.ROOT, HANDLE) as root:
+            _outside(root, targets)
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(cleaner.RUNS.name, dir_fd=root)
+    runs = os.open(cleaner.RUNS, HANDLE)
+    try:
+        _outside(runs, targets)
         with contextlib.suppress(FileNotFoundError):
-            ledger = os.stat("ledger.jsonl", dir_fd=reached, follow_symlinks=False)
-            if stat.S_ISLNK(ledger.st_mode) or stat.S_ISREG(ledger.st_mode) and ledger.st_nlink > 1:
-                raise Refused("the ledger file is a link")
+            os.close(cleaner.own_ledger(f"{_name(runs)}/ledger.jsonl", os.O_PATH))  # looks at it without opening it to write
+    except BaseException:
+        os.close(runs)
+        raise
+    return runs
 
 
 def _attempt(folder, id, repo, name, slot, destination):
@@ -774,10 +792,6 @@ def _attempt(folder, id, repo, name, slot, destination):
     def blocked(reason):
         return {"disposition": "blocked", "transmission": "not_sent", "reason": reason}
 
-    try:
-        _check_notes(folder)
-    except OSError:
-        return blocked("the notes of this tool could land in an enrolled target")
     try:
         rows = _attempts(folder, id)
     except Refused as error:
@@ -812,10 +826,18 @@ def _attempt(folder, id, repo, name, slot, destination):
 
     transport = delivery.recording(github, record)
     try:
-        entry, url = cleaner.run_one(name, root, hidden, rule, source, transport=transport, path=str(repo), begun=begun)
+        notes = _notes(folder)
+    except (OSError, cleaner.Refused):
+        return blocked("the notes of this tool could land in an enrolled target")
+    try:
+        entry, url = cleaner.run_one(name, root, hidden, rule, source, transport=transport, path=str(repo), begun=begun,
+                                     runs=Path(_name(notes)))
+    except cleaner.Occupied:
+        return blocked("the name of the next note is taken")
     except Exception:
         entry, url = {"outcome": "failed", "level": rule["level"]}, None
     finally:  # also when this process is told to stop
+        os.close(notes)
         if transport.transmission == "attempted":
             reply = report | {"transmission": transport.transmission, "claimed": transport.claimed}
             try:

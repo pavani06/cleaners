@@ -110,7 +110,9 @@ python3 routine.py tick ../routine-state <id>
 python3 routine.py status ../routine-state
 ```
 
-O `tick` só roda o cleaner no minuto marcado. Em outra hora, diz que não havia nada a fazer. Ele mostra o horário, como terminou e um motivo fixo. Os achados vão para `runs/`, como em uma rodada manual. Um minuto que passou sem `tick` aparece no `status` como `missed` e nunca é refeito. Uma tentativa interrompida, ou cujo relatório pode existir sem prova, segura o id: os horários seguintes terminam como `blocked` até alguém resolver.
+O `tick` só roda o cleaner no minuto marcado. Em outra hora, diz que não havia nada a fazer. Ele mostra o horário, como terminou e um motivo fixo. Os achados vão para `runs/`, como em uma rodada manual. Quando algo ali já tem o nome da nova nota, ou o registro não é um arquivo comum, o horário termina como `blocked`, nada é enviado e o que estava lá fica como estava. Um minuto que passou sem `tick` aparece no `status` como `missed` e nunca é refeito. Uma tentativa interrompida, ou cujo relatório pode existir sem prova, segura o id: os horários seguintes terminam como `blocked` até alguém resolver.
+
+Parar o `tick`, com Ctrl+C ou um sinal, encerra aquele processo. O próximo trabalho agendado começa em um novo, a partir do que foi salvo.
 
 No ensaio, onde há um destino de mentira, toda resposta e todo motivo guardado dizem `simulated`.
 
@@ -137,7 +139,13 @@ python3 routine.py resolve ../routine-state <id> 2026-12-28T18:00:00+00:00 faile
 python3 routine.py retire ../routine-state <id>
 ```
 
-O que isto não promete: que algo rode sozinho, que um relatório chegue ao GitHub ou que haja tempo poupado, porque nenhuma rodada real mostrou isso. Depois de uma tentativa interrompida, `created` quer dizer que o destino tem exatamente uma issue aberta com o texto deste relatório. Não se sabe quem a abriu, então olhe o destino antes de confiar. Ele pode estar errado em dois casos raros. Se o processo parou depois que o destino respondeu e antes de guardar a resposta, ela se perde, mesmo que citasse outra issue. Se o disco recusou três gravações seguidas, essa resposta também pode se perder, ou nada foi enviado e uma issue idêntica de outra pessoa é tomada por este relatório. Duas cópias de um repositório, cada uma com seu id, podem relatar o mesmo achado duas vezes. Uma rodada morta à força pode deixar uma pasta `tmp` na pasta de estado. Apague quando nada estiver rodando. Depois de um erro, leia o `status` antes de tentar de novo.
+O que isto não promete: que algo rode sozinho, que um relatório chegue ao GitHub ou que haja tempo poupado, porque nenhuma rodada real mostrou isso. Depois de uma tentativa interrompida, `created` quer dizer que o destino tem exatamente uma issue aberta com o texto deste relatório. Não se sabe quem a abriu, então olhe o destino antes de confiar. Ele pode estar errado em três casos raros:
+
+- O processo parou depois que o destino respondeu e antes de salvar essa resposta. Ela se perde, mesmo que citasse outra issue.
+- O salvamento do relatório falhou depois da troca de nome do arquivo, depois falhou a remoção do relatório salvo e depois a resposta da própria rotina não pôde ser guardada. Nada foi enviado, e uma issue idêntica de outra pessoa é tomada por este relatório.
+- O relatório foi enviado, o salvamento da resposta do destino falhou, depois falhou a remoção do relatório salvo e depois a resposta da própria rotina não pôde ser guardada. A resposta do destino se perde, mesmo que citasse outra issue.
+
+Duas cópias de um repositório, cada uma com seu id, podem relatar o mesmo achado duas vezes. Uma rodada morta à força pode deixar uma pasta `tmp` na pasta de estado. Apague quando nada estiver rodando. Depois de um erro, leia o `status` antes de tentar de novo.
 
 ## Criar o seu cleaner
 

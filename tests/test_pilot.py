@@ -36,6 +36,10 @@ TITLE = "Cleaner docs-refs: findings"
 BODY = f"The cleaner `docs-refs` found 1:\n\n    {FINDING}"
 NO_REPORT = "no saved report for this slot; look at the destination before you acknowledge it"
 
+# Where a stop hits `routine.py tick`: the first line of routine.py with this text, and how many lines further.
+STOPS = {"lock taken": ("if not alone.acquire(", 2), "redirecting": ("os.dup2(nothing.fileno(), 2)", 0),
+         "restoring": ("os.dup2(errors, 2)", 0), "releasing": ("alone.release()", 0)}
+
 # A second cleaner, whose detector can also break, or tell all that it was given.
 CARD = 'problem = "x"\n[cases.a]\nexpected = ["a.md: bad"]\nfiles = {"a.md" = "bad"}\n' \
        '[cases.b]\nexpected = []\nfiles = {"a.md" = "fine"}\n'
@@ -123,6 +127,21 @@ class Destination:
         return {"name": rest[1], "archived_at": None}
 
 
+def before_line(point, call):
+    """Call this when the process is about to run that line of routine.py."""
+    text, further = STOPS[point]
+    lines = pathlib.Path(routine.__file__).read_text(encoding="utf-8").splitlines()
+    line = next(number for number, code in enumerate(lines, 1) if text in code) + further
+
+    def trace(frame, event, _):
+        if frame.f_code.co_filename != routine.__file__:
+            return None
+        if event == "line" and frame.f_lineno == line:
+            call()
+        return trace
+    sys.settrace(trace)
+
+
 def child(spec):
     """One call in a process of its own, which knows only what is on disk."""
     socket.socket.connect = lambda *_: os._exit(99)
@@ -138,6 +157,9 @@ def child(spec):
     if spec["op"] == "main":
         real = routine.tick
         routine._utc, routine.tick = clock, lambda state, id, now: real(state, id, now, where)
+        if spec["point"] in STOPS:
+            signal.signal(signal.SIGINT, signal.default_int_handler)  # a shell's background job starts with it ignored
+            before_line(spec["point"], hub.hold)
         return routine.main(["routine.py", *spec["argv"]])
     try:
         result = getattr(routine, spec["op"])(spec["state"], spec["id"], clock, where)
@@ -155,6 +177,28 @@ def tree(root):
         found[str(path.relative_to(root))] = (info.st_mode, info.st_mtime_ns, None if path.is_dir() and not path.is_symlink()
                                               else os.readlink(path) if path.is_symlink() else path.read_bytes())
     return found
+
+
+_opens = None  # while a list, every open that could write goes in it; an audit hook cannot be removed
+
+
+def _audit(event, args):
+    if _opens is not None and event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+        _opens.append((os.fsdecode(args[0]) if not isinstance(args[0], int) else "", args[2]))
+
+
+sys.addaudithook(_audit)
+
+
+@contextlib.contextmanager
+def opens():
+    """Every (path, flags) that this process opens or tries to open in a way that could write."""
+    global _opens
+    _opens = seen = []
+    try:
+        yield seen
+    finally:
+        _opens = None
 
 
 @contextlib.contextmanager
@@ -662,6 +706,161 @@ class D02(Base):
             self.assertEqual(cleaner.main(["cleaner.py", "run", str(self.repo)]), 0)
         self.assertTrue((other / "notes/ledger.jsonl").exists())
 
+    # What was there before never decides where a scheduled write lands
+
+    def kinds(self, file, other):
+        """(name, how to occupy a path) for each kind of entry, the first ones leading into a target."""
+        def fifo(path):
+            os.mkfifo(path)
+            self.addCleanup(os.close, os.open(path, os.O_RDWR))  # so that a writer would not wait
+        return (("a symbolic link into a target", lambda path: path.symlink_to(file)),
+                ("a hard link of a target's file", lambda path: os.link(file, path)),
+                ("a dangling link into a target", lambda path: path.symlink_to(other / "absent")),
+                ("a folder", lambda path: path.mkdir()),
+                ("a pipe", fifo))
+
+    def test_d02_an_occupied_note_name_is_refused_and_never_opened_to_write(self):
+        self.commit(self.repo, {"README.md": BROKEN})
+        other = self.target("other", "team/other")
+        id, _ = self.enroll(), self.enroll(other)
+        runs = self.tool / "runs"
+        when = datetime.fromisoformat("2026-12-01T18:00:30.123456+00:00")
+        note = runs / f"{when.astimezone():%Y%m%dT%H%M%S%f}-team-one-docs-refs.txt"
+        runs.mkdir()
+        (runs / "ledger.jsonl").write_text('{"outcome": "earlier"}\n', encoding="utf-8")
+        clock = self.enterContext(mock.patch.object(cleaner, "datetime", wraps=datetime))
+        clock.now.return_value = when
+        for day, (kind, occupy) in enumerate((*self.kinds(other / "README.md", other),
+                                              ("an ordinary file", lambda path: path.write_text("mine", encoding="utf-8"))), 1):
+            with self.subTest(kind):
+                occupy(note)
+                before, entry, listed = tree(other), note.lstat(), sorted(runs.iterdir())
+                handles = len(os.listdir("/proc/self/fd"))
+                with opens() as seen:
+                    got = self.tick(id, day)
+                self.assertEqual((got["state"], got["reason"]), ("blocked", "simulated: the name of the next note is taken"))
+                self.assertEqual(self.ended(id, day), ("blocked", False, "not_sent", None))
+                tried = [flags for path, flags in seen if os.path.basename(path) == note.name]
+                self.assertTrue(tried)
+                self.assertTrue(all(flags & os.O_EXCL for flags in tried), "opened a name that was taken")
+                self.assertEqual((tree(other), self.hub.count()), (before, 0))
+                self.assertEqual([line["outcome"] for line in self.ledger()], ["earlier"])
+                self.assertEqual((sorted(runs.iterdir()), len(os.listdir("/proc/self/fd"))), (listed, handles))
+                self.assertEqual((note.lstat().st_ino, note.lstat().st_mtime_ns), (entry.st_ino, entry.st_mtime_ns))
+            note.rmdir() if note.is_dir() else note.unlink()
+        self.assertEqual(self.history(id, day), [({}, {"blocked": day})])
+        # Control: the name is free
+        self.assertEqual((self.tick(id, day + 1)["state"], self.hub.count("POST")), ("created", 1))
+        self.assertEqual(note.read_text(encoding="utf-8"), FINDING + "\n")
+        self.assertEqual([line["outcome"] for line in self.ledger()], ["earlier", "reported"])
+        # A manual run writes through a link of that name, as before.
+        self.commit(self.repo, {".cleaners.toml": self.rules("shadow")})
+        note.unlink()
+        note.symlink_to(self.folder / "elsewhere")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cleaner.main(["cleaner.py", "run", str(self.repo)]), 0)
+        self.assertEqual((self.folder / "elsewhere").read_text(encoding="utf-8"), FINDING + "\n")
+
+    def test_d02_a_ledger_that_is_no_ordinary_file_runs_nothing(self):
+        self.commit(self.repo, {"README.md": BROKEN})
+        other = self.target("other", "team/other")
+        id, _ = self.enroll(), self.enroll(other)
+        runs = self.tool / "runs"
+        runs.mkdir()
+        for day, (kind, occupy) in enumerate(self.kinds(other / "README.md", other), 1):
+            with self.subTest(kind):
+                before = tree(other)
+                occupy(runs / "ledger.jsonl")
+                with opens() as seen:
+                    self.assertEqual(self.tick(id, day)["state"], "blocked")
+                self.assertEqual(self.ended(id, day), ("blocked", False, "not_sent", None))
+                self.assertEqual([path for path, _ in seen if path.endswith("ledger.jsonl")], [])
+                self.assertEqual((tree(other), self.hub.count(), len(list(runs.iterdir()))), (before, 0, 1))
+            (runs / "ledger.jsonl").rmdir() if (runs / "ledger.jsonl").is_dir() else (runs / "ledger.jsonl").unlink()
+        for number in (1, 2):  # control: a new ledger, then a line added to it
+            self.assertIn(self.tick(id, day + number)["state"], ("created", "reused"))
+            self.assertEqual(len(self.ledger()), number)
+
+    def test_d02_what_is_swapped_during_the_run_gets_nothing(self):
+        self.commit(self.repo, {"README.md": BROKEN})
+        other = self.target("other", "team/other")
+        self.commit(other, {"notes/keep.md": "x"})
+        id, _ = self.enroll(), self.enroll(other)
+        runs, kept, real = self.tool / "runs", self.tool / "kept", cleaner.detect
+        ledger = runs / "ledger.jsonl"
+
+        def folder():
+            runs.rename(kept)
+            runs.symlink_to(other / "notes")
+
+        def swapped(occupy):
+            def swap():
+                ledger.unlink()
+                occupy(ledger)
+            return swap
+
+        def waited(*_):
+            waits.append(1)
+            raise OSError("it waits for a reader")
+
+        waits = []
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, waited))
+        kinds = (*self.kinds(other / "README.md", other), ("a pipe nobody reads", os.mkfifo))
+        for day, (kind, swap, lines) in enumerate((("nothing", lambda: None, 2), ("the folder", folder, 2),
+                                                   *((kind, swapped(occupy), 0) for kind, occupy in kinds)), 1):
+            with self.subTest(kind):
+                runs.mkdir()
+                ledger.write_text('{"outcome": "earlier"}\n', encoding="utf-8")
+                self.hub.change(issues={}, requests=[])
+                left, before = [swap], tree(other)
+
+                def detect(*args):
+                    if left:
+                        left.pop()()
+                    return real(*args)
+
+                signal.alarm(20)
+                with mock.patch.object(cleaner, "detect", detect):
+                    self.assertEqual(self.tick(id, day)["state"], "created")  # it was sent once and confirmed
+                signal.alarm(0)
+                self.assertEqual(waits, [])
+                self.assertEqual((tree(other), self.hub.count("POST")), (before, 1))
+                own = kept if kept.exists() else runs
+                self.assertEqual([file.read_text(encoding="utf-8") for file in own.glob("*.txt")], [FINDING + "\n"])
+                if lines:
+                    self.assertEqual(len((own / "ledger.jsonl").read_text(encoding="utf-8").splitlines()), lines)
+            runs.unlink() if runs.is_symlink() else shutil.rmtree(runs)
+            shutil.rmtree(kept, ignore_errors=True)
+
+    def test_d02_a_leftover_of_a_private_file_is_never_written_through(self):
+        other = self.target("other", "team/other")
+        self.enroll(other)
+        for number, kind in enumerate(("attempts", "report")):
+            for more, (what, occupy) in enumerate((*self.kinds(other / "README.md", other)[:3],
+                                                   ("an ordinary file", lambda path: path.write_text("{", encoding="utf-8")))):
+                with self.subTest(kind, leftover=what):
+                    slug = f"team/left{number}{more}"
+                    id, before = self.enroll(self.target(f"left{number}{more}", slug, BROKEN)), tree(other)
+                    file = self.state / f"{id}.{kind}"
+                    occupy(self.state / f"{file.name}.new")
+                    self.assertEqual((self.tick(id, 1)["state"], len(self.hub.read()["issues"].get(slug, []))), ("created", 1))
+                    self.assertEqual(tree(other), before)
+                    self.assertEqual((file.stat().st_nlink, list(self.state.glob(f"{id}*.new"))), (1, []))
+                    self.assertIn(slot(1), self.attempts(id))
+        # It comes back right after it was removed
+        id, before, real = self.enroll(self.target("again", "team/again", BROKEN)), tree(other), os.unlink
+
+        def unlink(path, **more):
+            with contextlib.suppress(FileNotFoundError):
+                real(path, **more)
+            if path == f"{id}.report.new":
+                os.link(other / "README.md", self.state / path)
+
+        with mock.patch.object(os, "unlink", unlink):
+            self.assertEqual(self.tick(id, 1)["state"], "blocked")
+        self.assertEqual((tree(other), self.ended(id)), (before, ("blocked", False, "not_sent", None)))
+        self.assertNotIn("team/again", self.hub.read()["issues"])
+
     # One tick at a time in a process
 
     def process(self):
@@ -972,6 +1171,49 @@ class D03(Base):
                 self.assertEqual(self.command("resolve", self.state, id, slot(1), "failed", "no report there")[0], 0)
                 self.assertEqual(self.history(id, 2, repo=repo_name), [({}, {"failed": 1})] if rows else [])
                 self.assertEqual(self.apart("tick", id, 3)["state"], "created")
+
+    def test_d03_a_stop_ends_the_command_and_a_new_process_goes_on(self):
+        def run(*argv, **more):
+            code, out, err = self.command(*argv, name="lab", **more)
+            self.assertEqual(err, "")
+            return code, out
+
+        temp = self.folder / "temp"
+        temp.mkdir()
+        for number, (point, how) in enumerate((point, how) for point in STOPS for how in (signal.SIGINT, signal.SIGTERM)):
+            with self.subTest(point, signal=how.name):
+                slug = f"team/stop{number}"
+                id = self.enroll(self.target(f"stop{number}", slug, BROKEN))
+                other = self.target(f"free{number}", f"team/free{number}", level="shadow")
+                free = self.enroll(other)
+                self.hub.change(requests=[])
+                process = self.start("main", id, 1, point=point, argv=["tick", str(self.state), id])
+                process.send_signal(how)
+                out, _ = process.communicate(timeout=60)
+                self.assertEqual((process.returncode, out), (-how, ""))
+                posts = {"lock taken": 0, "redirecting": 0, "restoring": 1, "releasing": 1}[point]
+                self.assertEqual(self.posts(), posts)
+                row = self.slots(id, 1, "18:00")[slot(1)]
+                self.assertEqual((row["state"], row["hold"]), {"lock taken": ("due", False), "releasing": ("created", False)}
+                                 .get(point, ("interrupted", True)))
+                # New processes: a manual run, another id, then the stopped one
+                left = sorted(self.state.glob("tmp*"))
+                manual = subprocess.run([sys.executable, str(self.tool / "cleaner.py"), "run", str(other)], capture_output=True,
+                                        text=True, env=os.environ | {"TMPDIR": str(temp)})
+                self.assertEqual((manual.returncode, manual.stdout, manual.stderr), (0, "docs-refs: nothing to do\n", ""))
+                self.assertEqual(run("tick", self.state, free), (0, f"{slot(1)} noop: simulated: nothing to report\n"))
+                self.assertEqual((sorted(self.state.glob("tmp*")), list(temp.iterdir())), (left, []))
+                again = run("tick", self.state, id)
+                if point == "lock taken":  # the attempt had not started, so this is its first
+                    self.assertEqual(again, (0, f"{slot(1)} created: simulated: the destination confirms the report\n"))
+                else:
+                    self.assertEqual(again, (0, "nothing was due\n"))
+                if row["hold"]:
+                    self.assertEqual(run("tick", self.state, id, day=2),
+                                     (1, f"{slot(2)} blocked: simulated: an earlier slot is unresolved\n"))
+                    got = self.apart("reconcile", id, 2)
+                    self.assertEqual(got.get("state", got.get("refused")), "created" if posts else NO_REPORT)
+                self.assertEqual(self.posts(), 0 if point == "redirecting" else 1)
 
     # Each failed save
 

@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -87,6 +88,10 @@ class Refused(Exception):
 
 class Undelivered(Refused):
     """GitHub did not confirm that the issue exists."""
+
+
+class Occupied(Refused):
+    """Something already has the name of a scheduled run's new note."""
 
 
 def git_env():
@@ -411,13 +416,25 @@ def open_issue(name, target, found, commit, rule, transport=None):
     return url, True
 
 
-def run_one(name, repo, hidden, rule, rules, transport=None, path=None, begun=None):
+def own_ledger(path, flags):
+    """Open a scheduled run's ledger. Raises unless what opened is an ordinary file with this one name."""
+    handle = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666)  # a pipe must not wait for its reader
+    info = os.fstat(handle)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        os.close(handle)
+        raise Refused("the ledger is not an ordinary file with one name")
+    return handle
+
+
+def run_one(name, repo, hidden, rule, rules, transport=None, path=None, begun=None, runs=None):
     """Run one cleaner in shadow or report and record the run. Returns its ledger entry and the issue's address or None.
 
-    The last three are for a scheduled run. transport stands in for github. path is the target's own path when repo is only
+    The last four are for a scheduled run. transport stands in for github. path is the target's own path when repo is only
     the routine's name for its open folder. begun gets the entry once its metadata is valid and before anything is written
-    or sent; when it raises, so does this, and nothing was.
+    or sent; when it raises, so does this, and nothing was. runs is the routine's name for the open folder of the notes and
+    the ledger. There a note whose name is taken raises Occupied, and nothing was written or sent.
     """
+    scheduled, runs = runs is not None, runs or RUNS
     level = rule["level"]
     problem, found, url = None, [], None
     try:
@@ -445,11 +462,15 @@ def run_one(name, repo, hidden, rule, rules, transport=None, path=None, begun=No
         raise Refused(f"the ledger line is invalid: {errors}")
     if begun:
         begun(entry)
-    RUNS.mkdir(exist_ok=True)
+    runs.mkdir(exist_ok=True)
     if found:
         # Only owner and name: a whole address can make a file name the disk refuses.
-        notes = RUNS / f"{now:%Y%m%dT%H%M%S%f}-{'-'.join(target.split('/')[-2:])}-{name}.txt"
-        notes.write_text("\n".join(found) + "\n", encoding="utf-8", errors="surrogateescape")
+        notes = runs / f"{now:%Y%m%dT%H%M%S%f}-{'-'.join(target.split('/')[-2:])}-{name}.txt"
+        try:
+            with open(notes, "x" if scheduled else "w", encoding="utf-8", errors="surrogateescape") as handle:
+                handle.write("\n".join(found) + "\n")
+        except FileExistsError:
+            raise Occupied(f"{notes} is taken") from None
         print(f"{name}: {'would report' if level == 'shadow' else 'found'} {len(found)}, noted in {notes}")
         for item in found:
             print("  " + item.encode("utf-8", "replace").decode("utf-8"))
@@ -470,7 +491,7 @@ def run_one(name, repo, hidden, rule, rules, transport=None, path=None, begun=No
     line = json.dumps(entry)
     if errors := validate.check_ledger(line):
         raise Refused(f"the ledger line is invalid: {errors}")
-    with open(RUNS / "ledger.jsonl", "a", encoding="utf-8") as handle:
+    with open(runs / "ledger.jsonl", "a", encoding="utf-8", opener=own_ledger if scheduled else None) as handle:
         handle.write(line + "\n")
     return entry, url
 

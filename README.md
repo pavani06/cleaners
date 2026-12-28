@@ -110,7 +110,9 @@ python3 routine.py tick ../routine-state <id>
 python3 routine.py status ../routine-state
 ```
 
-`tick` runs the cleaner only in its scheduled minute. At any other time it says that nothing was due. It prints the slot, how it ended and a fixed reason. The findings go to `runs/`, as in a manual run. A minute that passed without a `tick` shows in `status` as `missed` and is never replayed. An attempt that was cut short, or whose report may exist without proof, holds the id: later slots end as `blocked` until someone settles it.
+`tick` runs the cleaner only in its scheduled minute. At any other time it says that nothing was due. It prints the slot, how it ended and a fixed reason. The findings go to `runs/`, as in a manual run. When something there already has the name of the new note, or the ledger is not an ordinary file, the slot ends as `blocked`, nothing is sent and what was there stays as it was. A minute that passed without a `tick` shows in `status` as `missed` and is never replayed. An attempt that was cut short, or whose report may exist without proof, holds the id: later slots end as `blocked` until someone settles it.
+
+Stopping `tick`, with Ctrl+C or a signal, ends that process. Later scheduled work starts in a new one, from what was saved.
 
 In the rehearsal, where there is a make-believe destination, every answer and stored reason says `simulated`.
 
@@ -137,7 +139,13 @@ python3 routine.py resolve ../routine-state <id> 2026-12-28T18:00:00+00:00 faile
 python3 routine.py retire ../routine-state <id>
 ```
 
-What this does not promise: that anything runs by itself, that a report reaches GitHub or that time is saved, because no real run has shown it. After an attempt that was cut short, `created` means that the destination has exactly one open issue with this report's text. Who opened it stays unknown, so look at the destination before you trust it. It can be wrong in two rare cases. If the process stopped after the destination answered and before that answer was saved, the answer is lost, even one that named another issue. If the disk refused three writes in a row, that answer can be lost too, or nothing was sent and somebody else's identical issue is taken for this report. Two copies of one repository, each with its own id, can report the same finding twice. A run that was killed can leave a `tmp` folder in the state folder. Delete it once nothing is running. After an error, read `status` before you try again.
+What this does not promise: that anything runs by itself, that a report reaches GitHub or that time is saved, because no real run has shown it. After an attempt that was cut short, `created` means that the destination has exactly one open issue with this report's text. Who opened it stays unknown, so look at the destination before you trust it. It can be wrong in three rare cases:
+
+- The process stopped after the destination answered and before that reply was saved. The reply is lost, even one that named another issue.
+- The save of the report failed after its rename, then the removal of the saved report failed, then the routine's own answer could not be stored. Nothing was sent, and somebody else's identical issue is taken for this report.
+- The report was sent, the save of its reply failed, then the removal of the saved report failed, then the routine's own answer could not be stored. The reply is lost, even one that named another issue.
+
+Two copies of one repository, each with its own id, can report the same finding twice. A run that was killed can leave a `tmp` folder in the state folder. Delete it once nothing is running. After an error, read `status` before you try again.
 
 ## Make your own cleaner
 
