@@ -1,0 +1,622 @@
+"""Run an enrolled cleaner in one repo at its scheduled minute, at most once per slot on this machine.
+
+An external clock calls run_due; nothing here installs a timer or publishes. A slot is a scheduled UTC minute, written
+as ISO 8601 text. The state is a folder outside every target. clock is a function that returns an aware datetime.
+
+For the caller:
+- enroll(state, repo, cleaner, schedule, clock) returns the enrollment's id, a random text. Keep it: every other call takes
+  that id and no path, and status shows it. Enrolling the same target again returns the same id with its history, used
+  slots, holds and pause. repo must be the target's own absolute path; a link, `..`, an extra slash or a relative path is
+  refused, and so is a folder or a path that another active id of the same cleaner has.
+- Only enroll makes the state folder. Its parent must exist, and the first enrollment must give its plain name last, not
+  `.`, `..` or a final slash.
+- run_due calls callback((repo, cleaner), slot). repo is the target's path as text, and repo.folder is a name for the very
+  folder that was checked, for this process and its children until callback returns. Read the target only through
+  repo.folder: the path may lead somewhere else by then.
+- A target moved, replaced or redirected before the start is not run: its slot ends blocked with not_sent.
+- A crash or an exception during an attempt leaves its slot started, which holds the id until resolve() records what
+  happened. So does a failed write of the answer before its rename. One that fails after the rename raises too, but the
+  answer is stored and holds the id only if it says so.
+- After any error read status again: the call may have been recorded or not. Refused and other failures of the system are
+  an OSError. ValueError (such as a clock without offset or an unreadable receipt), sqlite3.Error (a damaged state) and
+  whatever clock or callback raises come too.
+- The time clock takes to answer counts as passed, so a slow one near the end of the minute can miss the slot.
+- A process forked during a call, by os.fork or multiprocessing, gets none of its locks and cannot go on with it: end it
+  with os._exit. A new call in it works.
+- To move a target or accept a new clone: resolve what is held, retire(state, id, clock), enroll again. The new id has its
+  own history and no pause. retire is refused while a slot is held and in a minute whose slot the id used.
+
+Not promised: a change to the target during callback is not looked for, nor one made and undone between two looks. The
+state folder must stay where it is during a call, nobody may move the target between the last check and the start of
+callback, and the clock must never go back between two calls. A second mount of a target or of the state folder is not
+looked for. It needs Linux with /proc and a file system that keeps birth times; elsewhere enroll refuses.
+"""
+import contextlib
+import ctypes
+import fcntl
+import os
+import re
+import secrets
+import sqlite3
+import sys
+import threading
+import time
+import tomllib
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "schema"))
+import validate  # noqa: E402
+
+DISPOSITIONS = ("noop", "local_only", "created", "reused", "blocked", "failed", "uncertain")
+WAIT = 30  # seconds one call may wait for another to leave the state
+NO_STATE = "no routine state in this folder; enroll a pair first"
+NAMELESS = "a new state folder needs a plain name of its own"
+TRANSMISSIONS = ("not_sent", "attempted", "unknown")  # what a receipt proves about the send
+MOVED = "the path of the target now leads to another place"
+HANDLE = os.O_DIRECTORY | getattr(os, "O_PATH", 0)  # names a folder without reading it; only Linux has it
+
+TABLES = ("CREATE TABLE pairs (id TEXT PRIMARY KEY, repo TEXT NOT NULL, folder TEXT NOT NULL, cleaner TEXT NOT NULL,"
+          " schedule TEXT NOT NULL, enrolled TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0, retired TEXT)",
+          "CREATE TABLE slots (pair TEXT NOT NULL, slot TEXT NOT NULL, state TEXT NOT NULL,"
+          " reason TEXT NOT NULL DEFAULT '', hold INTEGER NOT NULL DEFAULT 0, transmission TEXT, resolution TEXT,"
+          " evidence TEXT, PRIMARY KEY (pair, slot))")
+
+
+class Refused(OSError):  # cleaner.py cannot be imported here without a cycle, and its main already reports an OSError
+    """Something the person must fix or decide first."""
+
+
+def _parse(schedule):
+    """(minute, hour, weekdays only) of a cron line. Only a fixed minute and hour, daily or Monday to Friday."""
+    match = re.fullmatch(r"([0-9]{1,2}) ([0-9]{1,2}) \* \* (\*|1-5)", schedule or "")
+    if not match or int(match[1]) > 59 or int(match[2]) > 23:
+        raise Refused(f"unsupported schedule {schedule!r}; use 'M H * * *' or 'M H * * 1-5', in UTC")
+    return int(match[1]), int(match[2]), match[3] == "1-5"
+
+
+def _expected(schedule, enrolled, now):
+    """Every slot from the enrollment up to now."""
+    minute, hour, weekdays = _parse(schedule)
+    start = datetime.fromisoformat(enrolled)
+    slot = start.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    while slot <= now:
+        if slot >= start and not (weekdays and slot.weekday() > 4):
+            yield slot.isoformat()
+        slot += timedelta(days=1)
+
+
+def _now(clock):
+    now = clock()
+    if now.tzinfo is None:
+        raise ValueError("the clock must return a time with its offset")
+    return now.astimezone(timezone.utc)
+
+
+class Target(str):
+    """The path of a target, with `folder`, a name for the folder that was checked there."""
+
+
+_guard = threading.RLock()  # no fork in another thread between opening or closing a descriptor and noting it
+_ours = set()  # every open descriptor that may carry a lock
+_forks = 0  # how many this process began; a signal handler can fork inside _guard, in the thread that has it
+
+
+def _before_fork():
+    global _forks
+    _guard.acquire()
+    _forks += 1
+
+
+def _give_up():
+    """In a forked child, close the copies of the descriptors with locks. Unlocking would unlock the parent's."""
+    try:
+        for handle in _ours:
+            with contextlib.suppress(OSError):  # closed already, when a child forks again while it is in here
+                os.close(handle)
+        if _ours:
+            # The call that was copied still knows the numbers. On each one now, every use fails, unlocking included.
+            nothing = os.open(os.devnull, os.O_PATH)
+            for handle in _ours - {nothing}:
+                os.dup2(nothing, handle, inheritable=False)
+            if nothing not in _ours:
+                os.close(nothing)
+            _ours.clear()
+    finally:
+        _guard.release()
+
+
+os.register_at_fork(before=_before_fork, after_in_parent=_guard.release, after_in_child=_give_up)
+
+
+@contextlib.contextmanager
+def _opened(path, flags, inside=None):
+    with _guard:
+        while True:
+            forks = _forks
+            handle = os.open(path, flags, 0o600, dir_fd=inside)
+            _ours.add(handle)
+            if forks == _forks:
+                break
+            # A child may have a copy it does not know of, so nothing is ever locked through this one.
+            _ours.discard(handle)
+            os.close(handle)
+    try:
+        yield handle
+    finally:
+        with _guard:
+            # Unlocked while it is still noted, so a child forked from here on copies no lock. An O_PATH one refuses.
+            with contextlib.suppress(OSError):
+                fcntl.flock(handle, fcntl.LOCK_UN)
+            _ours.discard(handle)
+            os.close(handle)
+
+
+@contextlib.contextmanager
+def _state(state):
+    """The state folder this call works in until it ends, wherever its path leads meanwhile."""
+    with contextlib.ExitStack() as opened:
+        try:
+            folder = opened.enter_context(_opened(state, os.O_RDONLY | os.O_DIRECTORY))
+        except FileNotFoundError:
+            raise Refused(NO_STATE) from None
+        yield folder
+
+
+def _file(folder, name, mode):
+    """Open one of the state's own files, which is never a link. One to lock goes through _opened."""
+    return open(name, mode, opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600, dir_fd=folder))
+
+
+@contextlib.contextmanager
+def _locked(folder, how):
+    """Hold the state alone (LOCK_EX), as every writer does, or against writers (LOCK_SH)."""
+    deadline = time.monotonic() + WAIT
+    while True:
+        try:
+            fcntl.flock(folder, how | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                raise Refused(f"the routine state stayed busy for {WAIT} seconds") from None
+            time.sleep(0.01)
+    try:
+        yield
+    finally:
+        fcntl.flock(folder, fcntl.LOCK_UN)
+
+
+def _load(folder, create=False):
+    """The state in memory. SQLite never sees the file, so it writes nothing beside it or in a temporary folder."""
+    try:
+        with _file(folder, "routine.db", "rb") as file:
+            data = file.read()
+    except FileNotFoundError:
+        if not create:
+            raise Refused(NO_STATE) from None
+        data = b""
+    db = sqlite3.connect(":memory:", isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA temp_store = MEMORY")
+    if data:
+        db.deserialize(data)
+    else:
+        for table in TABLES:
+            db.execute(table)
+    return db
+
+
+@contextlib.contextmanager
+def _write(folder, create=False):
+    """One transaction, alone. It is on disk when the block ends, and nothing of it is when the block raises."""
+    with _locked(folder, fcntl.LOCK_EX), contextlib.closing(_load(folder, create)) as db:
+        yield db
+        if not db.total_changes:
+            return
+        # A death leaves the old file or the new one, whole. A leftover of an earlier one is never read.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink("routine.new", dir_fd=folder)
+        with _file(folder, "routine.new", "xb") as file:
+            file.write(db.serialize())
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace("routine.new", "routine.db", src_dir_fd=folder, dst_dir_fd=folder)
+        os.fsync(folder)  # a power cut must not forget that an attempt started
+
+
+def _identity(handle):
+    """Which folder this is: its file system, inode and birth time. None when the system does not say when it was born."""
+    # Python has no statx. The numbers are AT_EMPTY_PATH, STATX_INO | STATX_BTIME and offsets in struct statx.
+    libc, found = ctypes.CDLL(None, use_errno=True), ctypes.create_string_buffer(256)
+    if libc.statx(handle, b"", 0x1000, 0x900, found):
+        raise OSError(ctypes.get_errno(), "statx failed")
+
+    def number(start, end):
+        return int.from_bytes(found[start:end], sys.byteorder)
+
+    if not number(0, 4) & 0x800:
+        return None
+    return f"{os.fstatvfs(handle).f_fsid} {number(32, 40)} {number(80, 88)}.{number(88, 92):09}"
+
+
+def _name(handle):
+    """A path to this open folder that works in child processes too."""
+    return f"/proc/{os.getpid()}/fd/{handle}"
+
+
+def _bind(path, folder=None):
+    """Open the target at this path, which must be the folder's own name, and the given folder when there is one."""
+    try:
+        os.fsencode(path).decode()  # the state keeps the path as text
+        target = os.open(path, HANDLE | os.O_NOFOLLOW)
+    except (OSError, ValueError) as error:
+        raise Refused(f"cannot open the target: {error}") from None
+    try:
+        own = os.readlink(_name(target))
+        if own != os.fspath(path):
+            raise Refused(f"give the target's own absolute path, {own!r}, not {os.fspath(path)!r}")
+        if folder and _identity(target) != folder:
+            raise Refused(MOVED)
+    except BaseException:
+        os.close(target)
+        raise
+    return target
+
+
+def _look(opened, pair):
+    """The enrolled target, open until the opened stack ends, or None when its path does not lead to it now."""
+    try:
+        target = _bind(pair["repo"], pair["folder"])
+    except OSError:
+        return None
+    opened.callback(os.close, target)
+    return target
+
+
+def _outside(folder, targets):
+    """Refuse when this folder is one of the targets or in one, by what the folders are and not by their names."""
+    with contextlib.ExitStack() as opened:
+        while True:
+            if _identity(folder) in targets:
+                raise Refused("keep the routine state outside every enrolled target")
+            above = opened.enter_context(_opened("..", HANDLE, folder))
+            if os.path.sameopenfile(above, folder):
+                return
+            folder = above
+
+
+def _active(db):
+    return db.execute("SELECT * FROM pairs WHERE retired IS NULL ORDER BY rowid").fetchall()
+
+
+def _enrolled(db, id):
+    """The active enrollment with exactly this id."""
+    for pair in db.execute("SELECT * FROM pairs").fetchall():
+        if pair["id"] == id:
+            if pair["retired"]:
+                raise Refused(f"{id} is retired")
+            return pair
+    raise Refused(f"{id!r} is not enrolled")
+
+
+@contextlib.contextmanager
+def _change(folder, id):
+    """The first transaction of a call about one id. Nothing is written while the state is in any enrolled target."""
+    with _write(folder) as db:
+        _outside(folder, {pair["folder"] for pair in _active(db)})
+        yield db, _enrolled(db, id)
+
+
+def _record(db, pair, slot, state, reason="", hold=0, transmission=None):
+    db.execute("INSERT INTO slots (pair, slot, state, reason, hold, transmission) VALUES (?, ?, ?, ?, ?, ?)",
+               (pair["id"], slot, state, reason, hold, transmission))
+
+
+def _mark_missed(db, pair, slots):
+    db.executemany("INSERT OR IGNORE INTO slots (pair, slot, state) VALUES (?, ?, 'missed')",
+                   [(pair["id"], slot) for slot in slots])
+
+
+def _settle(db, pair, slot, state, reason="", hold=False, transmission=None):
+    """End the attempt this process reserved, which must still be as it left it."""
+    done = db.execute("UPDATE slots SET state = ?, reason = ?, hold = ?, transmission = ?"
+                      " WHERE pair = ? AND slot = ? AND state = 'started' AND hold",
+                      (state, reason, hold, transmission, pair["id"], slot))
+    if done.rowcount != 1:
+        raise Refused(f"the attempt of {slot} is no longer the one this process reserved")
+
+
+def _receipt(answer):
+    """(disposition, reason, hold, transmission) of a callback's answer.
+
+    A receipt frees the pair when it proves that nothing was sent or that the report exists. A plain disposition proves
+    nothing about the send, so a plain refusal holds.
+    """
+    plain = isinstance(answer, str)
+    if plain:
+        answer = {"disposition": answer}
+    if not isinstance(answer, dict):
+        raise ValueError(f"the callback answered a {type(answer).__name__}, not a disposition or a receipt")
+    disposition, sent = answer.get("disposition"), answer.get("transmission", "unknown")
+    reason = answer.get("reason") or ""
+    if disposition not in DISPOSITIONS:
+        raise ValueError(f"the callback answered {disposition!r}, not one of {DISPOSITIONS}")
+    if sent not in TRANSMISSIONS or not isinstance(reason, str):
+        raise ValueError(f"the receipt needs a transmission of {TRANSMISSIONS} and a text as reason")
+    if disposition == "created" and sent == "not_sent":
+        raise ValueError("the receipt says created and not sent")
+    if disposition in ("blocked", "uncertain"):
+        hold = disposition == "uncertain" or sent != "not_sent"
+    else:
+        hold = not plain and sent != "not_sent" and disposition not in ("created", "reused")
+    return disposition, reason, hold, sent
+
+
+def _live(folder, pair):
+    """True while a process is inside this pair's callback. The system drops the lock when that process dies."""
+    try:
+        with _opened(f"{pair['id']}.lock", os.O_RDONLY | os.O_NOFOLLOW, folder) as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
+def _refusal(target, cleaner, schedule):
+    """Why the rules in this open target do not allow the cleaner now; empty when they do. Never quotes the rules."""
+    import cleaner as runner  # here, because cleaner.py will import this module
+    repo = _name(target)
+    try:
+        if runner.git(repo, "rev-parse", "--show-toplevel").removesuffix("\n") != os.readlink(repo):
+            return "not the root of a git repository"
+    except (runner.Refused, OSError):
+        return "not the root of a git repository"
+    file = Path(repo) / ".cleaners.toml"
+    try:
+        if not file.is_file():
+            return "no rules file"
+        rules = tomllib.loads(file.read_text(encoding="utf-8"))
+    except OSError:
+        return "unreadable rules file"
+    except ValueError:
+        return "the rules file is not TOML"
+    except RecursionError:
+        return "the rules file is nested too deep"
+    if validate.check_rules(rules):
+        return "invalid rules file"
+    rule = rules.get("cleaners", {}).get(cleaner)
+    if not rule:
+        return "the rules do not name this cleaner"
+    if not rule["enabled"]:
+        return "disabled in the rules"
+    # The same limits cleaner.run sets before run_one, which a scheduled run calls for one pair.
+    if rule["level"] not in ("shadow", "report"):
+        return "unsupported level"
+    if rule["level"] == "report" and not rule.get("outputs", {}).get("issue"):
+        return "report without an issue budget"
+    if rule.get("schedule") != schedule:
+        return "the schedule in the rules is not the enrolled one"
+    return ""
+
+
+def enroll(state, repo, cleaner, schedule, clock):
+    """Let this cleaner run in this target at this exact schedule, from now on. Returns the enrollment's id.
+
+    A target and schedule that an active id already has change nothing. A new schedule replaces the old one and keeps its
+    history.
+    """
+    _parse(schedule)
+    # The text of each path, taken once: a path object may answer something else the next time.
+    state, repo = str(os.fsdecode(state)), str(os.fspath(repo))
+    above, name = os.path.split(state)
+    plain = name not in ("", ".", "..")
+    with contextlib.ExitStack() as opened:
+        parent = None
+        try:
+            folder = opened.enter_context(_opened(state, os.O_RDONLY | os.O_DIRECTORY))
+        except FileNotFoundError:
+            if not plain:
+                raise Refused(f"{NAMELESS}: {state}") from None
+            parent = opened.enter_context(_opened(above or ".", HANDLE))
+        target = _bind(repo)
+        opened.callback(os.close, target)
+        identity = _identity(target)
+        if not identity:
+            raise Refused(f"the file system of {repo} does not tell the birth time of a folder")
+        if reason := _refusal(target, cleaner, schedule):
+            raise Refused(f"cannot enroll {cleaner} for {repo}: {reason}")
+        if parent is not None:
+            _outside(parent, {identity})
+            with contextlib.suppress(FileExistsError):  # another enrollment made it meanwhile
+                os.mkdir(name, 0o700, dir_fd=parent)
+            folder = opened.enter_context(_opened(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, parent))
+        with _write(folder, create=True) as db:
+            if not plain and not db.execute("SELECT 1 FROM pairs").fetchone():
+                raise Refused(f"{NAMELESS}: {state}")
+            _outside(folder, {pair["folder"] for pair in _active(db)} | {identity})
+            now = _now(clock)
+            # The clock is the caller's code, and the wait for the state may be long.
+            if _look(opened, {"repo": repo, "folder": identity}) is None:
+                raise Refused(f"{MOVED}: {repo}")
+            near = [pair for pair in _active(db)
+                    if pair["cleaner"] == cleaner and (pair["repo"] == repo or pair["folder"] == identity)]
+            if not near:
+                id = secrets.token_hex(16)
+                db.execute("INSERT INTO pairs (id, repo, folder, cleaner, schedule, enrolled) VALUES (?, ?, ?, ?, ?, ?)",
+                           (id, repo, identity, cleaner, schedule, now.isoformat()))
+                return id
+            pair = near[0]  # when it has both, no other active id has either
+            if (pair["repo"], pair["folder"]) != (repo, identity):
+                ids = ", ".join(pair["id"] for pair in near)
+                raise Refused(f"{repo} or the folder there belongs to {ids}; retire that first")
+            if pair["schedule"] != schedule:
+                enrolled, minute = now.isoformat(), now.replace(second=0, microsecond=0).isoformat()
+                old = list(_expected(pair["schedule"], pair["enrolled"], now))
+                if minute in old and minute in _expected(schedule, minute, now):
+                    enrolled = minute  # due in both schedules, so the change does not use it up
+                    old.remove(minute)
+                _mark_missed(db, pair, old)
+                db.execute("UPDATE pairs SET schedule = ?, enrolled = ? WHERE id = ?", (schedule, enrolled, pair["id"]))
+            return pair["id"]
+
+
+def _set_paused(state, id, paused):
+    with _state(state) as folder, _change(folder, id) as (db, pair):
+        db.execute("UPDATE pairs SET paused = ? WHERE id = ?", (paused, pair["id"]))
+
+
+def pause(state, id):
+    """Start nothing more for this id. An attempt already running goes on."""
+    _set_paused(state, id, 1)
+
+
+def resume(state, id):
+    """Lift the pause, not a hold. Slots that passed meanwhile stay blocked or missed."""
+    _set_paused(state, id, 0)
+
+
+def _held(db, pair):
+    return db.execute("SELECT 1 FROM slots WHERE pair = ? AND hold", (pair["id"],)).fetchone()
+
+
+def retire(state, id, clock):
+    """Close this id for good and keep its history. Its target is never looked at, so it may be gone."""
+    with _state(state) as folder, _change(folder, id) as (db, pair):
+        now = _now(clock)
+        if _held(db, pair):
+            raise Refused(f"{id} has an unresolved slot")
+        # A new id of the same target may be due in this same minute, so an attempt here would run twice.
+        if db.execute("SELECT 1 FROM slots WHERE pair = ? AND slot = ? AND state != 'missed'",
+                      (id, now.replace(second=0, microsecond=0).isoformat())).fetchone():
+            raise Refused(f"{id} used its slot of this minute; retire it in the next one")
+        _mark_missed(db, pair, _expected(pair["schedule"], pair["enrolled"], now))
+        db.execute("UPDATE pairs SET retired = ? WHERE id = ?", (now.isoformat(), id))
+
+
+def run_due(state, id, clock, callback):
+    """Call callback((repo, cleaner), slot) if this minute is an unused slot of the id and its rules allow it now.
+
+    callback returns a receipt: a dict with `disposition`, one of DISPOSITIONS, `transmission`, one of TRANSMISSIONS, and
+    an optional `reason`; its other keys are not read. A plain disposition counts as an unknown transmission. The id is
+    held after uncertain, after blocked unless not_sent, and after a receipt of failed, noop or local_only unless not_sent.
+    created and reused never hold it, even with an unknown transmission, so callback must confirm the report before either.
+    Returns {slot, state, reason} for the slot this call settled, or None when there was none: not due, or the slot was
+    already taken. Earlier unused slots are marked missed.
+    """
+    with contextlib.ExitStack() as attempt:
+        folder = attempt.enter_context(_state(state))
+        with _change(folder, id) as (db, pair):
+            looks = [_look(attempt, pair)]  # one on each side of the clock, which is the caller's code
+            now = _now(clock)
+            looks.append(_look(attempt, pair))
+            slot = now.replace(second=0, microsecond=0).isoformat()
+            slots = list(_expected(pair["schedule"], pair["enrolled"], now))
+            _mark_missed(db, pair, [past for past in slots if past != slot])
+            if slot not in slots or db.execute("SELECT 1 FROM slots WHERE pair = ? AND slot = ?",
+                                               (pair["id"], slot)).fetchone():
+                return None
+            if reason := "an earlier slot is unresolved" if _held(db, pair) else MOVED if None in looks else "":
+                _record(db, pair, slot, "blocked", reason, transmission="not_sent")
+                return {"slot": slot, "state": "blocked", "reason": reason}
+            # Locked before "started" is on disk and until the answer is, so started without the lock means interrupted.
+            fcntl.flock(attempt.enter_context(
+                _opened(f"{pair['id']}.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, folder)), fcntl.LOCK_EX)
+            _record(db, pair, slot, "started", hold=1)
+        # Writing the start may take long, so everything is read again after it. The clock is the caller's code, so it
+        # comes first and nothing it changes escapes the checks. Its own time and theirs count too.
+        with _write(folder) as db:
+            looks = [_look(attempt, pair)]
+            asked = time.monotonic()
+            now = _now(clock)
+            looks.append(_look(attempt, pair))
+            fresh = _enrolled(db, id)
+            if None in looks:
+                reason = MOVED
+            else:
+                reason = "paused" if fresh["paused"] else _refusal(looks[1], pair["cleaner"], fresh["schedule"])
+            due = slot in _expected(fresh["schedule"], fresh["enrolled"], now)
+            # The last look fixes the folder callback gets. Only arithmetic comes after it.
+            if not reason and (target := _look(attempt, pair)) is None:
+                reason = MOVED
+            now += timedelta(seconds=time.monotonic() - asked)
+            result = {"slot": slot, "state": "blocked" if reason else "missed", "reason": reason}
+            if not reason and now.replace(second=0, microsecond=0).isoformat() != slot:
+                result["reason"] = "the minute ended before the start"
+            elif not reason and not due:
+                result["reason"] = "the new schedule does not have this slot"
+            if result["reason"]:
+                _settle(db, pair, slot, result["state"], result["reason"], transmission="not_sent")
+                return result
+        repo = Target(pair["repo"])
+        repo.folder = _name(target)
+        disposition, reason, hold, sent = _receipt(callback((repo, pair["cleaner"]), slot))
+        with _write(folder) as db:
+            _settle(db, pair, slot, disposition, reason, hold, sent)
+    return {"slot": slot, "state": disposition, "reason": reason}
+
+
+def resolve(state, id, slot, disposition, evidence):
+    """Record what a held slot turned out to have done, which frees the id. The slot keeps its own state beside it.
+
+    A slot that ended blocked or failed can only be acknowledged as that, and one that sent nothing created nothing.
+    evidence is a text that says how that is known, such as the address of the report found at the destination. It is
+    kept as given: who calls this answers for having looked.
+    """
+    if disposition not in DISPOSITIONS or disposition == "uncertain":
+        raise Refused(f"{disposition!r} settles nothing; a resolution is a disposition other than uncertain")
+    if not isinstance(evidence, str) or not evidence.strip():
+        raise Refused("a resolution needs evidence of what happened")
+    with _state(state) as folder, _change(folder, id) as (db, pair):
+        row = db.execute("SELECT state, transmission FROM slots WHERE pair = ? AND slot = ? AND hold",
+                         (pair["id"], slot)).fetchone()
+        if not row:
+            raise Refused(f"{slot} holds nothing for {id}")
+        if row["state"] == "started" and _live(folder, pair):
+            raise Refused(f"the attempt of {slot} is still running")
+        if row["state"] in ("blocked", "failed") and disposition != row["state"]:
+            raise Refused(f"a refused or failed check can only be acknowledged as {row['state']}")
+        if row["transmission"] == "not_sent" and disposition == "created":
+            raise Refused(f"the attempt of {slot} sent nothing, so it created nothing")
+        db.execute("UPDATE slots SET state = replace(state, 'started', 'interrupted'), hold = 0, resolution = ?,"
+                   " evidence = ? WHERE pair = ? AND slot = ?", (disposition, evidence, pair["id"], slot))
+
+
+def status(state, clock):
+    """Every enrollment with its slots, oldest first, and when it was retired or None. Writes nothing, so a slot nobody
+    recorded is worked out here.
+
+    A slot's state is a disposition, missed, due (this minute, not started yet), running or interrupted.
+    last_observed is the last slot that is neither missed nor due, or None when there is none.
+    """
+    with _state(state) as folder, _locked(folder, fcntl.LOCK_SH), \
+            contextlib.closing(_load(folder)) as db:
+        started = db.execute("SELECT DISTINCT pair AS id FROM slots WHERE state = 'started'").fetchall()
+        # The lock keeps writers out, so an attempt can neither start nor end here, but its process can die at any time.
+        # So two equal looks with the clock read between them mean that all of it was true at the time the clock told.
+        # Each round but the last saw a process die, so there is at most one more than there are attempts.
+        before, live = None, {pair["id"]: _live(folder, pair) for pair in started}
+        while before != live:
+            now, before, live = _now(clock), live, {pair["id"]: _live(folder, pair) for pair in started}
+        pairs, minute = [], now.replace(second=0, microsecond=0).isoformat()
+        for pair in db.execute("SELECT * FROM pairs ORDER BY repo, cleaner, rowid").fetchall():
+            until = datetime.fromisoformat(pair["retired"]) if pair["retired"] else now
+            slots = {row["slot"]: dict(row) for row in db.execute(
+                "SELECT slot, state, reason, hold, transmission, resolution, evidence FROM slots WHERE pair = ?",
+                (pair["id"],))}
+            for slot in _expected(pair["schedule"], pair["enrolled"], until):
+                slots.setdefault(slot, {"slot": slot, "state": "due" if slot == minute else "missed", "reason": "",
+                                        "hold": 0, "transmission": None, "resolution": None, "evidence": None})
+            slots = [slots[slot] for slot in sorted(slots)]
+            for row in slots:
+                row["hold"] = bool(row["hold"])
+                if row["state"] == "started":
+                    row["state"] = "running" if live[pair["id"]] else "interrupted"
+            observed = [row for row in slots if row["state"] not in ("missed", "due")]
+            pairs.append({"id": pair["id"], "repo": pair["repo"], "cleaner": pair["cleaner"], "schedule": pair["schedule"],
+                          "retired": pair["retired"], "paused": bool(pair["paused"]),
+                          "held": any(row["hold"] for row in slots),
+                          "last_expected": slots[-1] if slots else None,
+                          "last_observed": observed[-1] if observed else None, "slots": slots})
+        return pairs
