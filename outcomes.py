@@ -29,10 +29,11 @@ _FRACTION = r"(?:[.,]([0-9]{1,6})0*)?"
 _TS = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})" + _FRACTION
                  + r"(?:Z|([+-])([01][0-9]|2[0-3]):([0-5][0-9])(?::([0-5][0-9])" + _FRACTION + r")?)")
 # These two only pick the words of a refusal. Text is blamed on its fraction when it has the fields above, with or without
-# their dashes and colons, and something after a sixth digit that would be lost. In the clock that can be any other text.
-_LONG = re.compile(r"([0-9]{4}(-?)[0-9]{2}\2[0-9]{2}T(?:[01][0-9]|2[0-3])(:?)[0-9]{2}\3[0-9]{2})"
+# their dashes and colons, and something after a sixth digit that would be lost. In the clock that can be any other text
+# that the runtime reads: what it cannot read as a time has no digits to lose, so _instant asks it about the whole text.
+_LONG = re.compile(r"[0-9]{4}(-?)[0-9]{2}\1[0-9]{2}T(?:[01][0-9]|2[0-3])(:?)[0-9]{2}\2[0-9]{2}"
                    r"(?:[.,](?:[0-9]{1,5}|[0-9]{6}[^Z+-]*))?"
-                   r"(?:Z|[+-](?:[01][0-9]|2[0-3])(:?)[0-5][0-9](?:\4[0-5][0-9](?:[.,][0-9]+)?)?)")
+                   r"(?:Z|[+-](?:[01][0-9]|2[0-3])(:?)[0-5][0-9](?:\3[0-5][0-9](?:[.,][0-9]+)?)?)")
 _EXCESS = re.compile(r"[.,][0-9]{6}0*[^0Z+-]")
 _CUT = "has a fraction that cannot be kept exactly"
 _BAD = "is missing or invalid"
@@ -44,10 +45,9 @@ def _instant(v):
         return _BAD
     match = _TS.fullmatch(v)
     if match is None:
-        long = _LONG.fullmatch(v)
         try:
-            return _CUT if long and _EXCESS.search(v) and datetime.fromisoformat(long[1]) else _BAD
-        except ValueError:  # no such date or clock
+            return _CUT if _LONG.fullmatch(v) and _EXCESS.search(v) and datetime.fromisoformat(v) else _BAD
+        except ValueError:  # no such date or clock, or text that is no time
             return _BAD
     *clock, micros, sign, hours, minutes, seconds, offset_micros = match.groups()
     offset = timedelta(hours=int(hours or 0), minutes=int(minutes or 0), seconds=int(seconds or 0),

@@ -296,6 +296,19 @@ class ExactInstants(unittest.TestCase):
             with self.subTest(ts):
                 self.assertEqual(summary([seen("a")], [at("a", ts)])["findings"]["judged"], 1)
 
+    def test_p4_text_that_python_cannot_read_is_not_blamed_on_its_fraction(self):
+        # fromisoformat skips other text after the sixth digit of a clock, but reads no text with half a surrogate pair.
+        for mark, digits, zone in [(".", "000000", "Z"), (",", "000000", "Z"), (".", "123456", "+00:00"),
+                                   (",", "1234567", "-03:00"), (".", "0000000", "+01:00:00.1234567")]:
+            clock = f"10:00:00{mark}{digits}"
+            for half in ("\ud800", "\udbff", "\udc00", "\udc80", "\udfff", "\ud83d\ude00"):
+                for text in (half, f"x{half}", f"{half}x", f"1 {half}\U0001f600", half * 2):
+                    with self.subTest(clock=clock, text=text, zone=zone):
+                        self.assert_refused(self.MALFORMED, clock + text + zone)
+            for text in ("x", "\ud7ff", "\ue000", "\U0001f600", "\U0010ffff", "\0", "\n"):
+                with self.subTest(clock=clock, text=text, zone=zone):
+                    self.assert_refused(self.CUT, clock + text + zone)
+
     def test_p4_an_instant_outside_the_utc_calendar_is_refused_and_its_neighbor_counts(self):
         for outside, inside in [("0001-01-01T00:59:59.999999+01:00", "0001-01-01T01:00:00+01:00"),
                                 ("9999-12-31T23:00:00-01:00", "9999-12-31T22:59:59.999999-01:00")]:
