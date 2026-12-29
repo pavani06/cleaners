@@ -1,0 +1,68 @@
+# What this cleaner looks for, in one sentence.
+problem = "An open pull request, out of draft, that GitHub reports in conflict with its base branch."
+inputs = ["github.pulls"]
+
+# Each case plants the GitHub snapshot, cut to the fields the case needs. Every name and number is invented.
+[cases.conflicting]
+expected = ["pr#7: conflicts with main"]
+[cases.conflicting.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "main",
+ "pulls": [
+  {"number": 7, "draft": false, "mergeable": "conflicting", "base_ref": "main"},
+  {"number": 8, "draft": false, "mergeable": "mergeable", "base_ref": "main"}]}
+'''
+
+# The line names the pull request's own base, not the default branch. Beside it, a draft in conflict with that base.
+[cases.conflicting_with_another_base]
+expected = ["pr#12: conflicts with release/2"]
+[cases.conflicting_with_another_base.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "main",
+ "pulls": [
+  {"number": 12, "draft": false, "mergeable": "conflicting", "base_ref": "release/2"},
+  {"number": 13, "draft": true, "mergeable": "conflicting", "base_ref": "release/2"}]}
+'''
+
+# Near miss, the thing kept on purpose: a draft in conflict asks for nothing yet.
+[cases.draft_in_conflict]
+expected = []
+[cases.draft_in_conflict.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "main",
+ "pulls": [{"number": 9, "draft": true, "mergeable": "conflicting", "base_ref": "main"}]}
+'''
+
+# Near miss, the relative that only looks alike: `unknown` refuses the run out of draft, never on a draft.
+[cases.draft_not_computed]
+expected = []
+[cases.draft_not_computed.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "main",
+ "pulls": [{"number": 10, "draft": true, "mergeable": "unknown", "base_ref": "main"}]}
+'''
+
+# Near miss: out of draft, and it merges cleanly.
+[cases.merges_cleanly]
+expected = []
+[cases.merges_cleanly.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "main",
+ "pulls": [{"number": 11, "draft": false, "mergeable": "mergeable", "base_ref": "main"}]}
+'''
+
+# Near miss: a review holds it back, not a conflict.
+[cases.held_by_review]
+expected = []
+[cases.held_by_review.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "main",
+ "pulls": [{"number": 14, "draft": false, "mergeable": "mergeable", "base_ref": "main", "review_decision": "changes_requested"}]}
+'''
+
+[cases.clean]
+expected = []
+[cases.clean.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "main", "pulls": []}
+'''
