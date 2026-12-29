@@ -421,6 +421,88 @@ class Run(Base):
         self.assertEqual(self.ledger()[0]["outcome"], "failed")
 
 
+class Inputs(Base):
+    """Each test is named after its rows in the case table of issue #42."""
+
+    # Planted cases
+
+    def planted(self, detector, card):
+        """What `test` says of a cleaner with this card."""
+        folder = cleaner.CLEANERS / "look"
+        if folder.exists():
+            shutil.rmtree(folder)
+        self.make("look", detector, card)
+        return self.call("test", "look")
+
+    REFUSES = 'problem = "x"\n[cases.refused]\nrefuses = true\nfiles = {"no.txt" = "x"}\n' + CARD.split("\n", 1)[1]
+
+    def test_a4_an_unknown_input_is_refused_with_the_known_names(self):
+        for bad in ('["github.checks"]', '"github.pulls"', "[1]", '[["github.pulls"]]', '["github.pull"]', '["pulls"]',
+                    '["GitHub.pulls"]', '["github.pulls", "github.checks"]'):
+            with self.subTest(bad):
+                code, out = self.planted(PASSES, f"inputs = {bad}\n{CARD}")
+                self.assertEqual(code, 1)
+                for name in ("github.pulls", "github.issues", "github.milestones", "github.branches"):
+                    self.assertIn(name, out)
+
+    def test_b1_b2_b4_a_refusal_case_passes_only_with_a_refusal(self):
+        for ending, verdict in (
+                ("sys.exit('no data')", "ok"),
+                ("print('a line')", "FAILED"), ("print('a line'); sys.exit('no data')", "FAILED"), ("", "FAILED"),
+                ("raise ValueError('no data')", "FAILED"), ("sys.exit(1)", "FAILED"), ("sys.exit('two\\nlines')", "FAILED"),
+                ("import time; time.sleep(60)", "FAILED")):
+            detector = f"import os, sys\nif os.path.exists('no.txt'):\n    {ending or 'pass'}\n" \
+                       "elif os.path.exists('README.md'): print('README.md')\n"
+            limit = 1 if "sleep" in ending else cleaner.TIMEOUT
+            with self.subTest(ending), mock.patch.object(cleaner, "TIMEOUT", limit):
+                code, out = self.planted(detector, self.REFUSES)
+                self.assertIn(f"look / refused: {verdict}", out)
+                self.assertIn("look / a: ok", out)
+                self.assertIn("look / b: ok", out)
+                self.assertEqual(code, 0 if verdict == "ok" else 1)
+
+    def test_b6_a_refusal_where_lines_are_due_fails_that_case_alone(self):
+        code, out = self.planted("import os, sys\nif os.path.exists('README.md'): sys.exit('no idea')", CARD)
+        self.assertEqual(code, 1)
+        self.assertIn("look / a: FAILED", out)
+        self.assertIn("no idea", out)
+        self.assertIn("look / b: ok", out)
+
+    def test_b7_a_refusal_in_one_cleaner_does_not_stop_the_next(self):
+        self.make("first", "raise SystemExit('no idea')")
+        self.make("second", PASSES)
+        code, out = self.call("test")
+        self.assertEqual(code, 1)
+        self.assertIn("first / a: FAILED", out)
+        self.assertIn("second / a: ok", out)
+        self.assertIn("second / b: ok", out)
+
+    def test_b8_a_case_has_expected_lines_or_a_refusal(self):
+        good = 'expected = ["README.md"]\n'
+        self.assertIn(good, CARD)
+        for bad in ("refuses = false\n", 'refuses = "yes"\n', "refuses = 1\n", good + "refuses = true\n",
+                    good + "refuses = false\n", ""):
+            with self.subTest(bad):
+                code, out = self.planted(PASSES, CARD.replace(good, bad))
+                self.assertEqual(code, 1)
+                self.assertIn("case a needs", out)
+
+    def test_b9_a_refusal_case_is_not_the_case_without_a_problem(self):
+        code, out = self.planted(PASSES, self.REFUSES.split("[cases.b]")[0])
+        self.assertEqual(code, 1)
+        self.assertIn("a case without one", out)
+
+    def test_b10_a_cleaner_that_fails_its_refusal_case_does_not_run(self):
+        started = self.folder / "started"
+        self.make("look", PASSES + f"open({str(started)!r}, 'w')", self.REFUSES)
+        self.rules()
+        code, out = self.call("run", self.repo)
+        self.assertEqual(code, 1)
+        self.assertIn("fails its own cases (refused)", out)
+        self.assertEqual(self.ledger()[0]["outcome"], "failed")
+        self.assertFalse(started.exists())
+
+
 class Init(Base):
     def init(self, answer="claude"):
         with mock.patch("builtins.input", side_effect=[answer]) as asked:

@@ -40,6 +40,7 @@ TIMEOUT = 300  # seconds one detector may take
 API_TIMEOUT = 30  # seconds GitHub may stay silent
 ISSUE_LIMIT = 65536  # local cap on characters in one report
 RULES = ".cleaners.toml"
+INPUTS = ("github.pulls", "github.issues", "github.milestones", "github.branches")  # what a card's `inputs` may name
 
 # What init writes. never_read ignores letter case and holds at any depth.
 NEVER_READ = (".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.ppk", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*",
@@ -86,6 +87,10 @@ class Refused(Exception):
     """Something the person must fix before a cleaner can run."""
 
 
+class Declined(Refused):
+    """A detector said in one line why it could not check, and printed nothing."""
+
+
 class Undelivered(Refused):
     """GitHub did not confirm that the issue exists."""
 
@@ -121,7 +126,8 @@ def detect(cleaner, folder, paths):
     except subprocess.TimeoutExpired:
         raise Refused(f"the detector took more than {TIMEOUT} seconds") from None
     if done.returncode:
-        raise Refused(f"the detector could not check: {done.stderr.strip()}")
+        reason = done.stderr.strip()
+        raise (Declined if one_line(reason) and not done.stdout else Refused)(f"the detector could not check: {reason}")
     return done.stdout.splitlines()
 
 
@@ -142,42 +148,58 @@ def one_line(text):
 
 
 def is_case(case):
-    return (isinstance(case, dict) and isinstance(case.get("expected"), list) and all(map(one_line, case["expected"]))
-            and isinstance(case.get("files"), dict)
+    return (isinstance(case, dict) and isinstance(case.get("files"), dict)
+            and (case["refuses"] is True and "expected" not in case if "refuses" in case
+                 else isinstance(case.get("expected"), list) and all(map(one_line, case["expected"])))
             and all(one_line(path) and "\0" not in path and not path.startswith("/") and ".." not in path.split("/")
                     and isinstance(text, str) for path, text in case["files"].items()))
 
 
-def load_cases(name):
+def load_card(name):
     try:
         card = tomllib.loads((CLEANERS / name / "cleaner.toml").read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise Refused(f"cleaners/{name}/cleaner.toml does not exist") from None
     except ValueError as error:
         raise Refused(f"cleaner.toml is not TOML: {error}") from None
+    asked = card.get("inputs", [])
+    if not isinstance(asked, list) or any(need not in INPUTS for need in asked):
+        raise Refused(f"cleaner.toml: `inputs` is a list that takes only {', '.join(INPUTS)}")
+    return card
+
+
+def load_cases(name):
+    card = load_card(name)
     if not isinstance(card.get("problem"), str) or not card["problem"].strip():
         raise Refused("cleaner.toml: write the problem it looks for")
     cases = card.get("cases")
     if not isinstance(cases, dict):
         raise Refused("cleaner.toml: needs a table `cases`")
     if wrong := [case for case, content in cases.items() if not is_case(content)]:
-        raise Refused(f"cleaner.toml: case {wrong[0]} needs `expected`, a list of lines of text, and `files`, a table from "
-                      "each file's path inside the case to its text")
-    if {bool(case["expected"]) for case in cases.values()} != {True, False}:
+        raise Refused(f"cleaner.toml: case {wrong[0]} needs `expected`, a list of lines of text, or `refuses = true`, "
+                      "and `files`, a table from each file's path inside the case to its text")
+    if {bool(case["expected"]) for case in cases.values() if "expected" in case} != {True, False}:
         raise Refused("cleaner.toml: needs a case with a problem and a case without one")
     return cases
 
 
 def run_cases(name):
-    """(case, expected lines, lines found) for each planted case, the lines in one order."""
+    """(case, expected lines, lines found) for each planted case, the lines in one order.
+
+    A refusal is a text in place of the lines, expected or found, and so is what stopped a detector.
+    """
     for case, content in load_cases(name).items():
         with tempfile.TemporaryDirectory() as folder:
             for path, text in content["files"].items():
                 file = Path(folder, path)
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text(text, encoding="utf-8")
-            found = detect(name, folder, sorted(content["files"]))
-        yield case, sorted(content["expected"]), sorted(found)
+            refuses = "refuses" in content
+            try:
+                found = sorted(detect(name, folder, sorted(content["files"])))
+            except Refused as error:
+                found = "a refusal" if refuses and isinstance(error, Declined) else str(error)
+        yield case, "a refusal" if refuses else sorted(content["expected"]), found
 
 
 def test(name):
