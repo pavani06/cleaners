@@ -119,7 +119,7 @@ class Popen(subprocess.Popen):
             self.host.detecting()
         done = super().communicate(*args, **more)
         if self.fetches and not self.returncode:
-            self.host.came_back(self.host.git(self.host.copy, "rev-parse", "refs/cleaners/next"))
+            self.host.came_back(self.host.git(self.args[2], "rev-parse", "refs/cleaners/next"))
         return done
 
 
@@ -145,6 +145,7 @@ class Host(pilot.Base):
         self.day = 2
         self.setUp()
         self.home, self.book = self.folder / "home", self.folder / "book"  # book: what the fixture keeps, in no look
+        self.units = self.folder / "units"  # for the systemd units, not there until `clock add` makes it
         for folder in (self.home / "engine", self.home / "state", self.book, self.folder / "person"):
             folder.mkdir(parents=True)
         self.tool = self.tool.rename(self.home / "engine" / self.version)
@@ -195,16 +196,12 @@ class Host(pilot.Base):
         return tool
 
     def pair(self, name, at):
-        """Enroll this cleaner. From here on the host is about this pair. A look shows of an earlier one all but the refs of its
-        copy and the text of its private records, and two pairs need two times."""
-        self.name, self.at = name, at
-        self.clean, self.broken, self.finding, self.cases = WORK[name]
-        self.planted = cleaner.load_card(name)["cases"]
-        self.title = f"Cleaner {name}: findings"
-        self.body = f"The cleaner `{name}` found 1:\n\n    {self.finding}"
+        """Enroll this cleaner, by hand because that takes a tenth of the time of `clock add`. From here on the host is about
+        this pair. A look shows of an earlier one all but the refs of its copy and the text of its private records, and two
+        pairs need two times."""
+        self.about(name, at)
         if "id" in vars(self):
             self.words[self.id] = "<earlier id>"
-        self.copy = self.home / "pairs" / name / SLUG / self.version
         self.copy.parent.mkdir(parents=True)
         self.git(self.folder, "clone", "-q", str(self.remote), str(self.copy))
         self.git(self.copy, "remote", "set-url", "origin", f"https://github.com/{SLUG}.git")
@@ -218,6 +215,15 @@ class Host(pilot.Base):
                 db.execute("INSERT INTO clocks VALUES (?, ?, ?)", (self.id, SLUG, self.hash()))
         self.words[self.id] = "<id>"
         self.still = {"remote": self.refs(), "copy": self.copied()}
+
+    def about(self, name, at):
+        """From here on the host is about this cleaner in the target."""
+        self.name, self.at = name, at
+        self.clean, self.broken, self.finding, self.cases = WORK[name]
+        self.planted = cleaner.load_card(name)["cases"]
+        self.title = f"Cleaner {name}: findings"
+        self.body = f"The cleaner `{name}` found 1:\n\n    {self.finding}"
+        self.copy = self.home / "pairs" / name / SLUG / self.version
 
     def close(self):
         assert self.doCleanups(), "the home did not close"
@@ -268,6 +274,11 @@ class Host(pilot.Base):
         (folder / "git").chmod(0o700)
         self.patch(mock.patch.dict(os.environ, PATH=f"{folder}:{os.environ['PATH']}"))
 
+    def dying(self, command, then):
+        """The engine is killed when it starts this git command, once, and then the stand-in does this."""
+        self.stand_in(f'case " $* " in *hooksPath*" {command} "*) if [ ! -e {self.book}/died ]; then touch {self.book}/died; '
+                      f'kill -9 $PPID; {then}; fi;; esac')
+
     # The destination
 
     def saved(self):
@@ -288,7 +299,8 @@ class Host(pilot.Base):
             return self.tells(payload)
         if not writes:
             return self.hub(method, address, pilot.TOKEN)
-        answer = self.reply(self.hub.add(SLUG, payload["title"], payload["body"])) if self.makes else None
+        slug = "/".join(address.split("/")[2:4])
+        answer = self.reply(self.hub.add(slug, payload["title"], payload["body"])) if self.makes else None
         self.then()
         if self.breaks == "after":
             raise OSError("broken after the request got there")
@@ -375,6 +387,33 @@ class Host(pilot.Base):
             return routine.reconcile(self.state, self.id, pilot.at(self.day, "18:15"), self.destination())
         return settle
 
+    def command(self, *args, day=2, time="18:30", revision=None, text=""):
+        """The act of `clock` with these arguments, by the program at this revision, with this text on standard input."""
+        def act():
+            if revision:
+                self.use(self.home / "engine" / revision)
+            routine._utc, sys.stdin = pilot.at(day, time), io.StringIO(text)
+            return routine.main(["routine.py", "clock", *map(str, args)])
+        return act
+
+    def add(self, pin=None, schedule=None, target=SLUG, **more):
+        """The act of `clock add` for the cleaner that the host is about."""
+        return self.command("add", self.home, self.units, target, self.name, schedule or self.daily(self.at),
+                            pin or self.hash(), **more)
+
+    def remove(self, id, **more):
+        return self.command("remove", self.home, self.units, id, **more)
+
+    def second(self, change=lambda source: None):
+        """Another revision of the program, in a repository beside the home: (its folder, the revision)."""
+        source = self.book / "source"
+        self.git(self.book, "clone", "-q", str(self.tool), str(source))
+        change(source)
+        self.git(source, "commit", "-qam", "another", "--allow-empty")
+        revision = self.git(source, "rev-parse", "HEAD")
+        self.words[revision] = "<another>"
+        return source, revision
+
     def resolve(self, disposition):
         return lambda: routine.resolve(self.state, self.id, self.slot(), disposition, "a person looked")
 
@@ -446,6 +485,8 @@ class Host(pilot.Base):
             row["began"] = row["began"] and re.sub(r"\.\d+", "", row["began"])
         ledgers, notes = {}, {}
         for runs in (self.home / "engine").glob("*/runs"):
+            if runs.parent.name == "part":  # an install that was cut
+                continue
             ledgers[runs.parent.name] = [{key: value for key, value in json.loads(line).items() if key != "ts"} for line in
                                          (runs / "ledger.jsonl").read_text(encoding="utf-8").splitlines()]
             notes[runs.parent.name] = [[re.sub(r"^\d{8}T\d{12}-", "", file.name), file.read_text(encoding="utf-8")]
@@ -459,7 +500,9 @@ class Host(pilot.Base):
         return self.git(self.remote, "for-each-ref", "--format=%(refname) %(objectname)").splitlines()
 
     def copied(self):
-        """HEAD, tip and next, every working file, and any lock file that git left."""
+        """HEAD, tip and next, every working file, and any lock file that git left. None without a copy."""
+        if not self.copy.exists():
+            return None
         names = "HEAD", "refs/cleaners/tip", "refs/cleaners/next"
         try:
             refs = self.git(self.copy, "rev-parse", *names).splitlines()
@@ -1276,6 +1319,19 @@ ACTS = {"create": "(AIM).with_name('new').write_text('new')", "overwrite": "(AIM
         "delete": "(AIM).unlink()", "change a mode": "(AIM).chmod(0o600 if (AIM).stat().st_mode & 0o44 else 0o644)"}
 
 
+def refused(act):
+    """act where the kernel makes no cage."""
+    user, group = os.getuid(), os.getgid()
+    os.unshare(os.CLONE_NEWUSER)  # only there may a person tell the kernel to make no more of them
+    for file, text in (("self/setgroups", "deny"), ("self/uid_map", f"{user} {user} 1"),
+                       ("self/gid_map", f"{group} {group} 1"), ("sys/user/max_user_namespaces", "0")):
+        pathlib.Path("/proc", file).write_text(text, encoding="ascii")
+    # As powerless as before, and PR_SET_DUMPABLE: else git could not open this process's folders by their names.
+    ctypes.CDLL(None).capset(struct.pack("Ii", 0x20080522, 0), bytes(24))
+    ctypes.CDLL(None).prctl(4, 1, 0, 0, 0)
+    return act()
+
+
 class Cage(Rows):
     """K: where a detector of the clock's run lives."""
 
@@ -1340,20 +1396,18 @@ class Cage(Rows):
 
     def test_k5_the_kernel_refuses_the_cage(self):
         """The engine's part. A detector that started without the cage would end this as noop. The log has what was asked for."""
-        def refused(act):
-            user, group = os.getuid(), os.getgid()
-            os.unshare(os.CLONE_NEWUSER)  # only there may a person tell the kernel to make no more of them
-            for file, text in (("self/setgroups", "deny"), ("self/uid_map", f"{user} {user} 1"),
-                               ("self/gid_map", f"{group} {group} 1"), ("sys/user/max_user_namespaces", "0")):
-                pathlib.Path("/proc", file).write_text(text, encoding="ascii")
-            # As powerless as before, and PR_SET_DUMPABLE: else git could not open this process's folders by their names.
-            ctypes.CDLL(None).capset(struct.pack("Ii", 0x20080522, 0), bytes(24))
-            ctypes.CDLL(None).prctl(4, 1, 0, 0, 0)
-            return act()
         with contextlib.closing(Host(broken=False)) as host:
             before = host.look()
             self.same(host.left(lambda: refused(host.run())),
                       host.ends(before, "failed", "failed", detectors=host.detected()[:-1]))
+
+    def test_k5_clock_add_where_the_kernel_refuses_the_cage(self):
+        with contextlib.closing(Installs()) as host:
+            before = host.look()
+            look = host.left(lambda: refused(host.add()))
+            self.same(host.plainly(look), host.plainly(before))
+            self.same(look["exit"], ["returned", 1])
+            self.assertEqual(look["err"], ["the planted cases of look do not pass in a cage on this machine"])
 
     def test_k6_the_planted_cases_of_every_cleaner(self):
         for card in sorted(cleaner.CLEANERS.glob("*/cleaner.toml")):
@@ -1464,7 +1518,7 @@ class Proof(Rows):
     report of pair 2 is known by its text, because the reply was lost, and that of pair 3 by its reply. Both find it again on
     each later day. Pair 3 runs last, so a case that needs another end of its last day makes that run anew.
 
-    What a case changes by hand is what a run cannot leave, or what `clock add` and `clock remove` of step 5 will."""
+    What a case changes by hand is what a run cannot leave."""
     KEEPS = "id", "name", "at", "copy", "still", "clean", "broken", "finding", "cases", "planted", "title", "body"
     LAST = "2026-12-08: 3 of 3 ended with nothing pending, noop 1, reused 2; {} of 7 days complete"
     NONE = "slot - ended - started - revision - destination - writes -: not complete, -"
@@ -1484,8 +1538,8 @@ class Proof(Rows):
             cls.pairs.append(cls.about())
         cls.ids = [pair["id"] for pair in cls.pairs]
         host.words |= {id: f"<id {place}>" for place, id in enumerate(cls.ids, 1)}
-        cls.another = "b" * 40  # another revision
-        host.words[cls.another] = "<another>"
+        source, cls.another = host.second()  # another revision
+        cls.done(host.left(host.command("engine", host.home, source, cls.another)))
         host.reply = lambda made: None
         cls.go(2, 2, "created")
         host.reply = lambda made: made
@@ -1506,6 +1560,12 @@ class Proof(Rows):
         cls.almost = cls.keep()  # pair 3 has not run on the last day
         cls.go(3, 8, "reused")
         cls.whole = cls.keep()
+
+    @staticmethod
+    def done(look):
+        """What a command of the host printed. It must have worked."""
+        assert look["exit"] == ["returned", 0], look["err"]
+        return look["out"]
 
     @classmethod
     def about(cls):
@@ -1963,7 +2023,19 @@ class Proof(Rows):
             self.sql("DELETE FROM clocks WHERE pair = :id")
             self.proves(1, third, daily)
 
-    # A second enrollment of pair 3. The steps of `clock add` and `clock remove` on the state, by hand.
+    # A second enrollment of pair 3, by `clock remove` and `clock add`.
+
+    def spare(self):
+        """The commands get another folder as the copy of pair 3. The one that its enrollment knows is back after the test."""
+        copy, aside = self.host.copy, self.host.book / "aside"
+        copy.rename(aside)
+        shutil.copytree(aside, copy)
+
+        def back():
+            shutil.rmtree(copy)
+            shutil.rmtree(self.host.units)
+            aside.rename(copy)
+        self.addCleanup(back)
 
     def moved(self, at):
         """The rules, and the copy, have pair 3 at this time from now on."""
@@ -1974,14 +2046,14 @@ class Proof(Rows):
         if at != "18:00":
             self.addCleanup(self.moved, "18:00")
 
-    def added(self, day, time, state=None):
-        """Z1's opposite, A2: the pair with its pin."""
-        host = self.host
-        id = routine.enroll(state or host.state, host.copy, host.name, host.daily(host.at), pilot.at(day, time))
-        with routine._state(state or host.state) as folder, routine._write(folder) as db:
-            db.execute("INSERT INTO clocks VALUES (?, ?, ?)", (id, SLUG, host.hash()))
-        host.words[id] = "<new id>"
+    def added(self, day, time, revision=None):
+        look = self.host.left(self.host.add(day=day, time=time, revision=revision))
+        id, = self.done(look)
+        self.host.words[id] = "<new id>"
         return id
+
+    def removed(self, id, day, time, revision=None):
+        self.done(self.host.left(self.host.remove(id, day=day, time=time, revision=revision)))
 
     def week(self, id):
         """Seven good days of pair 3 at 19:00, under this id."""
@@ -1998,9 +2070,11 @@ class Proof(Rows):
                 self.back(self.others)
                 vars(self.host).update(self.pairs[2])
                 id = self.ids[2]
+                if again:
+                    self.spare()
                 self.moved("19:00")
                 if again:
-                    routine.retire(self.host.state, id, pilot.at(2, "18:30"))
+                    self.removed(id, 2, "18:30")
                     id = self.added(2, "18:31")
                 else:
                     routine.enroll(self.host.state, self.host.copy, self.host.name, self.host.daily("19:00"),
@@ -2012,8 +2086,9 @@ class Proof(Rows):
 
     def test_p10_the_proof_with_another_enrollment_of_the_pair(self):
         with self.subTest("a new one after the last good slot"):
+            self.spare()
             self.moved("19:00")
-            routine.retire(self.host.state, self.ids[2], pilot.at(8, "18:30"))
+            self.removed(self.ids[2], 8, "18:30")
             self.added(8, "18:31")
             self.proves(1, self.lines({(3, 8): [self.told(3, 8, whole=False), self.missed(3, 8, "19:00")]}),
                         self.last(reused=2, missed=1))
@@ -2021,16 +2096,17 @@ class Proof(Rows):
         self.back(self.others)
         vars(self.host).update(self.pairs[2])
         old = self.host.home / "state" / self.another
-        first = self.added(1, "23:30", old)
-        before = self.keep()[0]
-        self.moved("19:00")
         self.sql("DELETE FROM pairs WHERE id = :id", "DELETE FROM clocks WHERE pair = :id")  # the state had pairs 1 and 2
+        first = self.added(1, "23:30", self.another)
+        before = self.keep()[0]
+        self.removed(first, 2, "18:30", self.another)
+        self.moved("19:00")
         id = self.added(2, "18:45")
         lines = self.week(id)
         for retired, whole in (("18:30", False), ("17:30", True)):
             with self.subTest("a missed one under a retired revision", retired=retired):
                 (old / "routine.db").write_bytes(before[old / "routine.db"][1])
-                routine.retire(old, first, pilot.at(2, retired))
+                self.removed(first, 2, retired, self.another)
                 if not whole:
                     lines[3, 2] = [self.missed(3, 2, "18:00"), self.told(3, 2, at="19:00", whole=False)]
                 else:
@@ -2099,11 +2175,15 @@ class Failing(sweeping.Stage):
     def note(self):
         # Only the first run gets here. Its notes make it slow, and on a busy machine it passed the 20 seconds of a trial.
         signal.alarm(120)
+        return {"within": self.within()} | self.host.plain(self.host.records())
+
+    def within(self):
+        """The functions of the engine that go on."""
         within, frame, files = [], sys._getframe(), {module.__file__ for module in self.modules}
         while frame := frame.f_back:
             if frame.f_code.co_filename in files:
                 within.append(frame.f_code.co_name)
-        return {"within": within} | self.host.plain(self.host.records())
+        return within
 
     def reset(self):
         for folder, files in self.kept.items():
@@ -2461,11 +2541,6 @@ class Failures(Rows):
             self.assertEqual(wrong[:4], [], f"{len(wrong)} of {len(trials)} trials ended otherwise")
             self.assertTrue(looking and refreshing)
 
-    def dying(self, host, command, then):
-        """The engine is killed when it starts this git command, once, and then the stand-in does this."""
-        host.stand_in(f'case " $* " in *hooksPath*" {command} "*) if [ ! -e {host.book}/died ]; then touch {host.book}/died; '
-                      f'kill -9 $PPID; {then}; fi;; esac')
-
     def test_w2_the_engine_dies_inside_a_git_call(self):
         # What there is when each command starts: HEAD, tip and next, and what the log has of the fetch.
         moments = {"for-each-ref": ("<old> <old> <old>", None), "fetch": ("<old> <old> <old>", None),
@@ -2476,7 +2551,7 @@ class Failures(Rows):
             for then, reached in (("true", commands[number + 1]), ("exit 1", command)):
                 with self.subTest(command, then=then), contextlib.closing(Host(broken=False)) as host:
                     host.behind()
-                    self.dying(host, command, then)
+                    host.dying(command, then)
                     before = host.look()
                     first, end = host.left(host.run()), copy.deepcopy(before) | {"exit": ["killed"], "out": [], "err": []}
                     if command != "for-each-ref":
@@ -2492,7 +2567,7 @@ class Failures(Rows):
             with self.subTest(command), contextlib.closing(Host(broken=False)) as host:
                 host.behind()
                 go = host.book / "go"
-                self.dying(host, command, f"while [ ! -e {go} ]; do sleep 0.01; done")
+                host.dying(command, f"while [ ! -e {go} ]; do sleep 0.01; done")
                 try:
                     first = host.left(host.run())
                     self.assertTrue(first["alive"])
@@ -2599,6 +2674,649 @@ class Failures(Rows):
                 if differs(first, end) or later or left > ("_write" in (*note["within"], call[1])):
                     wrong.append([number, call[:2], getattr(how, "__name__", how), left, differs(first, end), later])
         self.assertEqual(wrong[:4], [], f"{len(wrong)} of {len(trials)} trials ended otherwise")
+
+
+# The host's commands
+
+
+class Installs(Host):
+    """The home of section H. Its pair of docs-refs has a history and is the other one, which no command here is about. They are
+    about look in the same target, at 19:00, which is not installed yet."""
+
+    def __init__(self):
+        super().__init__(broken=False)
+        rules = (self.remote / ".cleaners.toml").read_text(encoding="utf-8")
+        self.push({"a.md": "fine\n", ".cleaners.toml": rules + '[cleaners.look]\nenabled = true\nlevel = "report"\n'
+                                                              f'schedule = "{self.daily("19:00")}"\noutputs = {{ issue = 1 }}\n'})
+        self.pin()
+        self.other, self.first = self.copy, self.id
+        self.place = self.home / "pairs/look" / SLUG
+        (self.home / "lock").touch(0o600)
+        ended = self.left(self.run())["slots"][self.slot()]["state"]
+        assert ended == "noop", ended
+        self.about("look", "19:00")
+        (self.book / "tmp").mkdir()
+        self.patch(mock.patch.object(tempfile, "tempdir", str(self.book / "tmp")))  # where a killed `clock add` leaves a folder
+
+    def ids(self):
+        """The ids of look's pairs, the oldest first."""
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.deserialize((self.state / "routine.db").read_bytes())
+            return [id for id, in db.execute("SELECT id FROM pairs WHERE cleaner = 'look' ORDER BY rowid")]
+
+    def installed(self, **more):
+        """A4, by the command. Returns the id, which the host is about from here on."""
+        look = self.left(self.add(**more))
+        assert look["exit"] == ["returned", 0], look["err"]
+        self.id = self.ids()[-1]
+        return self.id
+
+    def look(self, end=None):
+        """The one look, with the refs of the other pair's copy, and with what is half made or half removed apart."""
+        for number, id in enumerate(self.ids(), 1):
+            self.words.setdefault(id, f"<look {number}>")
+        look = super().look(end)
+        look["other"] = self.other.exists() and self.plain(self.git(
+            self.other, "rev-parse", "HEAD", "refs/cleaners/tip", "refs/cleaners/next").split())
+        half = [part for part in (self.place / "part", self.home / "engine/part") if part.exists()]
+        parts = tuple(f"{self.plain(str(part))}/" for part in half)
+        look["half"] = [self.plain(str(part)) for part in half] + [name for name in look["files"] if name.endswith(".new")]
+        look["files"] = {name: file for name, file in look["files"].items()
+                         if not name.endswith(".new") and not (parts and name.startswith(parts))}
+        look["lock"] = look["files"].pop("<root>/home/pairs/look/team/one/lock", None)
+        return look
+
+    @staticmethod
+    def plainly(look):
+        """What a command leaves but how it ended, what it asked for, what is half made and its lock."""
+        return {key: value for key, value in look.items()
+                if key not in ("exit", "out", "err", "requests", "detectors", "alive", "half", "lock")}
+
+    # The rows A and Z
+
+    def installs(self, before, number=1):
+        """[A0, ..., A4] from the look before, for the pair that gets this number."""
+        id, rows = f"<look {number}>", [self.plainly(before)]
+
+        def then(**changes):
+            rows.append(copy.deepcopy(rows[-1]))
+            for key, value in changes.items():
+                rows[-1][key] = value if key == "copy" else rows[-1][key] | value if key == "files" else [*rows[-1][key], value]
+        files = {str(file.relative_to(self.remote)): file.read_text(encoding="utf-8")
+                 for file in self.remote.rglob("*") if file.is_file() and ".git" not in file.parts}
+        then(copy={"refs": ["<tip>"] * 3, "files": files, "locks": []})
+        then(pairs={"id": id, "repo": "<root>/home/pairs/look/team/one/<version>", "cleaner": "look", "schedule": "0 19 * * *",
+                    "enrolled": "2026-12-02T18:30:30+00:00", "paused": 0, "retired": None},
+             clocks={"pair": id, "target": SLUG, "pin": self.hash()})
+        for kind, text in (("service", f"""[Unit]
+Description=Cleaners, one run of {id}
+
+[Service]
+Type=oneshot
+ExecStart=:"{sys.executable}" "<root>/home/engine/<version>/routine.py" clock run "<root>/home" {id}
+TimeoutStartSec=30min
+UMask=0077
+Environment="PATH={os.path.dirname(shutil.which('git'))}:/bin:/usr/bin"
+"""), ("timer", f"""[Unit]
+Description=Cleaners, the minute of {id}
+
+[Timer]
+OnCalendar=*-*-* 19:00:00 UTC
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+""")):
+            then(files={f"<root>/units/cleaners-{id}.{kind}": ["0o600", self.plain(text)]})
+        return rows
+
+    def removes(self, before, id="<look 1>"):
+        """[Z0, ..., Z5] from the look before, when this id is removed on day 4 at 20:00 and has used its slot of day 2."""
+        rows = [self.plainly(before)]
+        for change in range(4):
+            rows.append(copy.deepcopy(rows[-1]))
+            if change == 0:
+                next(pair for pair in rows[-1]["pairs"] if pair["id"] == id)["retired"] = "2026-12-04T20:00:30+00:00"
+                rows[-1]["slots"] |= {self.slot(day): self.missed(day) | {"pair": id} for day in (3, 4)}
+            elif change == 3:
+                rows[-1]["copy"] = None
+            else:
+                del rows[-1]["files"][f"<root>/units/cleaners-{id}.{(None, 'timer', 'service')[change]}"]
+        return [*rows, rows[-1]]  # Z4 has the part too
+
+    def far(self):
+        """How far a command is: whether the copy is there, how many pairs of look there are, retired ones, and units."""
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.deserialize((self.state / "routine.db").read_bytes())
+            pairs = db.execute("SELECT retired IS NOT NULL FROM pairs WHERE cleaner = 'look'").fetchall()
+        units = [name for name in os.listdir(self.units) if name.endswith((".service", ".timer"))] if self.units.exists() else []
+        return self.copy.exists(), len(pairs), sum(retired for retired, in pairs), len(units)
+
+
+class Commanding(Failing):
+    """One command of the host, and then the same again. prepare(host) gives its act."""
+
+    def __init__(self, prepare):
+        self.host = Installs()
+        self.out = self.host.out
+        self.acting = prepare(self.host)
+        self.kept = {folder: folder.exists() for folder in (self.host.state, self.host.home / "pairs/look", self.host.units,
+                                                            self.host.home / "engine")}
+        for number, (folder, there) in enumerate(self.kept.items()):
+            if there:
+                shutil.copytree(folder, self.host.book / f"kept{number}")
+        self.book = {file: file.read_bytes() if file.exists() else None
+                     for file in (self.host.hub.file, self.host.starts, self.host.home / "token")}
+
+    def begin(self, function, called):
+        return True
+
+    def only(self, calls):
+        """One trial for each place in cleaner.py, whose calls come again for each planted case and each git."""
+        return [number for number, call in enumerate(calls)
+                if not call[0].startswith("cleaner.") or calls.index(call) == number]
+
+    def note(self):
+        signal.alarm(120)
+        return {"within": self.within(), "far": self.host.far(), "engine": sorted(os.listdir(self.host.home / "engine")),
+                "token": routine._token(self.host.home)}
+
+    def reset(self):
+        """A folder that is still there stays, because an enrollment knows it by its birth time."""
+        def mirror(source, folder):
+            folder.mkdir(exist_ok=True)
+            for old in [old for old in folder.iterdir() if not (source / old.name).is_dir()]:
+                shutil.rmtree(old) if old.is_dir() and not old.is_symlink() else old.unlink()
+            for new in source.iterdir():
+                if new.is_dir() and new.name != ".git":
+                    mirror(new, folder / new.name)
+                elif new.is_dir():
+                    shutil.rmtree(folder / new.name, ignore_errors=True)
+                    shutil.copytree(new, folder / new.name)
+                else:
+                    shutil.copy2(new, folder / new.name)
+        for number, (folder, there) in enumerate(self.kept.items()):
+            if there:
+                mirror(self.host.book / f"kept{number}", folder)
+            else:
+                shutil.rmtree(folder, ignore_errors=True)
+        for file, data in self.book.items():
+            file.unlink(missing_ok=True) if data is None else file.write_bytes(data)
+        (self.host.home / "token.new").unlink(missing_ok=True)
+
+    def act(self):
+        self.quiet()
+        return self.host.apart(self.acting)
+
+    def next(self):
+        return self.acting
+
+
+HOWS = FileNotFoundError, RuntimeError, KILL
+
+
+class Commands(Rows):
+    """H: the commands that install and remove, on a home with another pair, which every look shows."""
+
+    def sweep(self, prepare, rows, key=lambda note: note["far"], hows=HOWS, locks=True):
+        """One trial for each call and failure. rows(host, look before) gives {key(note): the row}, in order, and the last is the
+        command's end. A failure leaves the row that was there just before that call and at most one thing half made, and the
+        same command again finishes. A command that a missing-file error did not stop reached its end: that name was not there,
+        or a second look followed. A failed unlock stops nothing either. Returns where the command went from one row to the next: the calls that did it."""
+        calls, (whole, again), trials = sweeping.sweep(lambda: Commanding(prepare), hows)
+        with contextlib.closing(Commanding(prepare)) as stage:
+            host, wrong, before = stage.host, [], stage.host.look()
+            ends = rows(host, before)
+            end = list(ends.values())[-1]
+            for look in (whole, again):
+                self.same(host.plainly(look), end)
+                self.assertEqual((look["exit"], look["err"], look["half"], look["alive"]), (["returned", 0], [], [], 0))
+            self.assertEqual(whole["out"], again["out"])
+            for number, how, (first, then) in trials:
+                call, note = calls[number]
+                at, done = ends[key(note)], first["exit"] == ["returned", 0]
+                right = (first["exit"] == ["killed"] if how == KILL else
+                         (how is FileNotFoundError or call[:2] == ("routine._opened", "flock"))
+                         and first["out"] == whole["out"] and not first["half"] if done else
+                         first["exit"] == ["returned", 1] and not first["out"] and len(first["err"]) == 1
+                         and "<root>" not in first["err"][0])
+                right &= (then["exit"], then["out"], then["err"], then["half"]) == (["returned", 0], whole["out"], [], [])
+                right &= len(first["half"]) < 2 and not first["alive"]
+                asked = then["requests"][len(before["requests"]):]
+                right &= len(asked) < 3 and all(one[:4] == host.fetch()[:4] for one in asked)
+                right &= all(one[2] == "caged" for one in then["detectors"][len(before["detectors"]):])
+                right &= not locks or bool(then["lock"] and (first["lock"] or at == list(ends.values())[0]))
+                differences = differs(host.plainly(first), end if done else at), differs(host.plainly(then), end)
+                if not right or any(differences):
+                    wrong.append([number, call[:2], getattr(how, "__name__", how), note, first["exit"], first["err"],
+                                  first["half"], then["exit"], then["err"], then["half"], differences])
+            self.assertEqual(wrong[:3], [], f"{len(wrong)} of {len(trials)} trials ended otherwise")
+        keys = [key(note) for _, note in calls]
+        self.assertEqual([one for number, one in enumerate(keys) if one not in keys[:number]], list(ends))
+        return [calls[number][0][:2] for number in range(len(calls) - 1) if keys[number] != keys[number + 1]]
+
+    def refuses(self, host, act, *words):
+        """This command ends with exit 1 and changes nothing, twice. words are in what it says."""
+        for _ in range(2):
+            before = host.look()
+            look = host.left(act)
+            self.same(host.plainly(look), host.plainly(before))
+            self.assertEqual((look["exit"], look["out"], look["half"]), (["returned", 1], [], []))
+            line, = look["err"]
+            for word in words:
+                self.assertIn(word, line)
+
+    def works(self, host, act):
+        look = host.left(act)
+        self.assertEqual((look["exit"], look["err"], look["half"]), (["returned", 0], [], []))
+        return look
+
+    # clock engine and clock token
+
+    @staticmethod
+    def engine(host):
+        host.source, host.another = host.second()
+        return host.command("engine", host.home, host.source, host.another)
+
+    def test_h1_h2_clock_engine_is_cut(self):
+        def rows(host, before):
+            whole = host.left(host.command("engine", host.home, host.source, host.another))
+            with mock.patch.object(cleaner, "ROOT", host.home / "engine" / host.another):
+                self.assertEqual(cleaner.version(), host.another)  # the program runs from there
+            end = copy.deepcopy(host.plainly(before))
+            end["ledger"]["<another>"], end["notes"]["<another>"] = [], []
+            end["files"] |= {name.replace("<version>", "<another>"): file for name, file in before["files"].items()
+                             if name.startswith("<root>/home/engine/<version>/")}
+            self.same(host.plainly(whole), end)
+            return {1: host.plainly(before), 2: end}
+        self.assertEqual(self.sweep(self.engine, rows, lambda note: len({*note["engine"]} - {"part"}), locks=False),
+                         [("routine.clock_engine", "rename")])
+
+    def test_h1_the_engine_dies_inside_a_git_of_clock_engine(self):
+        for command in ("cat-file", "clone", "checkout"):
+            for then in ("true", "exit 1", "mkdir -p part/x; touch part/x/y; exit 1"):
+                with self.subTest(command, then=then), contextlib.closing(Installs()) as host:
+                    act = self.engine(host)
+                    host.dying(command, f'cd "$2"; {then}')
+                    before = host.look()
+                    first = host.left(act)
+                    self.assertEqual(first["exit"], ["killed"])
+                    self.same(host.plainly(first), host.plainly(before))
+                    self.assertIn(first["half"], ([], ["<root>/home/engine/part"]))
+                    self.works(host, act)
+                    self.assertEqual(sorted(os.listdir(host.home / "engine")), sorted([host.version, host.another]))
+
+    def test_h2_a_revision_that_is_not_in_the_source(self):
+        with contextlib.closing(Installs()) as host:
+            self.engine(host)
+            self.refuses(host, host.command("engine", host.home, host.source, "a" * 40))
+            self.refuses(host, host.command("engine", host.home, host.book / "gone", host.another))
+            # One that no branch of the source leads to, as after a fetch there.
+            host.git(host.source, "reset", "-q", "--hard", "HEAD~1")
+            self.works(host, host.command("engine", host.home, host.source, host.another))
+
+    def test_h1_clock_engine_makes_a_home(self):
+        with contextlib.closing(Installs()) as host:
+            home = host.folder / "new"
+            self.works(host, host.command("engine", home, host.tool, host.version))
+            self.assertEqual((stat.S_IMODE(home.stat().st_mode), sorted(os.listdir(home))), (0o700, ["engine", "lock"]))
+
+    def test_h3_clock_token_is_cut(self):
+        for old in (pilot.TOKEN, None):
+            def prepare(host):
+                host.token(old)
+                return host.command("token", host.home, text="another-token\n")
+
+            def rows(host, before):
+                end = copy.deepcopy(host.plainly(before))
+                end["files"]["<root>/home/token"] = ["0o600", "another-token"]
+                return {old or "": host.plainly(before), "another-token": end}
+            with self.subTest(old=old):
+                self.assertEqual(self.sweep(prepare, rows, lambda note: note["token"], locks=False),
+                                 [("routine._save", "replace")])
+
+    def test_h3_a_malformed_token(self):
+        with contextlib.closing(Installs()) as host:
+            for text in ("", "\n", "two words", "two\nlines"):
+                with self.subTest(text):
+                    self.refuses(host, host.command("token", host.home, text=text), "the token alone")
+
+    def test_the_lock_of_the_home(self):
+        with contextlib.closing(Installs()) as host:
+            act = self.engine(host)
+            with routine._alone(host.home / "lock"):
+                for one in (act, host.command("token", host.home, text="another-token")):
+                    self.refuses(host, one, routine.HOME_BUSY)
+            self.works(host, act)
+
+    # clock add
+
+    KEYS = (False, 0, 0, 0), (True, 0, 0, 0), (True, 1, 0, 0), (True, 1, 0, 1), (True, 1, 0, 2)
+
+    def test_h4_h5_clock_add_is_cut(self):
+        self.assertEqual(self.sweep(Host.add, lambda host, before: dict(zip(self.KEYS, host.installs(before)))),
+                         [("routine.clock_add", "rename"), ("routine._write", "replace"), *[("routine._save", "replace")] * 2])
+
+    def test_h4_the_engine_dies_inside_a_git_of_clock_add(self):
+        for command in ("init", "remote", "fetch", "checkout", "update-ref"):
+            for then in ("true", "exit 1"):
+                with self.subTest(command, then=then), contextlib.closing(Installs()) as host:
+                    host.dying(command, then)
+                    before = host.look()
+                    rows, first = host.installs(before), host.left(host.add())
+                    self.assertEqual(first["exit"], ["killed"])
+                    self.same(host.plainly(first), rows[0])
+                    self.same(host.plainly(self.works(host, host.add())), rows[4])
+
+    def test_h4_the_git_of_a_dead_clock_add_goes_on(self):
+        with contextlib.closing(Installs()) as host:
+            go = host.book / "go"
+            host.dying("fetch", f"while [ ! -e {go} ]; do sleep 0.01; done")
+            rows = host.installs(host.look())
+            try:
+                self.assertTrue(host.left(host.add())["alive"])
+                look = host.left(host.add())
+                self.assertEqual((look["exit"], look["err"]), (["returned", 1], [routine.BUSY]))
+            finally:
+                go.touch()
+            with routine._opened(host.place / "lock", os.O_RDWR) as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            self.same(host.plainly(self.works(host, host.add())), rows[4])
+
+    def test_h6_clock_add_refuses(self):
+        with contextlib.closing(Installs()) as host:
+            right = f"at commit {host.git(host.remote, 'rev-parse', 'HEAD')} its hash is {host.hash()}"
+            rows = host.installs(host.look())
+            look = host.left(host.add(pin="0" * 64))
+            self.assertEqual((look["exit"], look["err"]), (["returned", 1], [host.plain(f"{routine.UNPINNED}: {right}")]))
+            self.same(host.plainly(look), rows[1])
+            self.refuses(host, host.add(pin="0" * 64), host.plain(right))
+            self.refuses(host, host.add(schedule="0 20 * * *"), "cannot enroll look for team/one: the schedule in the rules")
+            host.id, id = host.first, host.installed()
+            self.same(host.plainly(host.look()), rows[4])
+            self.refuses(host, host.add(pin="0" * 64), host.plain(right))
+            self.refuses(host, host.add(schedule="0 20 * * *"), "another schedule")
+            self.works(host, self.engine(host))
+            for target in (SLUG, "Team/ONE"):
+                self.refuses(host, host.add(revision=host.another, target=target), "another revision has this pair")
+            self.assertEqual((os.listdir(host.home / "state"), sorted(os.listdir(host.place))),
+                             ([host.version], sorted(["lock", host.version])))
+            self.works(host, host.remove(id, day=4))
+            self.works(host, host.add(day=4, revision=host.another))  # it is free now
+
+    def test_h6_clock_add_from_a_program_that_is_not_the_home_s(self):
+        with contextlib.closing(Installs()) as host:
+            source, _ = host.second()
+            before = host.look()
+            for tool in (source, host.tool):
+                if tool == host.tool:
+                    (tool / "outcomes.py").write_text("# changed\n", encoding="utf-8")
+                    before = host.look()
+                look = host.left(lambda: (host.use(tool), host.add()())[1])
+                self.assertEqual((look["exit"], look["err"]), (["returned", 1], [routine.NOT_APPROVED]))
+                self.same(host.plainly(look), host.plainly(before))
+
+    def test_h6_names_that_would_leave_the_home(self):
+        with contextlib.closing(Installs()) as host:
+            for target in ("team", "../one", "team/..", "team/one/two", "team/one\n"):
+                self.refuses(host, host.add(target=target), "owner/repo")
+            host.name = "../look"
+            self.refuses(host, host.add(), "owner/repo")
+
+    def test_h6_a_target_without_rules_or_out_of_reach(self):
+        with contextlib.closing(Installs()) as host:
+            (host.remote / ".cleaners.toml").rename(host.book / "rules")
+            host.push({})
+            look = host.left(host.add(pin="0" * 64))
+            self.assertEqual((look["exit"], look["err"]), (["returned", 1], ["the target has no .cleaners.toml at commit <tip>"]))
+            (host.book / f"github.com/{SLUG}.git").unlink()
+            self.refuses(host, host.add(pin="0" * 64), routine.STALE)
+
+    def test_h7_clock_add_gives_another_pin(self):
+        with contextlib.closing(Installs()) as host:
+            host.installed()
+            before = host.look()
+            self.same(host.plainly(self.works(host, host.add())), host.plainly(before))
+            host.push({".cleaners.toml": (host.remote / ".cleaners.toml").read_text(encoding="utf-8") + "# more\n"})
+            before = host.look()
+            end = copy.deepcopy(host.plainly(before))
+            end["clocks"][-1]["pin"] = host.hash()
+            end["copy"] = host.fetched({"requests": []})["copy"]
+            for _ in range(2):
+                look = self.works(host, host.add())
+                self.assertEqual(look["out"], ["<look 1>"])
+                self.same(host.plainly(look), end)
+
+    @staticmethod
+    def uncertain(host):
+        host.installed()
+        host.push({"a.md": "bad\n"})
+        host.makes = False
+        row = host.left(host.run())["slots"][host.slot()]
+        assert (row["state"], row["hold"]) == ("uncertain", 1), row
+        return host.add(day=3)
+
+    def test_h11_clock_add_on_a_pair_with_an_uncertain_slot(self):
+        self.assertEqual(self.sweep(self.uncertain, lambda host, before: {self.KEYS[4]: host.plainly(before)},
+                                    hows=(FileNotFoundError, KILL)), [])
+
+    def test_h11_a_state_is_made_anew_only_when_there_is_none(self):
+        with contextlib.closing(Installs()) as host:
+            self.uncertain(host)
+            before, real = host.look(), routine._file
+
+            def add():
+                def once(folder, name, mode):
+                    if name == "routine.db" and "enroll" in Failing.within(types.SimpleNamespace(modules=(routine,))):
+                        raise FileNotFoundError("injected")
+                    return real(folder, name, mode)
+                routine._file = once
+                return host.add(day=3)()
+            look = host.left(add)
+            self.assertEqual((look["exit"], look["err"]), (["returned", 1], [routine.NO_STATE]))
+            self.same(host.plainly(look), host.plainly(before))
+
+    def test_h5_the_units_on_weekdays_and_with_an_odd_path(self):
+        units = routine._units(pathlib.Path('/a b/50%/"c"\\$HOME'), "r", "id", "7 18 * * 1-5")
+        self.assertIn("\nOnCalendar=Mon..Fri *-*-* 18:07:00 UTC\n", units["timer"])
+        home = '/a b/50%%/\\"c\\"\\\\$HOME'
+        self.assertIn(f'"{home}/engine/r/routine.py" clock run "{home}" id\n', units["service"])
+
+    # clock remove
+
+    @staticmethod
+    def removal(host):
+        host.installed()
+        row = host.left(host.run())["slots"][host.slot()]
+        assert row["state"] == "noop", row
+        return host.remove(host.id, day=4, time="20:00")
+
+    def test_h9_clock_remove_is_cut(self):
+        keys = (True, 1, 0, 2), (True, 1, 1, 2), (True, 1, 1, 1), (True, 1, 1, 0), (False, 1, 1, 0)
+        self.assertEqual(self.sweep(self.removal, lambda host, before: dict(zip(keys, host.removes(before)))),
+                         [("routine._write", "replace"), *[("routine.clock_remove", "unlink")] * 2,
+                          ("routine.clock_remove", "rename")])
+
+    def test_h9_a_copy_that_is_removed_in_part(self):
+        with contextlib.closing(Installs()) as host:
+            act, real = self.removal(host), shutil.rmtree
+            end = host.removes(host.look())[5]
+
+            def cut():
+                def rmtree(folder):
+                    real(folder / ".git/objects")
+                    os.kill(os.getpid(), signal.SIGKILL)
+                shutil.rmtree = rmtree
+                return act()
+            first = host.left(cut)
+            self.assertEqual((first["exit"], first["half"]), (["killed"], ["<root>/home/pairs/look/team/one/part"]))
+            self.same(host.plainly(first), end)
+            self.same(host.plainly(self.works(host, act)), end)
+
+    def test_h9_what_a_cut_clock_add_left(self):
+        with contextlib.closing(Installs()) as host:
+            host.installed()
+            (host.units / f"cleaners-{host.id}.timer").rename(host.units / f"cleaners-{host.id}.timer.new")
+            self.works(host, host.remove(host.id, day=4))
+            self.assertEqual(os.listdir(host.units), [])
+
+    def test_h8_clock_remove_refuses(self):
+        with self.subTest("held"), contextlib.closing(Installs()) as host:
+            self.uncertain(host)
+            act = host.remove(host.id, day=3)
+            self.refuses(host, act, "unresolved")
+            host.there(host.issue())
+            self.works(host, host.command("settle", host.home, host.id, day=3))
+            self.works(host, act)
+            self.assertEqual(host.far(), (False, 1, 1, 0))
+        with self.subTest("running, and then this minute's slot was used"), contextlib.closing(Installs()) as host:
+            id = host.installed()
+            with routine._alone(host.place / "lock"):
+                self.refuses(host, host.remove(id, day=4), routine.BUSY)
+            host.left(host.run())
+            self.refuses(host, host.remove(id, day=2, time="19:00"), "used its slot")
+            self.works(host, host.remove(id, day=2, time="19:01"))
+            self.assertEqual(host.far(), (False, 1, 1, 0))
+        with self.subTest("another state's id, and none of the clock's"), contextlib.closing(Installs()) as host:
+            self.refuses(host, host.remove("0" * 32), "does not belong to the clock")
+
+    def test_h10_clock_remove_leaves_all_the_rest(self):
+        with contextlib.closing(Installs()) as host:
+            self.works(host, self.engine(host))
+            (host.home / "value").mkdir()
+            (host.home / "value/records").write_text("minutes", encoding="utf-8")
+            act = self.removal(host)
+            end = host.removes(host.look())[5]
+            self.assertIn("<root>/home/value/records", end["files"])
+            self.assertTrue(any(name.startswith("<root>/home/engine/<another>/") for name in end["files"]))
+            for _ in range(2):
+                look = self.works(host, act)
+                self.same(host.plainly(look), end)
+                self.assertEqual(look["lock"], ["0o600", ""])
+
+    @classmethod
+    def twice(cls, host):
+        """The old id's removal, once the pair is there again."""
+        act, old = cls.removal(host), host.id
+        host.left(act)
+        assert host.installed(day=4, time="20:01") != old
+        return host.remove(old, day=5)
+
+    def test_h12_an_old_id_is_removed_once_more(self):
+        self.assertEqual(self.sweep(self.twice, lambda host, before: {(True, 2, 1, 2): host.plainly(before)},
+                                    hows=(FileNotFoundError, KILL)), [])
+        with contextlib.closing(Installs()) as host:
+            act = self.twice(host)
+            host.words |= {host.first: "<earlier id>", host.id: "<id>"}
+            self.works(host, act)
+            before = host.look()
+            self.same(host.left(host.run(5)), host.noop(before))
+
+    # clock settle
+
+    def test_s12_s13_clock_settle(self):
+        with contextlib.closing(Host()) as host:
+            host.patch(mock.patch.dict(os.environ, {"GH_TOKEN": "inherited"}))
+            host.makes = False
+            settle = host.command("settle", host.home, host.id, time="18:15")
+            first = host.left(host.run())
+            second = host.left(settle)
+            self.same(second, host.settled(first, []) | {
+                "exit": ["returned", 1], "out": [f"{host.slot()} uncertain: {SAID['uncertain']}"]})
+            host.there(host.issue())
+            third = host.left(settle)
+            self.same(third, host.settled(second, [host.issue()], "text") | {
+                "exit": ["returned", 0], "out": [f"{host.slot()} created: {SAID['created']}"]})
+            self.same(host.left(settle), third | {"exit": ["returned", 1], "out": [], "err": ["<id> holds nothing"]})
+
+
+class Together(Rows):
+    """M4 and M5: pairs of one minute, installed by the commands. A look knows a slot by its time alone, so these read the rows."""
+
+    def add(self, host, target=SLUG, **more):
+        look = host.left(host.add(target=target, **more))
+        self.assertEqual((look["exit"], look["err"]), (["returned", 0], []))
+        return (host.book / "stdout").read_text(encoding="utf-8").strip()
+
+    def ran(self, host, revision, id):
+        """(the slot, its row in starts, its attempt) of this pair's one run."""
+        state = host.home / "state" / revision
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.deserialize((state / "routine.db").read_bytes())
+            db.row_factory = sqlite3.Row
+            (slot,), (start,) = ([dict(row) for row in db.execute(f"SELECT * FROM {table} WHERE pair = ?", (id,))]
+                                 for table in ("slots", "starts"))
+        (at, attempt), = json.loads((state / f"{id}.attempts").read_bytes()).items()
+        self.assertEqual({slot["slot"], start["slot"], at}, {"2026-12-02T18:00:00+00:00"})
+        return slot, start, attempt
+
+    def recorded(self, host, revision, id, state, target=SLUG, **facts):
+        sent = "attempted" if state == "created" else "not_sent"
+        slot, start, attempt = self.ran(host, revision, id)
+        self.assertEqual(slot, {"pair": id, "slot": slot["slot"], "state": state, "reason": SAID[state], "hold": 0,
+                                "transmission": sent, "resolution": None, "evidence": None})
+        self.assertEqual(start, {"pair": id, "slot": slot["slot"], "began": "2026-12-02T18:00:30+00:00", "revision": revision,
+                                 "destination": "live", "allowed": 1} | facts)
+        self.assertEqual(attempt, {"repo": f"github.com/{target}", "level": "report", "version": revision, "evidence": True,
+                                   "simulated": False})
+
+    def test_m4_two_repositories_two_revisions_one_minute(self):
+        def worse(source):
+            for file in ("cleaner.toml", "detect.py"):
+                file = source / "cleaners/look" / file
+                file.write_text(file.read_text(encoding="utf-8").replace(": bad", ": worse"), encoding="utf-8")
+        with contextlib.closing(Installs()) as host:
+            source, another = host.second(worse)
+            self.assertEqual(host.left(host.command("engine", host.home, source, another))["exit"], ["returned", 0])
+            rules, host.at = host.rules(name="look"), "18:00"
+            host.push({".cleaners.toml": rules, "a.md": "bad\n"})
+            two = host.target("two", "team/two")
+            host.commit(two, {".cleaners.toml": rules, "a.md": "bad\n"})
+            (host.book / "github.com/team/two.git").symlink_to(two)
+            pairs = [(host.version, SLUG, "bad"), (another, "team/two", "worse")]
+            ids = [self.add(host, target, revision=revision, day=1, time="23:30") for revision, target, _ in pairs]
+            for (revision, _, _), id in zip(pairs, ids):
+                look = host.left(host.command("run", host.home, id, time="18:00", revision=revision))
+                self.assertEqual((look["exit"], look["err"]), (["returned", 0], []))
+            for (revision, target, word), id in zip(pairs, ids):
+                self.recorded(host, revision, id, "created", target, at_tip=None, writes=1, known_by="reply")
+                runs = host.home / "engine" / revision / "runs"
+                note, = [file for file in runs.glob("*.txt")]
+                self.assertEqual(note.read_text(encoding="utf-8"), f"a.md: {word}\n")
+                line = json.loads((runs / "ledger.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual((line["version"], line["repo"], line["outcome"]), (revision, f"github.com/{target}", "reported"))
+                issue, = host.hub.read()["issues"][target]
+                self.assertEqual(issue["body"], f"The cleaner `look` found 1:\n\n    a.md: {word}")
+            self.assertEqual(sum(request[0] == "POST" for request in host.hub.read()["log"]), 2)
+
+    def test_m5_the_first_three_runs_of_a_new_program_at_once(self):
+        with contextlib.closing(Installs()) as host:
+            source, another = host.second()
+            for act in (host.command("engine", host.home, source, another), host.remove(host.first, day=3)):
+                self.assertEqual(host.left(act)["exit"], ["returned", 0])
+            names, rule = ("docs-refs", "look", "bold"), 'enabled = true\nlevel = "report"\nschedule = "0 18 * * *"\n'
+            host.push({".cleaners.toml": '[privacy]\nproviders = ["claude"]\n' + "".join(
+                f"[cleaners.{name}]\n{rule}outputs = {{ issue = 1 }}\n" for name in names)})
+            ids = []
+            for name in names:
+                host.about(name, "18:00")
+                ids.append(self.add(host, revision=another, day=1, time="23:30"))
+            out, starts, planted = [host.book / f"out{number}" for number in range(3)], len(host.look()["detectors"]), 0
+            pids = []
+            for name, id, file in zip(names, ids, out):
+                host.about(name, "18:00")
+                planted += len(host.cases)
+                pids.append(sweeping.launch(host.command("run", host.home, id, time="18:00", revision=another), file))
+            self.assertEqual([sweeping.land(*one) for one in zip(pids, out)], [("returned", 0)] * 3)
+            for id in ids:
+                self.recorded(host, another, id, "noop", at_tip=1, writes=0, known_by=None)
+            runs = host.home / "engine" / another / "runs"
+            self.assertEqual(os.listdir(runs), ["ledger.jsonl"])
+            lines = [json.loads(line) for line in (runs / "ledger.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(sorted((line["cleaner"], line["version"], line["outcome"]) for line in lines),
+                             sorted((name, another, "noop") for name in names))
+            self.assertEqual(len(host.look()["detectors"]) - starts, planted + 3)
 
 
 if __name__ == "__main__":
