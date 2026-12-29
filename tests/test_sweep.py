@@ -204,7 +204,8 @@ def work(make, calls, trials):
 def sweep(make, hows=HOWS):
     """([(call, note), ...], the facts without a failure, [(number, how, facts), ...]). A call is (function, called, place).
 
-    make() gives a fresh Stage: one here, in the calling process, and one per worker. The caller compares the ends with its own table.
+    make() gives a fresh Stage: one here, in the calling process, and one per worker. The caller compares the ends with its
+    own table. A trial that hung, or that a kill did not end, fails the sweep.
     """
     stage = make()
     try:
@@ -255,6 +256,7 @@ SHAPES = {"contradictory": lambda made: made | {"node_id": f"I_Abc{made['number'
           "nameless": lambda made: {"message": "x"},
           "lost": lambda made: None}
 FOUR = ("contradictory", "partial", "agreeing", "non-object")
+PERSON = "a person looked"  # the evidence of a resolution that no read stands behind
 HOLDS, NONE_SAVED, NOT_KEPT = "holds nothing", "no saved report", "could not be kept"
 REFUSALS = (HOLDS, NONE_SAVED, NOT_KEPT, "another destination", "still running", "settles nothing", "needs evidence",
             "can only be acknowledged", "sent nothing")
@@ -269,7 +271,8 @@ def refusal(error):
 
 
 class Connection:
-    """http.client's connection to the destination of the lab, which logs each list of issues that was read whole."""
+    """http.client's connection to the destination of the lab. It logs each list of issues that was read whole: whether that
+    was after the send began, and whether it held exactly one issue that is the report."""
 
     def __init__(self, lab):
         self.lab, self.hub = lab, lab.hub
@@ -288,9 +291,10 @@ class Connection:
 
     def read(self):
         if self.method == "GET" and "/issues?" in self.path:
-            exact = [issue for issue in self.answer if isinstance(issue, dict)
-                     and (issue["title"], issue["body"]) == (pilot.TITLE, BODY)]
-            self.hub.change(lists=self.lab.lists() + [[self.hub.count("POST"), len(exact)]])
+            exact = [issue for issue in self.answer if isinstance(issue, dict) and "pull_request" not in issue
+                     and issue["title"] == pilot.TITLE and (issue["body"] or "").replace("\r\n", "\n").strip() == BODY]
+            alone = len(exact) == 1 and {"name": LABEL} in exact[0]["labels"]
+            self.hub.change(lists=self.lab.lists() + [[self.lab.saved() or self.lab.sent(), alone]])
         return json.dumps(self.answer).encode()
 
     def close(self):
@@ -336,6 +340,7 @@ class Lab(pilot.Base):
         self.kept = {folder: {file.name: file.read_bytes() for file in folder.iterdir()} if folder.exists() else None
                      for folder in (self.state, self.tool / "runs")}
         self.kept_hub = self.hub.file.read_bytes()
+        self.past, self.reads = self.attempts(self.id), len(self.lists())
 
     def restore(self):
         for folder, files in self.kept.items():
@@ -364,8 +369,16 @@ class Lab(pilot.Base):
     def lists(self):
         return self.hub.read()["lists"]
 
-    def earlier(self):
-        return pilot.slot(1) in self.attempts(self.id)
+    def records(self):
+        """What is wrong with the record of the attempts: an earlier one that is not as it was, and how the version and the
+        evidence of this one differ from a run without a failure."""
+        rows = self.attempts(self.id)
+        wrong = [f"changed the attempt of {slot}" for slot in self.past if rows.get(slot) != self.past[slot]]
+        if pilot.slot(2) not in rows:
+            return wrong + (["sent with no record of the attempt"] if self.sent() else [])
+        usual, this = {"version": self.version, "evidence": True}, rows[pilot.slot(2)]
+        differs = {field: this[field] for field in usual if this[field] != usual[field]}
+        return wrong + ([differs] if differs else [])
 
     # When a failure comes, and what else can happen at a call
 
@@ -397,7 +410,7 @@ class Lab(pilot.Base):
         except routine.Refused as error:
             return refusal(error)
 
-    def resolve(self, disposition, evidence="a person looked"):
+    def resolve(self, disposition, evidence=PERSON):
         try:
             return routine.resolve(self.state, self.id, pilot.slot(2), disposition, evidence) or "resolved"
         except routine.Refused as error:
@@ -452,10 +465,24 @@ class Lab(pilot.Base):
         end = apart(lambda: [self.reconcile(where), self.reconcile(where)], self.out)
         return end[1] if end[0] == "returned" else [end[0]] * 2
 
+    def judge(self, where="lab"):
+        """What every trial must show after its stretch: [writes, reconcile, reconcile again], and then, only when there is
+        any, what no row of the table allows."""
+        stored, during = self.row(), self.lists()[self.reads:]
+        after, now = self.twice(where), self.row()
+        later, wrong = self.lists()[self.reads + len(during):], self.records()
+        # The stretch and the new processes answer for their own reads. What a person resolved needs none.
+        read = stored[0] == "created" or stored[3] == "created" and stored[4] != PERSON
+        for created, lists in ((read, during), ("created" in after, later)):
+            if created and [True, True] not in lists:
+                wrong.append("created without a read")
+        if now != ((stored[0], False, stored[2], "created", now[4]) if "created" in after else stored):
+            wrong.append(f"reconcile stored {now}")
+        return [self.hub.count("POST"), *after, *wrong]
+
     def end(self, ended):
-        """[what the caller got, slot, held, writes, reconcile, reconcile again] after a tick."""
-        row, after = self.row(), self.twice()
-        return [ended, *(row[:2] if row else (None, None)), self.hub.count("POST"), *after]
+        """[what the caller got, slot, held, and what judge says] after a tick."""
+        return [ended, *self.row()[:2], *self.judge()]
 
 
 def told(end):
@@ -474,7 +501,6 @@ class Stretch(Stage):
         if left:
             left(self.lab)
             self.lab.keep()
-        self.reads = len(self.lab.lists())
 
     def reset(self):
         self.lab.restore()
@@ -503,14 +529,7 @@ class Tick(Stretch):
         return self.lab.tick()
 
     def facts(self, end):
-        during = self.lab.lists()
-        got = self.lab.end(told(end))
-        after = self.lab.lists()[len(during):]
-        # Without the read behind it, a created is a wrong end, whatever the row allows.
-        confirmed = any(exact == 1 for _, exact in after)
-        if got[1] == "created" and [1, 1] not in during or "created" in got[4:] and not confirmed:
-            got.append("created without a read")
-        return got + ([] if self.lab.earlier() else ["no earlier record"])
+        return self.lab.end(told(end))
 
 
 class Checks(Tick):
@@ -535,16 +554,8 @@ class Read(Stretch):
         return self.lab.reconcile()
 
     def facts(self, end):
-        row, during = self.lab.row(), self.lab.lists()[self.reads:]
-        after = self.lab.twice()
-        got = [told(end), row[1], self.lab.hub.count("POST"), *after]
-        later = self.lab.lists()[self.reads + len(during):]
-        for created, lists in ((row[3], during), ("created" in after, later)):
-            if created and not any(exact == 1 for _, exact in lists):
-                got.append("created without a read")
-        if row[3] != (None if row[1] else "created"):
-            got.append(f"resolved as {row[3]}")
-        return got + ([] if self.lab.earlier() else ["no earlier record"])
+        _, held, _, resolution, _ = self.lab.row()
+        return [told(end), held, resolution, *self.lab.judge()]
 
 
 class Resolution(Stretch):
@@ -558,7 +569,7 @@ class Resolution(Stretch):
         return self.lab.resolve(self.disposition)
 
     def facts(self, end):
-        return [self.lab.row(), self.lab.hub.count("POST"), self.lab.earlier()]
+        return [told(end), self.lab.row(), *self.lab.judge()]
 
 
 class Next(Stretch):
@@ -574,7 +585,7 @@ class Next(Stretch):
     def facts(self, end):
         new = self.lab.row(3)
         again = None if new else told(apart(lambda: self.lab.tick(3), self.out))
-        return [self.lab.row(), new and new[:2], again, self.lab.hub.count() - self.requests, self.lab.earlier()]
+        return [told(end), self.lab.row(), new and new[:2], again, self.lab.hub.count() - self.requests, *self.lab.records()]
 
 
 def killed_at(function, called, when):
@@ -634,6 +645,19 @@ def moment(call, note):
     return "T1" if "record" in note["within"] else "T4"
 
 
+def unversioned(call, note, how):
+    """F5: the run goes on as version unknown, with no evidence."""
+    return "version" in note["within"] and call[1] != "exists" and how is cleaner.Occupied
+
+
+def unnamed(call, note, how):
+    """The run goes on as one of a local folder, with no evidence, and is blocked because that has no place on GitHub."""
+    return "repo_name" in note["within"] and how is cleaner.Occupied
+
+
+UNPROVEN, LOCAL = {"version": "unknown", "evidence": False}, {"evidence": False}
+
+
 def free(call, note, how, dead=False):
     """True for an error that answers no check, or says what is so. The end is then the one without a failure."""
     function, called, _ = call
@@ -643,7 +667,7 @@ def free(call, note, how, dead=False):
             or (function, called) == ("cleaner.github", "close")  # F2
             or function in ("routine._write", "routine._save") and called == "unlink" and how is FileNotFoundError  # F3
             or dead and "_live" in note["within"] and how is FileNotFoundError  # F4
-            or "version" in note["within"] and called != "exists" and how is cleaner.Occupied)  # F5
+            or unversioned(call, note, how))
 
 
 # On the first attempt of all there is no record and no ledger, so a missing-file error at the look for one says what is so:
@@ -716,19 +740,19 @@ class Loops(unittest.TestCase):
     def reads(self, shape, left, writes, held):
         """R1 to R3. held is what the next two calls of reconcile give while the slot is held."""
         calls, whole, trials = sweep(lambda: Read(shape, left))
-        resolved, after = held[0] == "created", [False, writes, HOLDS, HOLDS]
-        self.assertEqual(whole, ["created", *after] if resolved else ["uncertain", True, writes, *held])
+        resolved, after = held[0] == "created", [False, "created", writes, HOLDS, HOLDS]
+        self.assertEqual(whole, ["created", *after] if resolved else ["uncertain", True, None, writes, *held])
         self.assertEqual(any(not note["held"] for _, note in calls), resolved)
 
         def allowed(call, note, how):
             if not note["held"]:  # after the put
                 return [[what, *after] for what in (("killed",) if how == KILL else ("raised", "created"))]
             if how == KILL:
-                return [["killed", True, writes, *held]]
+                return [["killed", True, None, writes, *held]]
             if free(call, note, how, dead=True):
                 return [whole]
             # The lab shows a Refused of the routine, which is raised too, by its words or its name.
-            return [[what, True, writes, *held] for what in
+            return [[what, True, None, writes, *held] for what in
                     (("uncertain",) if confirming(call, note) else ("raised", NONE_SAVED, "Refused"))]
         self.compare(trials, calls, allowed)
 
@@ -753,25 +777,38 @@ class Loops(unittest.TestCase):
             for disposition in ("created", "failed"):
                 with self.subTest(shape, disposition=disposition):
                     calls, whole, trials = sweep(lambda: Resolution(disposition, shape=shape, left=after_the_claims))
-                    before = [("interrupted", True, None, None, None), 1, True]
-                    after = [("interrupted", False, None, disposition, "a person looked"), 1, True]
-                    self.assertEqual(whole, after)
-                    self.compare(trials, calls, lambda call, note, how:
-                                 [after if not note["held"] or free(call, note, how, dead=True) else before])
+                    before = [("interrupted", True, None, None, None), 1, *later(shape)]
+                    after = [("interrupted", False, None, disposition, PERSON), 1, HOLDS, HOLDS]
+                    self.assertEqual(whole, ["resolved", *after])
+
+                    def allowed(call, note, how):
+                        if free(call, note, how, dead=True):
+                            return [whole]
+                        if how == KILL:
+                            return [["killed", *(before if note["held"] else after)]]
+                        # Who is told that it is resolved must find it so.
+                        return ([["raised", *before], ["Refused", *before]] if note["held"]
+                                else [["raised", *after], whole])
+                    self.compare(trials, calls, allowed)
 
     def test_r6_the_next_slot(self):
         old, new = ("interrupted", True, None, None, None), ("blocked", False)
-        recorded, unrecorded = [old, new, None, 0, True], [old, None, "blocked", 0, True]
+        recorded, unrecorded = [old, new, None, 0], [old, None, "blocked", 0]
         for shape in FOUR:
             with self.subTest(shape):
                 calls, whole, trials = sweep(lambda: Next(shape=shape, left=after_the_claims))
-                self.assertEqual(whole, recorded)
-                self.compare(trials, calls, lambda call, note, how: [recorded, *([] if note["next"] else [unrecorded])])
+                self.assertEqual(whole, ["blocked", *recorded])
+
+                def allowed(call, note, how):
+                    # Who is told that the new slot is blocked must find it recorded.
+                    broken = "killed" if how == KILL else "raised"
+                    return [[broken, *recorded], *([] if how == KILL else [whole]),
+                            *([] if note["next"] else [[broken, *unrecorded]])]
+                self.compare(trials, calls, allowed)
 
     def checks(self, first):
         calls, whole, trials = sweep(lambda: Checks(real=True, first=first))
-        extra = ["no earlier record"] if first else []
-        self.assertEqual(whole, said("agreeing") + extra)
+        self.assertEqual(whole, said("agreeing"))
 
         def absent(call, note, how):
             if not first or how is not FileNotFoundError or call[:2] not in TRULY_ABSENT:
@@ -780,13 +817,13 @@ class Loops(unittest.TestCase):
 
         def allowed(call, note, how):
             if how == KILL:  # Q3
-                ends = [["killed", "interrupted", True, 0, NONE_SAVED, NONE_SAVED]]
-            elif free(call, note, how) or absent(call, note, how):  # Q2
-                ends = [said("agreeing")]
-            else:
-                ends = [["blocked", "blocked", False, 0, HOLDS, HOLDS], ["failed", "failed", False, 0, HOLDS, HOLDS],
-                        ["raised", "interrupted", True, 0, NONE_SAVED, NONE_SAVED]]
-            return [end + extra for end in ends]
+                return [["killed", "interrupted", True, 0, NONE_SAVED, NONE_SAVED]]
+            if unversioned(call, note, how):  # Q2
+                return [[*said("agreeing"), UNPROVEN]]
+            if free(call, note, how) or absent(call, note, how):
+                return [said("agreeing")]
+            return [BLOCKED, FAILED, ["raised", "interrupted", True, 0, NONE_SAVED, NONE_SAVED],
+                    *([[*BLOCKED, LOCAL]] if unnamed(call, note, how) else [])]
         self.compare(trials, calls, allowed)
 
     def test_q1_to_q3_the_checks_before_a_send(self):
@@ -801,7 +838,9 @@ class Loops(unittest.TestCase):
         settled = [[state, False, 0, HOLDS, HOLDS] for state in ("reused", "blocked", "failed")]
         open_end = ["interrupted", True, 0, NONE_SAVED, NONE_SAVED]
         self.compare(trials, calls, lambda call, note, how: [
-            [what, *end] for end in [*settled, open_end] for what in (("killed",) if how == KILL else ("raised", end[0]))])
+            *([what, *end, *([UNPROVEN] if unversioned(call, note, how) else [])]
+              for end in [*settled, open_end] for what in (("killed",) if how == KILL else ("raised", end[0]))),
+            *([[*BLOCKED, LOCAL]] if unnamed(call, note, how) else [])])
 
     def test_z1_the_exits_do_not_depend_on_a_leftover(self):
         def exits(leftover):
@@ -888,10 +927,10 @@ ticks("N13", ["uncertain", "uncertain", True, 1, NOT_KEPT, NOT_KEPT], fault(OSEr
       fault(OSError, "routine._attempt", "unlink"), shape="contradictory")
 
 
-# The checks before a send. Each variant gives [what the caller got, slot, held, writes].
+# The checks before a send
 
 
-def checks(id, end, *variants, faults=(), evidence=None):
+def checks(id, end, *variants, faults=()):
     """Each variant changes a fresh lab before its tick. All of them end the same."""
     variants = variants or (lambda lab: None,)
 
@@ -900,17 +939,13 @@ def checks(id, end, *variants, faults=(), evidence=None):
         for change in variants:
             with contextlib.closing(Lab()) as lab:
                 change(lab)
-                got = told(lab.run(lab.tick, *(fault(lab) for fault in faults)))
-                ends.append([got, *lab.row()[:2], lab.hub.count("POST")])
-                if evidence is not None:
-                    ends[-1].append(lab.attempts(lab.id)[pilot.slot(2)]["evidence"])
-                if id != "K1" and not lab.earlier():
-                    ends[-1].append("no earlier record")
+                lab.past = lab.attempts(lab.id)  # K1 has none that can be read
+                ends.append(lab.end(told(lab.run(lab.tick, *(fault(lab) for fault in faults)))))
         return ends
-    ROWS[id] = run, [end + ([] if evidence is None else [evidence])] * len(variants)
+    ROWS[id] = run, [end] * len(variants)
 
 
-YES, BLOCKED, FAILED = ["created", "created", False, 1], ["blocked", "blocked", False, 0], ["failed", "failed", False, 0]
+BLOCKED, FAILED = ([state, state, False, 0, HOLDS, HOLDS] for state in ("blocked", "failed"))
 
 
 def answers(path, change):
@@ -1001,7 +1036,7 @@ def unlistable(lab):
     lab.must(os.access(runs, os.R_OK), False)
 
 
-checks("K0", YES)
+checks("K0", CREATED)
 checks("K1", BLOCKED, lambda lab: (lab.state / f"{lab.id}.attempts").write_text("[]", encoding="utf-8"))
 checks("K2", BLOCKED, rules_change(enabled="false", more=MORE), rules_change("propose", more="outputs = { issue = 1 }\n"),
        rules_change(more="outputs = { issue = 0 }\n"), faults=[fault("change_rules", "routine._attempt", "_attempts")])
@@ -1012,7 +1047,7 @@ checks("K6", FAILED, uncommitted)
 checks("K7", FAILED, patched(cleaner, "detect", refuses))
 checks("K8", FAILED, stuck)
 checks("K9", FAILED, patched(cleaner, "version", lambda: "bogus"))
-checks("K9b", YES, patched(cleaner, "version", lambda: "unknown"), evidence=False)
+checks("K9b", [*CREATED, UNPROVEN], patched(cleaner, "version", lambda: "unknown"))
 checks("K10", BLOCKED, lambda lab: lab.git(lab.repo, "remote", "set-url", "origin", "https://gitlab.com/team/one.git"))
 checks("K11", BLOCKED, token(""), token("two words"))
 checks("K12", BLOCKED, lambda lab: lab.found.append("x" * cleaner.ISSUE_LIMIT))
@@ -1022,15 +1057,16 @@ checks("K15", FAILED, answers("/issues", lambda _: {}), there(number=None), ther
 checks("K16", FAILED, repeating)
 checks("K17", BLOCKED, there(pilot.BODY), there(f"Another note.\n\n{pilot.BODY}"))
 checks("K18", FAILED, there(labels=()))
-checks("K19", ["reused", "reused", False, 0], there(), there(BODY.replace("\n", "\r\n")))
-checks("K20", YES, there(pull_request={}), there(title="Another title"), there(BODY + "s"))
+checks("K19", ["reused", "reused", False, 0, HOLDS, HOLDS], there(), there(BODY.replace("\n", "\r\n")))
+checks("K20", CREATED, there(pull_request={}), there(title="Another title"), there(BODY + "s"))
 checks("K21", BLOCKED, answers("", lambda _: {"permissions": {"push": False}}), answers("", lambda _: {}))
 checks("K22", BLOCKED, answers(f"/labels/{LABEL}", lambda _: {"name": "another", "archived_at": None}),
        answers(f"/labels/{LABEL}", lambda answer: answer | {"archived_at": "2026-12-01T00:00:00Z"}))
-checks("K24", ["raised", "interrupted", True, 0], faults=[fault(FileNotFoundError, "routine._attempts", "stat")])
+checks("K24", ["raised", "interrupted", True, 0, NONE_SAVED, NONE_SAVED],
+       faults=[fault(FileNotFoundError, "routine._attempts", "stat")])
 checks("K25", BLOCKED, linked_ledger, faults=[fault(FileNotFoundError, "routine._notes", "own_ledger")])
 checks("K25 opening", BLOCKED, linked_ledger, faults=[fault(FileNotFoundError, "cleaner.own_ledger", "open")])
-checks("K25b", YES, unlistable)
+checks("K25b", CREATED, unlistable)
 
 
 @row("K23", ["sent", "refused", 1])
@@ -1051,16 +1087,16 @@ def a_second_send():
 
 
 def reading(id, end, *variants, where="lab"):
-    """Each variant changes the lab. It gives [reconcile, reconcile again, writes]."""
+    """Each variant changes the lab. It gives what judge says."""
     def run():
         ends = []
         for change in variants:
             with contextlib.closing(Lab()) as lab:
                 with_the_process(lab)
                 change(lab)
-                ends.append([*lab.twice(where), lab.hub.count("POST")])
+                ends.append(lab.judge(where))
         return ends
-    ROWS[id] = run, [[end, HOLDS if end == "created" else end, 1]] * len(variants)
+    ROWS[id] = run, [[1, end, HOLDS if end == "created" else end]] * len(variants)
 
 
 def issues(change):
@@ -1125,11 +1161,11 @@ reading("L18", "uncertain", beside(title="x", number=None))
 
 
 def next_slot(left, shape):
-    """[the tick at the next slot, its requests, all writes]"""
+    """[the tick at the next slot, its requests, all writes, and what is wrong with the record of the attempts]"""
     with contextlib.closing(Lab(shape)) as lab:
         left(lab)
         requests = lab.hub.count()
-        return [told(lab.run(lambda: lab.tick(3))), lab.hub.count() - requests, lab.hub.count("POST")]
+        return [told(lab.run(lambda: lab.tick(3))), lab.hub.count() - requests, lab.hub.count("POST"), *lab.records()]
 
 
 @row("H1", [["blocked", 0, 1]] * 2)
@@ -1139,7 +1175,8 @@ def the_slot_after_a_hold():
 
 @row("H2", ["reused", 1])
 def the_slot_after_a_confirmed_report():
-    return next_slot(ended("created"), "agreeing")[::2]
+    got, _, *rest = next_slot(ended("created"), "agreeing")
+    return [got, *rest]
 
 
 def meanwhile(act, *faults):
@@ -1165,14 +1202,15 @@ def resolve_during_the_send():
 
 
 def resolving(left, *steps, shape="agreeing", faults=()):
-    """[what each resolve gives, ..., held, resolution]. A step is what resolve gets: a disposition, or evidence too."""
+    """[what each resolve gives, ..., held, resolution, and what judge says]. A step is what resolve gets: a disposition, or
+    evidence too."""
     with contextlib.closing(Lab(shape)) as lab:
         left(lab)
         got = [told(lab.run(lambda: lab.resolve(*step), *faults)) for step in steps]
-        return [*got, lab.row()[1], lab.row()[3]]
+        return [*got, lab.row()[1], lab.row()[3], *lab.judge()]
 
 
-@row("H14", [["still running", *CREATED], ["resolved", False, "failed"], ["resolved", False, "failed"]])
+@row("H14", [["still running", *CREATED], *[["resolved", False, "failed", 1, HOLDS, HOLDS]] * 2])
 def resolve_with_one_missing_file_error_at_the_lock():
     def no_lock(lab):
         after_the_claims(lab)
@@ -1182,12 +1220,12 @@ def resolve_with_one_missing_file_error_at_the_lock():
             *(resolving(left, ["failed"], faults=[missing]) for left in (after_the_claims, no_lock))]
 
 
-@row("H7", ["resolved", False, "failed"])
+@row("H7", ["resolved", False, "failed", 1, HOLDS, HOLDS])
 def resolve_after_an_interruption():
     return resolving(after_the_claims, ["failed"])
 
 
-@row("H8", [HOLDS, False, None])
+@row("H8", [HOLDS, False, None, 1, HOLDS, HOLDS])
 def resolve_a_free_slot():
     return resolving(ended("created"), ["failed"])
 
@@ -1200,26 +1238,25 @@ def answered(disposition, transmission):
     return left
 
 
-@row("H9", ["can only be acknowledged", "resolved", False, "blocked"])
+@row("H9", ["can only be acknowledged", "resolved", False, "blocked", 0, HOLDS, HOLDS])
 def resolve_a_refusal():
     return resolving(answered("blocked", "attempted"), ["created"], ["blocked"])
 
 
-@row("H10", ["sent nothing", True, None])
+@row("H10", ["sent nothing", True, None, 0, NONE_SAVED, NONE_SAVED])
 def resolve_as_created_what_sent_nothing():
     return resolving(answered("uncertain", "not_sent"), ["created"])
 
 
-@row("H13", ["settles nothing", "needs evidence", True, None])
+@row("H13", ["settles nothing", "needs evidence", True, None, 1, *UNKNOWN])
 def resolve_without_an_answer():
     return resolving(ended("uncertain"), ["uncertain"], ["created", " "], shape="contradictory")
 
 
-@row("H11", ["raised", "interrupted", True, 0])
+@row("H11", ["raised", "interrupted", True, 0, NONE_SAVED, NONE_SAVED])
 def an_answer_that_contradicts_itself():
     with contextlib.closing(Lab()) as lab:
-        got = told(lab.run(lambda: lab.due({"disposition": "created", "transmission": "not_sent"})))
-        return [got, *lab.row()[:2], lab.hub.count("POST")]
+        return lab.end(told(lab.run(lambda: lab.due({"disposition": "created", "transmission": "not_sent"}))))
 
 
 class Rows(unittest.TestCase):
