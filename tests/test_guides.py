@@ -37,6 +37,15 @@ class Guides(unittest.TestCase):
             spans.append(set(re.findall(r"`[^`]+`", paragraph)))
         self.assertEqual(*spans)
 
+    def test_both_guides_name_the_inputs_rules_key(self):
+        for name, title in (("README.md", "Make your own cleaner"), ("README.pt-BR.md", "Criar o seu cleaner")):
+            with self.subTest(name):
+                section = (ROOT / name).read_text(encoding="utf-8").split(f"\n## {title}\n")[1].split("\n## ")[0]
+                named = [text for text in section.split("\n\n") if "`cleaners.<id>.inputs`" in text]
+                self.assertEqual(len(named), 1)
+                for phrase in ("`.cleaners.toml`", '`inputs = ["github.pulls"]`', "`blocked`"):
+                    self.assertIn(phrase, named[0])
+
 
 if __name__ == "__main__":
     unittest.main()
