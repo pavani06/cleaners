@@ -546,9 +546,10 @@ def run_due(state, id, clock, callback, mark="", run=None):
     """Call callback((repo, cleaner), slot) if this minute is an unused slot of the id and its rules allow it now.
 
     callback returns a receipt: a dict with `disposition`, one of DISPOSITIONS, `transmission`, one of TRANSMISSIONS, and
-    an optional `reason`; of its other keys only `facts` is read, a dict with what else is known for the row in starts. A plain disposition counts as an unknown transmission. The id is
-    held after uncertain, after blocked unless not_sent, and after a receipt of failed, noop or local_only unless not_sent.
-    created and reused never hold it, even with an unknown transmission, so callback must confirm the report before either.
+    an optional `reason`. Of its other keys only `facts` is read, a dict with what else is known for the row in starts. A
+    plain disposition counts as an unknown transmission. The id is held after uncertain, after blocked unless not_sent, and
+    after a receipt of failed, noop or local_only unless not_sent. created and reused never hold it, even with an unknown
+    transmission, so callback must confirm the report before either.
     mark is put before every reason. run is (revision, destination) in a run of the clock, for its row in starts. Such a run
     reads the clock once more after the last check, and saves that time before callback is called.
     Returns {slot, state, reason} for the slot this call settled, or None when there was none: not due, or the slot was
@@ -612,7 +613,8 @@ def run_due(state, id, clock, callback, mark="", run=None):
         facts = answer.get("facts", {}) if isinstance(answer, dict) else {}
         with _write(folder) as db:
             _settle(db, pair, slot, disposition, mark + reason, hold, sent)
-            db.execute("UPDATE starts SET began = ?, at_tip = ?, writes = ?, allowed = ?, known_by = ? WHERE pair = ? AND slot = ?",
+            db.execute("UPDATE starts SET began = ?, at_tip = ?, writes = ?, allowed = ?, known_by = ?"
+                       " WHERE pair = ? AND slot = ?",
                        (began, *map(facts.get, ("at_tip", "writes", "allowed", "known_by")), pair["id"], slot))
     return {"slot": slot, "state": disposition, "reason": mark + reason}
 
