@@ -15,8 +15,11 @@ that looks like the problem and prints nothing; to refuse is to exit non-zero wi
 4. It prints nothing on clean input: in its clean case, and on a public repository known to be clean when one exists.
    The PR names that repository, its commit and the command.
 5. When it cannot know, it refuses: a missing snapshot, a missing section, an unknown `schema`, a state GitHub has not
-   computed. While a card cannot plant a refusal (a case holds `expected` lines and `files`: `is_case` in
-   `cleaner.py`), the PR lists one command per refusal and its exit code.
+   computed. The card plants each refusal as a case of its own, with `refuses = true` in place of `expected` and its
+   `files` as in any case. Such a case passes only when the detector exits non-zero with its one line of reason on
+   stderr and prints nothing on stdout. It counts neither as the case with the problem nor as the clean one. A case
+   lists on stdin exactly its `files`, so it cannot plant a refusal over a listed file that is not in the copy: for such
+   a one the PR gives the command and its exit code.
 6. The detector reads its working folder only. `collected_at` in the snapshot is its clock. It calls no clock, network,
    environment variable or program:
    `grep -nE "\bnow\(|\btoday\(|\btime\.time\(|urlopen|\bsocket\b|environ|subprocess" cleaners/<id>/detect.py` prints nothing.
@@ -48,8 +51,13 @@ A detector that needs GitHub reads `.cleaners-input/github.json` in its working 
 and declares the sections it needs in the card: `inputs = ["github.pulls"]`. In a planted case the file is one more
 entry of `files`, and it is listed on stdin; the engine's contract keeps it out of that list in a real run, so a
 detector that reads stdin skips paths under `.cleaners-input/`. A section that is absent was not collected: refuse. A
-section that is present is complete. `collected_at` is when the collection started. The engine does not collect this
-file yet: until it does, a cleaner that reads it runs on its planted cases only, in no repository.
+section that is present is complete. `collected_at` is when the collection started. The engine collects the file in a
+run by hand, `python3 cleaner.py run <repo>`, with the token in `GH_TOKEN` or `GITHUB_TOKEN`, and only when the target
+consents: under `[cleaners.<id>]` of its `.cleaners.toml`, `inputs` lists every name the card's own `inputs` has. When
+one is missing, that cleaner ends `blocked` and nothing is requested from GitHub for it. A scheduled run collects
+nothing: even with the consent, a cleaner that needs the file ends `failed` there, before its detector reads the target.
+The owner adds the key, by the target's rules PR, and only once the revision of this project that runs there knows it:
+an older one takes `inputs` for an unknown key and refuses the whole rules file, so no cleaner runs in that repository.
 
 ## Review
 A cleaner is an easy item in the `fleet` skill's sort: one session writes it, and a fresh agent of another model than
