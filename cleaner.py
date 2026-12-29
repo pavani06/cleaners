@@ -41,7 +41,7 @@ import validate  # noqa: E402
 
 CLEANERS = ROOT / "cleaners"
 RUNS = ROOT / "runs"
-CAGED = False  # whether each detector starts in a cage; only `routine.py clock run` sets it
+CAGED = False  # whether each detector starts in a cage; only `routine.py clock run` and `clock add` set it
 TIMEOUT = 300  # seconds one detector may take
 API_TIMEOUT = 30  # seconds GitHub may stay silent
 ISSUE_LIMIT = 65536  # local cap on characters in one report

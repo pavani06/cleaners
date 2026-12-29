@@ -1,7 +1,8 @@
 """Run an enrolled cleaner in one repo at its scheduled minute, at most once per slot on this machine.
 
-An external clock calls run_due; nothing here installs a timer or publishes. A slot is a scheduled UTC minute, written
-as ISO 8601 text. The state is a folder outside every target. clock is a function that returns an aware datetime.
+A systemd timer calls `clock run` for a pair of the clock, which reports to GitHub. `clock add` writes that timer and nothing
+here turns it on. Whoever rehearses calls tick, which has no timer. Both go through run_due. A slot is a scheduled UTC minute,
+written as ISO 8601 text. The state is a folder outside every target. clock is a function that returns an aware datetime.
 
 For the caller:
 - enroll(state, repo, cleaner, schedule, clock) returns the enrollment's id, a random text. Keep it: every other call takes
@@ -31,6 +32,9 @@ One attempt end to end, over the calls above:
   tick has no live one: leave it out and nothing is ever sent. It returns what run_due returns, with a fixed text as reason,
   and `simulated`. With a destination that is True, and every reason it stores begins with "simulated: ", as do those of
   reconcile and the evidence it gives. What a person gives resolve stays as given.
+- clock_run(home, id, clock) is the same for a pair of the clock, which tick refuses: it brings the engine's copy of the
+  target up to date, checks the program and the rules file against what was approved, runs the detector in a cage and reports
+  to the live destination. Without a destination reconcile reads the live one.
 - One tick at a time in a process: a second one, in another thread or inside the first, is Refused and uses no slot.
 - A stop during a tick, by Ctrl+C or a signal, ends that process: start later scheduled work in a new one. To catch the stop
   and go on in the same process is not supported.
@@ -42,13 +46,16 @@ One attempt end to end, over the calls above:
   whose name something already has ends the slot blocked too, and that is left as it was.
 - A held slot whose report may exist: reconcile(state, id, clock, destination) reads the destination, never sends, and
   resolves the slot as created only when the destination shows that one report. Until then the slot stays held, and a
-  person can look there and call resolve. After an interrupted attempt, created means the destination has exactly one open
-  issue with this report's text; who opened it stays unknown. So look there before you trust it.
+  person can look there and call resolve. After an interrupted attempt, or one whose send met an error, created means the
+  destination has exactly one open issue with this report's text; who opened it stays unknown. So look there before you trust
+  it.
 - value(state, id, clock, repo, records) sums up what the cleaner was worth, from status, the attempts and the person's
   records. A held slot counts as uncertain, and so does an attempt at shadow that somebody resolved as created or reused.
 - Two private files per id stay in the state folder: <id>.attempts, a row for each attempt that got far enough to be
   counted, and <id>.report, the last report about to be sent and what the reply to it said. Only a running tick writes them.
-- Three accepted limits, where that created can be wrong:
+- Four accepted limits, where that created can be wrong:
+  - The send meets one ordinary error, or the process is killed after the report is stored and before it is sent. Nothing got
+    there, but an identical issue of somebody else is taken for it.
   - The process is stopped or killed after the destination answered and before the reply is in <id>.report. That reply is
     lost, also when <id>.report.new has a copy, so one that named another issue no longer counts.
   - The save of the report fails after its rename, then the removal of the saved report fails, then the answer of the
