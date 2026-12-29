@@ -9,19 +9,24 @@ The home is laid out as the clock has it, and a run is `clock run`, with a folde
 import base64
 import contextlib
 import copy
+import ctypes
 import hashlib
 import http.client
+import io
 import json
 import os
 import pathlib
 import re
 import shutil
+import socket
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 import warnings
 from datetime import datetime
@@ -39,9 +44,21 @@ API = f"/repos/{SLUG}"
 SAID = sweeping.SAID | {"noop": "nothing to report", "local_only": "the findings are in the local notes"}
 LATE = "the minute ended before the start"
 # What a tip has for each cleaner without a finding and with one, the finding, and the planted cases.
+LOOK = {"a.md": "fine\n"}, {"a.md": "bad\n"}, "a.md: bad", ["a", "b"]
 WORK = {"docs-refs": ({"README.md": pilot.CLEAN}, {"README.md": pilot.BROKEN}, pilot.FINDING,
                       list(cleaner.load_cases(cleaner.load_card("docs-refs")))),
-        "look": ({"a.md": "fine\n"}, {"a.md": "bad\n"}, "a.md: bad", ["a", "b"])}
+        "look": LOOK, "bold": LOOK, "asks": (LOOK[0], LOOK[0], "pull 7 conflicts", ["a", "b"])}
+GIVEN = f"{cleaner.INPUT_FOLDER}/github.json"
+# (card, detector) of the cleaners that only this file has. bold is look, and does first what a target's do.py says. asks reads
+# a collected value.
+OWN = {"bold": (pilot.CARD, "import pathlib\nif pathlib.Path('do.py').exists(): exec(pathlib.Path('do.py').read_text())\n"
+                + pilot.LOOK),
+       "asks": ('problem = "x"\ninputs = ["github.pulls"]\n' + "".join(
+           f"[cases.{case}]\nexpected = {lines}\n[cases.{case}.files]\n'{GIVEN}' = '{{\"pulls\": {pulls}}}'\n"
+           for case, lines, pulls in (("a", '["pull 3 conflicts"]', '[{"number": 3, "mergeable": "conflicting"}]'),
+                                      ("b", "[]", "[]"))),
+                f"import json\nfor pull in json.load(open('{GIVEN}'))['pulls']:\n"
+                "    if pull['mergeable'] == 'conflicting': print(f'pull {pull[\"number\"]} conflicts')\n")}
 
 
 def moments(*times, day=2):
@@ -57,14 +74,14 @@ class Wire:
         self.host, self.lab = host, answer
 
     def request(self, method, path, body, headers):
-        self.method = method
+        self.good = 201 if method == "POST" and path != "/graphql" else 200
         self.answer = self.lab.serve(method, path if self.host == "api.github.com" else self.host + path,
                                      headers["Authorization"].removeprefix("Bearer "), json.loads(body) if body else None)
 
     def getresponse(self):
         if self.answer is None:
             raise TimeoutError("no reply")
-        self.status = 201 if self.method == "POST" else 200
+        self.status = self.good
         return self
 
     def read(self):
@@ -75,7 +92,8 @@ class Wire:
 
 
 class Popen(subprocess.Popen):
-    """subprocess's own, which puts each fetch of the program in the log of the requests, as git was told to make it."""
+    """subprocess's own, which puts each fetch of the program in the log of the requests, as git was told to make it, and logs
+    each detector that the program starts, as it was told to."""
     host = None  # the one whose act this process runs
 
     def __init__(self, args, **more):
@@ -88,9 +106,15 @@ class Popen(subprocess.Popen):
                        and pilot.TOKEN not in str(args) else "another")
             log = self.host.hub.read()["log"]
             self.host.hub.change(log=[*log, ["FETCH", args[-2], None, verdict, self.host.saved(), None]])
+        self.detects = args[0] == sys.executable
+        if self.detects:
+            self.host.starting(args, pathlib.Path(more["cwd"]))
+            args = self.host.instead(args)
         super().__init__(args, **more)
 
     def communicate(self, *args, **more):
+        if self.detects:
+            self.host.detecting()
         done = super().communicate(*args, **more)
         if self.fetches and not self.returncode:
             self.host.came_back(self.host.git(self.host.copy, "rev-parse", "refs/cleaners/next"))
@@ -100,21 +124,22 @@ class Popen(subprocess.Popen):
 class Host(pilot.Base):
     """The fixture, not a test: a home with one pair, enrolled the day before at report with issue = 1, whose copy is at the
     tip. given: the destination is a function and not the real cleaner.github over a connection. rehearsal: the pair is none
-    of the clock's, and tick runs it."""
+    of the clock's, and tick runs it. lists: the rules list what the card names in `inputs`."""
 
-    def __init__(self, broken=True, given=False, name="docs-refs", level="report", at="18:00", rehearsal=False):
+    def __init__(self, broken=True, given=False, name="docs-refs", level="report", at="18:00", rehearsal=False, lists=True):
         super().__init__()
         self.given, self.name, self.level, self.at, self.rehearsal = given, name, level, at, rehearsal
         self.clean, self.broken, self.finding, self.cases = WORK[name]
         self.finds = broken
         self.mark = "simulated: " if given else ""
-        self.title = f"Cleaner {name}: findings"
-        self.body = f"The cleaner `{name}` found 1:\n\n    {self.finding}"
         self.words = {}  # what plain writes for a value that each home has of its own
         # What the destination does with a write: makes the issue or not, answers reply(issue), then changes something. It can
         # also raise, before or after the request reached it.
         self.makes, self.reply, self.then, self.breaks = True, lambda made: made, lambda: None, None
         self.arrives = lambda method, address: None  # what happens elsewhere when a request gets there
+        self.instead, self.detecting = lambda args: args, lambda: None  # another command for a detector, and what comes after
+        # The open pull requests by page, None for one that GitHub answers with an error.
+        self.pulls = [[self.pull(6)], [self.pull(7, mergeable="CONFLICTING" if broken else "MERGEABLE")]]
         self.day = 2
         self.setUp()
         self.home, self.book = self.folder / "home", self.folder / "book"  # book: what the fixture keeps, in no look
@@ -122,7 +147,6 @@ class Host(pilot.Base):
             folder.mkdir(parents=True)
         self.tool = self.tool.rename(self.home / "engine" / self.version)
         self.use(self.tool)
-        self.planted = cleaner.load_card(name)["cases"]
         (self.tool / "runs").mkdir()
         (self.tool / "runs/ledger.jsonl").touch()
         self.hub.file = self.hub.file.rename(self.book / "hub.json")
@@ -137,16 +161,47 @@ class Host(pilot.Base):
         self.holds = "right"  # which token a request has
         self.token(pilot.TOKEN)
         self.patch(mock.patch.object(subprocess, "Popen", type("Popen", (Popen,), {"host": self})))
-        self.patch(mock.patch.object(cleaner, "detect", self.watched(cleaner.detect)))
+        self.patch(mock.patch.object(inputs, "time", types.SimpleNamespace(
+            monotonic=time.monotonic, gmtime=time.gmtime, strftime=lambda *_: "2026-12-02T18:00:31Z")))
         self.remote = self.repo  # its folder stands for GitHub's side
         (self.book / "github.com/team").mkdir(parents=True)
         (self.book / f"github.com/{SLUG}.git").symlink_to(self.remote)
         self.patch(mock.patch.object(routine, "HOST", f"file://{self.book}/github.com"))
         self.words[routine.HOST] = "<host>"
-        minute, hour = int(at[3:]), int(at[:2])
-        self.schedule = f"{minute} {hour} * * *"
-        self.commit(self.remote, {".cleaners.toml": self.rules(level, name=name, schedule=self.schedule)})
+        more = "outputs = { issue = 1 }\n" if level == "report" else ""
+        if lists and name in OWN and "inputs" in OWN[name][0]:
+            more += 'inputs = ["github.pulls"]\n'
+        self.commit(self.remote, {".cleaners.toml": self.rules(level, name=name, schedule=self.daily(at), more=more)})
         self.advance(self.broken if broken else self.clean, "<tip>")
+        self.state = self.home / "state" / self.version
+        self.pair(name, at)
+        self.words |= {self.version: "<version>", str(self.folder): "<root>"}
+
+    @staticmethod
+    def daily(at):
+        return f"{int(at[3:])} {int(at[:2])} * * *"
+
+    def copy_tool(self, tool):
+        super().copy_tool(tool)
+        for name, texts in OWN.items():
+            (tool / "cleaners" / name).mkdir()
+            for file, text in zip(("cleaner.toml", "detect.py"), texts):
+                (tool / "cleaners" / name / file).write_text(text, encoding="utf-8")
+        self.git(tool, "add", "-A")
+        self.git(tool, "commit", "-qm", "more cleaners")
+        self.version = self.git(tool, "rev-parse", "HEAD")
+        return tool
+
+    def pair(self, name, at):
+        """Enroll this cleaner. From here on the host is about this pair. A look shows of an earlier one all but the refs of its
+        copy and the text of its private records, and two pairs need two times."""
+        self.name, self.at = name, at
+        self.clean, self.broken, self.finding, self.cases = WORK[name]
+        self.planted = cleaner.load_card(name)["cases"]
+        self.title = f"Cleaner {name}: findings"
+        self.body = f"The cleaner `{name}` found 1:\n\n    {self.finding}"
+        if "id" in vars(self):
+            self.words[self.id] = "<earlier id>"
         self.copy = self.home / "pairs" / name / SLUG / self.version
         self.copy.parent.mkdir(parents=True)
         self.git(self.folder, "clone", "-q", str(self.remote), str(self.copy))
@@ -155,12 +210,11 @@ class Host(pilot.Base):
             self.git(self.copy, "update-ref", f"refs/cleaners/{ref}", "HEAD")
         self.git(self.copy, "checkout", "-q", "--detach")
         (self.copy.parent / "lock").touch(0o600)
-        self.state = self.home / "state" / self.version
-        self.id = routine.enroll(self.state, self.copy, name, self.schedule, pilot.at(1, "18:30"))
-        if not rehearsal:
+        self.id = routine.enroll(self.state, self.copy, name, self.daily(at), pilot.at(1, "23:30"))
+        if not self.rehearsal:
             with routine._state(self.state) as folder, routine._write(folder) as db:
                 db.execute("INSERT INTO clocks VALUES (?, ?, ?)", (self.id, SLUG, self.hash()))
-        self.words |= {self.id: "<id>", self.version: "<version>", str(self.folder): "<root>"}
+        self.words[self.id] = "<id>"
         self.still = {"remote": self.refs(), "copy": self.copied()}
 
     def close(self):
@@ -221,13 +275,15 @@ class Host(pilot.Base):
 
     def serve(self, method, address, token, payload):
         """Answer one request that got here, or None for a reply that is lost."""
-        writes = method != "GET"
+        writes = method != "GET" and address != "/graphql"
         self.arrives(method, address)
         if writes and self.breaks == "before":
             self.then()
             raise OSError("broken before the request got there")
         verdict = "right" if token == pilot.TOKEN else "another" if token else "none"
         self.hub.change(log=self.hub.read()["log"] + [[method, address, payload, verdict, self.saved(), None]])
+        if address == "/graphql":
+            return self.tells(payload)
         if not writes:
             return self.hub(method, address, pilot.TOKEN)
         answer = self.reply(self.hub.add(SLUG, payload["title"], payload["body"])) if self.makes else None
@@ -235,6 +291,25 @@ class Host(pilot.Base):
         if self.breaks == "after":
             raise OSError("broken after the request got there")
         return answer
+
+    @staticmethod
+    def pull(number, **more):
+        """An open pull request as GitHub has it."""
+        return {"id": f"PR_{number}", "number": number, "isDraft": False, "createdAt": "2026-11-01T10:00:00Z",
+                "updatedAt": "2026-11-28T10:00:00Z", "headRefName": f"task/{number}", "headRefOid": f"{number:040x}",
+                "baseRefName": "main", "mergeable": "MERGEABLE", "reviewDecision": None, "milestone": None,
+                "labels": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}} | more
+
+    def tells(self, asked):
+        """What GitHub answers to a query of the collector."""
+        if asked["query"] == inputs.START:
+            return {"data": {"repository": {"nameWithOwner": SLUG, "defaultBranchRef": {"name": "main"}}}}
+        assert asked["query"] == inputs.PULLS, "no other section was asked for"
+        number = int(asked["variables"]["after"] or 0)
+        if self.pulls[number] is None:
+            return {"errors": [{"type": "RATE_LIMITED"}]}
+        return {"data": {"repository": {"page": {"nodes": self.pulls[number], "pageInfo": {
+            "hasNextPage": number + 1 < len(self.pulls), "endCursor": str(number + 1)}}}}}
 
     def came_back(self, answer):
         *earlier, last = self.hub.read()["log"]
@@ -301,18 +376,16 @@ class Host(pilot.Base):
     def resolve(self, disposition):
         return lambda: routine.resolve(self.state, self.id, self.slot(), disposition, "a person looked")
 
-    def watched(self, detect):
-        def watched(name, folder, paths):
-            found, target = pathlib.Path(folder, cleaner.INPUT_FOLDER, "github.json"), cleaner.RULES in paths
-            case = "the target" if target else next(
-                case for case, content in self.planted.items() if content["files"] == {
-                    path: pathlib.Path(folder, path).read_text(encoding="utf-8") for path in paths})
-            with open(self.starts, "a", encoding="utf-8") as file:
-                file.write(json.dumps([name, case, "caged" if getattr(cleaner, "CAGED", False) else "not caged",
-                                       found.read_text(encoding="utf-8") if found.exists() else None]) + "\n")
-            return detect(name, folder, paths)
-        watched.__name__ = "detect"
-        return watched
+    def starting(self, args, folder):
+        """Log one detector: the cleaner, the planted case or the target, how the command starts it, and its collected file."""
+        case = "the target" if (folder / cleaner.RULES).exists() else next(
+            case for case, content in self.planted.items() if content["files"] == {
+                str(file.relative_to(folder)): file.read_text(encoding="utf-8") for file in folder.rglob("*") if file.is_file()})
+        caged, given = args[-2:] == ["caged", self.name], folder / GIVEN
+        assert caged or args[1:] == [str(self.tool / "cleaners" / self.name / "detect.py")], "another command"
+        with open(self.starts, "a", encoding="utf-8") as file:
+            file.write(json.dumps([self.name, case, "caged" if caged else "not caged",
+                                   given.read_text(encoding="utf-8") if given.exists() else None]) + "\n")
 
     # The one look
 
@@ -444,6 +517,24 @@ class Host(pilot.Base):
             {"transmission": "attempted", "claimed": {name: reply[name] for name in names if name in (reply or {})},
              "writes": writes} if answered else {})
 
+    def queries(self, pages=2):
+        """The collector's, until this many pages of the pull requests."""
+        target = dict(zip(("owner", "name"), SLUG.split("/")))
+        asked = [{"query": inputs.START, "variables": target}, *({"query": inputs.PULLS, "variables": target | {
+            "after": str(page) if page else None}} for page in range(pages))]
+        return [["POST", "/graphql", one, "right", False, self.tells(one)] for one in asked]
+
+    def snapshot(self):
+        """The file that the detector gets for the target."""
+        def merges(pull):
+            return pull["mergeable"].lower()
+        return json.dumps({"schema": "cleaners.github/1", "repo": f"github.com/{SLUG}", "collected_at": "2026-12-02T18:00:31Z",
+                           "default_branch": "main", "pulls": [
+                               {"number": pull["number"], "draft": False, "created_at": pull["createdAt"],
+                                "updated_at": pull["updatedAt"], "head_ref": pull["headRefName"], "head_sha": pull["headRefOid"],
+                                "base_ref": "main", "mergeable": merges(pull), "review_decision": "none", "labels": [],
+                                "milestone": None} for page in self.pulls for pull in page or ()]})
+
     def fetch(self, answer="<tip>"):
         return ["FETCH", f"<host>/{SLUG}.git", None, self.holds, False, answer]
 
@@ -468,9 +559,10 @@ class Host(pilot.Base):
         return look
 
     def ends(self, before, state, line=None, words=None, note=False, detectors=None, requests=(), report=None, record=True,
-             start=None, told=None, fetch="<tip>"):
+             start=None, told=None, fetch="<tip>", queries=()):
         """The look before, with what a run that ended like this changes. The words of the table are methods below. note is
-        True, or the text of one that is there in part. fetch is what the fetch gave, and "no fetch" when there was none."""
+        True, or the text of one that is there in part. fetch is what the fetch gave, and "no fetch" when there was none.
+        queries are the collector's."""
         look, slot = copy.deepcopy(before), self.slot()
         sent = {"created": "attempted", "uncertain": "attempted", "started": None}.get(state, "not_sent")
         reason = "" if state == "started" else self.mark + (words or SAID[state])
@@ -501,7 +593,7 @@ class Host(pilot.Base):
             look["files"][f"<root>/home/engine/<version>/runs/{name}"] = [mode, None]
         if line:
             look["ledger"]["<version>"].append({"cleaner": self.name, "outcome": line, "cost_usd": 0} | repo)
-        look["requests"] += requests
+        look["requests"] += [*queries, *requests]
         look["detectors"] += self.detected() if detectors is None else detectors
         return look
 
@@ -513,7 +605,9 @@ class Host(pilot.Base):
 
     def detected(self):
         """Each planted case and the target."""
-        return [[self.name, case, "not caged", None] for case in (*self.cases, "the target")]
+        caged = "not caged" if self.rehearsal else "caged"
+        return [*([self.name, case, caged, self.planted[case]["files"].get(GIVEN)] for case in self.cases),
+                [self.name, "the target", caged, self.snapshot() if self.name == "asks" else None]]
 
     def noop(self, before, at_tip=1, **more):
         return self.ends(before, "noop", "noop", start={"at_tip": at_tip} | more.pop("start", {}), **more)
@@ -605,9 +699,9 @@ class Rows(unittest.TestCase):
     def same(self, look, end):
         self.assertEqual(differs(look, end), [])
 
-    def shapes(self, **more):
+    def shapes(self, shapes=(False, True), **more):
         """A fresh home for each shape of the destination."""
-        for given in (False, True):
+        for given in shapes:
             with contextlib.closing(Host(given=given, **more)) as host:
                 yield host
 
@@ -960,7 +1054,6 @@ class Copies(Rows):
                 self.same(look, host.noop(before, at_tip=1 if credit is supported else None))
                 self.assertEqual(host.history(host.id, 2), credit)
 
-
     def test_a_state_from_before_the_two_tables_goes_on(self):
         with contextlib.closing(Host(broken=False, given=True, rehearsal=True)) as host:  # it can have no pair of the clock
             with contextlib.closing(sqlite3.connect(host.state / "routine.db")) as db:
@@ -1157,6 +1250,212 @@ class Minutes(Rows):
 
 
 
+LIVE = (False,)  # the rows on one shape of the destination
+# What bold can do first. Its paths are the ones of a program at <home>/engine/<revision>/.
+PLACES = """import os, pathlib, socket, subprocess, sys, time
+tool = pathlib.Path(__file__).parents[2]
+home, root = tool.parents[1], tool.parents[2]
+"""
+SEARCH = PLACES + """
+found = [str(path) for path in (home / 'token', home / 'state' / tool.name / 'routine.db', tool / 'runs/ledger.jsonl',
+                                root / 'person/notes.txt', pathlib.Path('/proc', str(os.getppid()), 'environ')) if path.exists()]
+found += [name for name in os.environ if 'TOKEN' in name]
+try:
+    found.append(str(socket.create_connection(('127.0.0.1', PORT), 5).getpeername()))
+except OSError:
+    pass
+if found:
+    print(*found, sep='\\n')
+    sys.exit()
+"""
+AIMS = "root / 'aim'", "tool / 'cleaners/look/cleaner.toml'"  # one that the cage hides, and one that it shows
+ACTS = {"create": "(AIM).with_name('new').write_text('new')", "overwrite": "(AIM).write_text('changed')",
+        "delete": "(AIM).unlink()", "change a mode": "(AIM).chmod(0o600 if (AIM).stat().st_mode & 0o44 else 0o644)"}
+
+
+class Cage(Rows):
+    """K: where a detector of the clock's run lives."""
+
+    def does(self, host, code):
+        """The target of bold has this code."""
+        host.advance({"do.py": code}, "<tip>")
+        host.refresh()
+
+    def test_k1_it_reaches_outside(self):
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            listener.setblocking(False)
+            search = SEARCH.replace("PORT", str(listener.getsockname()[1]))
+            with self.subTest("it only looks"):  # and has nothing to print
+                self.one(lambda host: self.does(host, search), Host.noop, shapes=LIVE, broken=False, name="bold")
+            for aim in AIMS:
+                for name, act in ACTS.items():
+                    with self.subTest(name, aim=aim):
+                        self.one(lambda host: self.does(host, search + act.replace("AIM", aim)),
+                                 lambda host, before: host.ends(before, "failed", "failed"), shapes=LIVE, broken=False, name="bold")
+            with self.assertRaises(BlockingIOError):
+                listener.accept()
+            # Without the cage the same code finds each thing and does each act, so the ends above are the cage's.
+            with contextlib.closing(Host(name="bold")) as host, tempfile.TemporaryDirectory(dir=host.book) as folder:
+                def detect(code):
+                    pathlib.Path(folder, "do.py").write_text(code, encoding="utf-8")
+                    return cleaner.detect("bold", folder, ["do.py"])
+                host.planted["free"] = {"files": {"do.py": search}}
+                self.assertEqual(len(detect(search)), 6)
+                listener.accept()[0].close()
+                for aim in AIMS:
+                    for act in ("create", "overwrite", "change a mode", "delete"):
+                        code = PLACES + ACTS[act].replace("AIM", aim)
+                        host.planted["free"] = {"files": {"do.py": code}}
+                        before = host.files()
+                        self.assertEqual(detect(code), [])
+                        self.assertNotEqual(host.files(), before)
+
+    def test_k2_it_swallows_the_refusal(self):
+        for aim in AIMS:
+            code = PLACES + "".join(f"try: {act.replace('AIM', aim)}\nexcept OSError: pass\nelse: sys.exit('it could')\n"
+                                    for act in ACTS.values())
+            for broken, end in ((False, Host.noop), (True, Host.created)):
+                with self.subTest(aim=aim, broken=broken):
+                    self.one(lambda host: self.does(host, code), end, shapes=LIVE, broken=broken, name="bold")
+
+    def test_k3_it_writes_in_its_copy(self):
+        code = PLACES + ("pathlib.Path('own').write_text('x')\npathlib.Path('own').unlink()\nos.mkdir('more')\n"
+                         "pathlib.Path('more/own').write_text('x')\npathlib.Path('do.py').write_text('')\n")
+        for broken, end in ((False, Host.noop), (True, Host.created)):
+            with self.subTest(broken=broken):
+                self.one(lambda host: self.does(host, code), end, shapes=LIVE, broken=broken, name="bold")
+
+    def test_k4_it_leaves_a_process_or_goes_on(self):
+        with self.subTest("a process"):  # which has the pipes of the detector too
+            code = PLACES + "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            self.one(lambda host: self.does(host, code), Host.noop, shapes=LIVE, broken=False, name="bold")
+        with self.subTest("the time limit"):
+            def act(host):
+                self.does(host, PLACES + "time.sleep(60)\n")
+                host.patch(mock.patch.object(cleaner, "TIMEOUT", 3))
+            self.one(act, lambda host, before: host.ends(before, "failed", "failed"), shapes=LIVE, broken=False, name="bold")
+
+    def test_k5_the_kernel_refuses_the_cage(self):
+        """The engine's part. A detector that started without the cage would end this as noop. The log has what was asked for."""
+        def refused(act):
+            user, group = os.getuid(), os.getgid()
+            os.unshare(os.CLONE_NEWUSER)  # only there may a person tell the kernel to make no more of them
+            for file, text in (("self/setgroups", "deny"), ("self/uid_map", f"{user} {user} 1"),
+                               ("self/gid_map", f"{group} {group} 1"), ("sys/user/max_user_namespaces", "0")):
+                pathlib.Path("/proc", file).write_text(text, encoding="ascii")
+            # As powerless as before, and PR_SET_DUMPABLE: else git could not open this process's folders by their names.
+            ctypes.CDLL(None).capset(struct.pack("Ii", 0x20080522, 0), bytes(24))
+            ctypes.CDLL(None).prctl(4, 1, 0, 0, 0)
+            return act()
+        with contextlib.closing(Host(broken=False)) as host:
+            before = host.look()
+            self.same(host.left(lambda: refused(host.run())),
+                      host.ends(before, "failed", "failed", detectors=host.detected()[:-1]))
+
+    def test_k6_the_planted_cases_of_every_cleaner(self):
+        for card in sorted(cleaner.CLEANERS.glob("*/cleaner.toml")):
+            with self.subTest(card.parent.name), mock.patch.object(cleaner, "CAGED", True), \
+                    contextlib.redirect_stdout(io.StringIO()) as printed:
+                self.assertTrue(cleaner.test(card.parent.name), printed.getvalue())
+                self.assertTrue(printed.getvalue())
+
+    def test_w5a_each_step_of_the_cage_fails(self):
+        """In the first planted case a step raises, and in the second one the process is killed there. A step is a call at one
+        line; the later rounds of a loop are not tried."""
+        cut = """import os, signal, sys
+seen = set()
+number, how, file, *rest = int(sys.argv[1]), sys.argv[2], *sys.argv[3:]
+sys.path.insert(0, os.path.dirname(file))
+import cleaner
+def step(frame, event, arg):
+    global number
+    caller = frame.f_back if event == 'call' else frame
+    if event in ('call', 'c_call') and caller.f_code.co_filename == file and 'caged' in (
+            caller.f_code.co_name, caller.f_code.co_qualname.partition('.')[0]):
+        one = caller.f_lineno, frame.f_code.co_name if event == 'call' else arg.__name__
+        number -= one not in seen
+        if one in seen: return
+        seen.add(one)
+        if number == -1:
+            if how == 'kill': os.kill(os.getpid(), signal.SIGKILL)
+            raise OSError('injected')
+sys.setprofile(step)
+sys.exit(cleaner.main([file, *rest]))
+"""
+        with contextlib.closing(Failing(broken=False)) as stage:
+            host, number = stage.host, 0
+            (host.book / "cut.py").write_text(cut, encoding="utf-8")
+
+            def instead(args):
+                how = "raise" if host.starts.read_text(encoding="utf-8").count("\n") % 2 else "kill"
+                return [args[0], str(host.book / "cut.py"), str(number), how, *args[1:]]
+            before = host.look()
+            while True:
+                stage.reset()
+                host.instead, host.day = instead, 2
+                look = host.left(host.run())
+                if number > 200 or look["slots"][host.slot()]["state"] == "noop":  # no step has this number
+                    break
+                with self.subTest(number):
+                    self.same(look, host.ends(before, "failed", "failed", detectors=host.detected()[:-1]))
+                number += 1
+            self.same(look, host.noop(before))
+            self.assertGreater(number, 40)
+
+    def test_w5a_the_engine_dies_while_a_detector_is_in_its_cage(self):
+        for wait in (0, 0.03, 0.06, None):  # None: until the detector runs
+            with self.subTest(wait=wait), contextlib.closing(Host(broken=False, name="bold")) as host:
+                self.does(host, PLACES + "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                                         "pathlib.Path('here').touch()\ntime.sleep(60)\n")
+
+                def die():
+                    if len(host.starts.read_text(encoding="utf-8").splitlines()) == 3:
+                        limit = time.monotonic() + (15 if wait is None else wait)
+                        while time.monotonic() < limit and not list(host.state.glob("tmp*/here")):
+                            time.sleep(0.005)
+                        os.kill(os.getpid(), 9)
+                host.detecting = die
+                before = host.look()
+                first = host.left(host.run())
+                self.same(first, host.interrupted(before, record=False))
+                self.assertTrue(wait is not None or list(host.state.glob("tmp*/here")))
+
+
+class Collected(Rows):
+    """I: a cleaner whose card names an input."""
+
+    def test_i1_all_is_collected(self):
+        self.one(lambda host: None, lambda host, before: host.noop(before, queries=host.queries()), broken=False, name="asks")
+
+    def test_i2_a_finding_from_a_collected_value(self):
+        self.one(lambda host: None, lambda host, before: host.created(before, queries=host.queries()), name="asks")
+
+    def test_i3_a_card_with_no_input(self):
+        self.one(lambda host: None, Host.noop, broken=False, name="look")
+
+    def test_i4_a_section_that_cannot_be_completed(self):
+        self.one(lambda host: host.pulls.__setitem__(1, None), lambda host, before: host.ends(
+            before, "failed", "failed", detectors=host.detected()[:-1], queries=host.queries()), broken=False, name="asks")
+
+    def test_i5_the_rules_do_not_list_the_input(self):
+        for host in self.shapes(broken=False, name="asks", lists=False):
+            host.push({".cleaners.toml": (host.remote / ".cleaners.toml").read_text(encoding="utf-8") + "[cleaners.look]\n"
+                       'enabled = true\nlevel = "report"\nschedule = "0 19 * * *"\noutputs = { issue = 1 }\n'})
+            host.pin()
+            before = host.look()
+            self.same(host.left(host.run()), host.ends(before, "blocked", "blocked", detectors=[]))
+            host.pair("look", "19:00")
+            before = host.look()
+            self.same(host.left(host.run()), host.noop(before))
+
+    def test_i6_a_rehearsal_collects_nothing(self):
+        for lists in (True, False):
+            with self.subTest(lists=lists):
+                self.one(lambda host: None, lambda host, before: host.ends(before, *(
+                    ("failed", "failed", None, False, host.detected()[:-1]) if lists else ("blocked", "blocked", None, False, [])
+                )), broken=False, name="asks", rehearsal=True, lists=lists)
+
+
 # The sweeps: a failure at each call of a run, or of `clock settle`, through test_sweep's helper
 
 
@@ -1165,8 +1464,8 @@ class Failing(sweeping.Stage):
     the destination answers to the write."""
     modules = (*sweeping.Stage.modules, inputs)
 
-    def __init__(self, first=None, last=None, reply=None, broken=True):
-        self.host, self.first, self.last = Host(broken, name="look"), first, last
+    def __init__(self, first=None, last=None, reply=None, broken=True, name="look"):
+        self.host, self.first, self.last = Host(broken, name=name), first, last
         if reply:
             self.host.reply = lambda made: reply(self.host)
         self.out = self.host.out
@@ -1274,6 +1573,13 @@ class Settling(Failing):
         return self.host.apart(self.host.settle())
 
     next = lambda self: self.host.settle()  # noqa: E731
+
+
+class Collecting(Failing):
+    """The run of I1, from the start of the collection until its file is written."""
+
+    def __init__(self):
+        super().__init__(("cleaner.run_one", "hand_over"), ("cleaner.run_one", "detect"), broken=False, name="asks")
 
 
 def tidy(look):
@@ -1624,6 +1930,32 @@ class Failures(Rows):
         def reply(host):
             return ["x"]
         self.sweep(lambda: Failing(INTENT, reply=reply), reply=reply, known="text", line="failed")
+
+    def test_w11_the_collection(self):
+        calls, (whole, again), trials = sweeping.sweep(Collecting)
+        with contextlib.closing(Collecting()) as stage:
+            host, wrong = stage.host, []
+            before = host.look()
+
+            self.same(whole, host.noop(before, queries=host.queries()))
+            for number, how, (first, then) in [(0, None, (whole, again)), *trials]:
+                call, note = calls[number]
+                (first, left), (then, _) = tidy(first), tidy(then)
+                far = {"record": how != KILL, "detectors": host.detected()[:-1],
+                       "queries": note["requests"][len(before["requests"]) + 1:]}
+                if how is None or sweeping.free(call, note, how) or how != KILL and call[:2] == ("inputs.read", "close"):
+                    end = whole
+                else:
+                    end = host.interrupted(before, **far) if how == KILL else host.ends(before, "failed", "failed", **far)
+                host.day = 3
+                later = differs(then, host.not_started(first) if how == KILL else host.noop(first, queries=host.queries()))
+                host.day = 2
+                if differs(first, end) or later or left:
+                    wrong.append([number, call[:2], getattr(how, "__name__", how), left, differs(first, end), later])
+            self.assertEqual(wrong[:4], [], f"{len(wrong)} of {len(trials)} trials ended otherwise")
+            names = [call[:2] for call, _ in calls]
+            for one in (("inputs.read", "request"), ("cleaner.hand_over", "mkdir"), ("cleaner.hand_over", "write")):
+                self.assertIn(one, names)
 
     def test_w10_the_settling_of_a_lost_reply(self):
         calls, (whole, again), trials = sweeping.sweep(Settling)
