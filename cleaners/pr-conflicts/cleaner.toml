@@ -29,8 +29,8 @@ expected = ["pr#12: conflicts with release/2"]
 [cases.base_with_line_separator]
 expected = [
   'pr#15: conflicts with release/2\x85other',
-  'pr#16: conflicts with release/2 other',
-  'pr#17: conflicts with release/2 other',
+  'pr#16: conflicts with release/2\u2028other',
+  'pr#17: conflicts with release/2\u2029other',
   'pr#18: conflicts with versão/2',
 ]
 [cases.base_with_line_separator.files]
@@ -38,10 +38,10 @@ expected = [
 {"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "main",
  "pulls": [
   {"number": 15, "draft": false, "mergeable": "conflicting", "base_ref": "release/2\u0085other"},
-  {"number": 16, "draft": false, "mergeable": "conflicting", "base_ref": "release/2 other"},
-  {"number": 17, "draft": false, "mergeable": "conflicting", "base_ref": "release/2 other"},
+  {"number": 16, "draft": false, "mergeable": "conflicting", "base_ref": "release/2\u2028other"},
+  {"number": 17, "draft": false, "mergeable": "conflicting", "base_ref": "release/2\u2029other"},
   {"number": 18, "draft": false, "mergeable": "conflicting", "base_ref": "versão/2"},
-  {"number": 19, "draft": false, "mergeable": "mergeable", "base_ref": "release/2 other"}]}
+  {"number": 19, "draft": false, "mergeable": "mergeable", "base_ref": "release/2\u2028other"}]}
 '''
 
 # Near miss, the thing kept on purpose: a draft in conflict asks for nothing yet.
