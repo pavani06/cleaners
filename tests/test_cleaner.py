@@ -1315,7 +1315,7 @@ class Inputs(Base):
         on_target = lambda *words: lambda repo, *args: repo == self.repo and args[:len(words)] == words
         both = [(pathlib.Path, "read_text", card, number) for number in (1, 2, 3)]
         both += [(cleaner, "load_card", mine, number) for number in (1, 2, 3)]
-        both += [(cleaner, name) for name in ("run_cases", "load_cases", "refuse_reserved", "hand_over")]
+        both += [(cleaner, name) for name in ("run_cases", "load_cases", "has_reserved", "hand_over")]
         # The first two are of the planted cases, the third is of the target.
         both += [(owner, name, lambda *args: True, number) for number in (1, 2, 3)
                  for owner, name in ((cleaner.tempfile, "TemporaryDirectory"), (cleaner, "detect"))]
@@ -1706,18 +1706,24 @@ class Inputs(Base):
         self.addCleanup(lambda: self.__dict__.pop("commit", None))
         self.assertReserved(self.reserve("report", empty))
 
-    def test_g1_the_names_cannot_be_listed(self):
+    def test_g1_the_names_cannot_be_checked(self):
+        """The listing, the look at the names and what each calls break once without a word, for either cleaner."""
         self.look("needs", ["github.pulls"])
         self.look("plain")
-        real = cleaner.git
-        for error in (OSError, RuntimeError, cleaner.Refused):
-            def git(repo, *args):
-                if "-rtz" in args:
-                    raise error()
-                return real(repo, *args)
-            with self.subTest(error), mock.patch.object(cleaner, "git", git):
-                ran = self.reserve("report", lambda: None)
-                self.assertReserved(ran, f"the reserved name could not be checked ({error.__name__})")
+        both = [(cleaner, "has_reserved"), (cleaner, "fold")]
+        listed = [(cleaner, "committed_names"), (cleaner, "git", lambda repo, *args: "-rtz" in args)]
+        for level, places in (("shadow", both), ("report", both + listed)):
+            for name, other in (("needs", "plain"), ("plain", "needs")):
+                self.enable(name, other, level=level)
+                for place, error in itertools.product(places, (OSError, RuntimeError, cleaner.Refused)):
+                    with self.subTest(level=level, name=name, place=place[1], error=error):
+                        self.fresh().head = self.git("rev-parse", "HEAD").strip()
+                        with self.failing(error, *place):
+                            code, out, outcomes = self.run_it()
+                        self.assertEqual((code, outcomes), (1, {name: "failed", other: "noop"}))
+                        self.assertIn(f"{name}: FAILED, the reserved name could not be checked ({error.__name__})", out)
+                        self.assertEqual(self.started(), [other])
+                        self.assertEqual({call[:2] for call in self.hub.sent}, {("POST", "/graphql")})
 
     def test_g3_g5_names_that_only_look_alike(self):
         code, file = self.copied()

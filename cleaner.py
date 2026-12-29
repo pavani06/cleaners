@@ -479,17 +479,13 @@ def hand_over(folder, needs, collected):
         raise Refused(f"the collected inputs could not be written ({type(error).__name__})") from None
 
 
-def refuse_reserved(names):
-    if any(fold(part).casefold() == INPUT_FOLDER for name in names for part in name.split("/")):
-        raise Refused(f"the target tracks something named {INPUT_FOLDER}, a name reserved for the collected inputs")
+def has_reserved(names):
+    return any(fold(part).casefold() == INPUT_FOLDER for name in names for part in name.split("/"))
 
 
 def committed_names(repo, commit):
     """Every name in commit, folders too: one that is empty shows in no list of files."""
-    try:
-        return git(repo, "ls-tree", "-rtz", "--name-only", commit).split("\0")
-    except Exception as error:
-        raise Refused(f"the reserved name could not be checked ({type(error).__name__})") from None
+    return git(repo, "ls-tree", "-rtz", "--name-only", commit).split("\0")
 
 
 def own_ledger(path, flags):
@@ -516,6 +512,7 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
     level = rule["level"]
     problem, found, url = None, [], None
     needs = True  # until its card is read it may need inputs
+    guard = None  # while the reserved name is checked: the one reason that check fails with, whatever the error
     try:
         needs = load_card(name)["inputs"]
         if wrong := [case for case, expected, found in run_cases(name) if found != expected]:
@@ -527,19 +524,23 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
                 if git(repo, "show", f"{revision}:{RULES}").replace("\r\n", "\n") != rules or (repo / RULES).is_symlink():
                     raise Refused("report needs the committed .cleaners.toml")
                 paths = copy_commit(repo, revision, hidden, folder)
-                refuse_reserved(committed_names(repo, revision))
             else:
                 paths = tracked(repo)
                 copy_readable(repo, paths, hidden, folder, handle=path is not None)
-                refuse_reserved(paths)
+            guard = "the reserved name could not be checked ({})"
+            if has_reserved(committed_names(repo, revision) if level == "report" else paths):
+                guard = f"the target tracks something named {INPUT_FOLDER}, a name reserved for the collected inputs"
+                raise Refused(guard)
+            guard = None
             if needs:
                 hand_over(folder, needs, collected)
             found = detect(name, folder, paths)
     except Exception as error:
-        if not (needs or isinstance(error, (Refused, OSError))):
+        if not (needs or guard or isinstance(error, (Refused, OSError))):
             raise
+        kind = type(error).__name__
         # An error without a text is a failure too.
-        problem = str(error) or (type(error).__name__ if scheduled or needs else "")
+        problem = guard.format(kind) if guard else str(error) or (kind if scheduled or needs else "")
     now, target, commit = datetime.now().astimezone(), repo_name(repo, path), version()
     entry = {"ts": now.isoformat(timespec="seconds"), "cleaner": name, "repo": target, "version": commit, "level": level,
              "outcome": "failed" if problem else "reported" if found else "noop", "cost_usd": 0,
