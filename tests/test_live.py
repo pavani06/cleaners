@@ -696,11 +696,26 @@ class Host(pilot.Base):
     def reused(self, before, *shown):
         return self.ends(before, "reused", "reported", note=True, requests=self.reads(shown))
 
-    def not_started(self, before, words="an earlier slot is unresolved"):
+    def replaced(self, how):
+        """Another folder stands at the path of the copy, and the enrolled one is aside. how: a clone with the refs of the
+        engine and a changed file, a repository without them, or a link to the enrolled one. A git left a lock file in each."""
+        aside = self.book / "aside"
+        self.copy.rename(aside)
+        if how == "a link":
+            self.copy.symlink_to(aside)
+        elif how == "the right refs":
+            shutil.copytree(aside, self.copy)
+            (self.copy / "README.md").write_text("mine\n", encoding="utf-8")
+        else:
+            self.git(self.folder, "init", "-q", str(self.copy))
+            (self.copy / "mine.md").write_text("mine\n", encoding="utf-8")
+        (self.copy / ".git/index.lock").touch()
+
+    def not_started(self, before, words="an earlier slot is unresolved", fetch="<tip>"):
         """The day after a held slot. No row in starts, and nothing else."""
         look, slot = copy.deepcopy(before), self.slot()
         reason = self.mark + words
-        self.fetched(self.printed(look, None, "blocked", reason))
+        self.fetched(self.printed(look, None, "blocked", reason), fetch)
         look["slots"][slot] = {"pair": "<id>", "slot": slot, "state": "blocked", "reason": reason, "transmission": "not_sent",
                                "hold": 0, "resolution": None, "evidence": None}
         return look
@@ -738,6 +753,11 @@ def differs(look, end, path=""):
         return [wrong for key in sorted(look.keys() | end.keys())
                 for wrong in differs(look.get(key, "nothing"), end.get(key, "nothing"), f"{path}/{key}")]
     return [] if json.dumps(look, sort_keys=True) == json.dumps(end, sort_keys=True) else [[path, look, end]]
+
+
+def changed(tree, before):
+    """The names of a pilot.tree that are not as they were."""
+    return [name for name in sorted(tree.keys() | before.keys()) if tree.get(name) != before.get(name)]
 
 
 class Rows(unittest.TestCase):
@@ -1056,6 +1076,62 @@ class Copies(Rows):
             return host.early(before, "blocked", routine.NOT_OURS, fetch="no fetch")
         self.one(lambda host: host.git(host.copy, "update-ref", "-d", "refs/cleaners/tip"), end, broken=False)
 
+    def unchanged(self, act, end, **more):
+        """one, whose run leaves the folder of the copy as it is, git's own files too."""
+        kept = []
+
+        def acts(host):
+            act(host)
+            kept.append((host.copy, pilot.tree(host.copy)))
+
+        def ends(host, before):
+            folder, tree = kept.pop()
+            self.assertTrue(before["copy"]["locks"])
+            self.assertEqual(changed(pilot.tree(folder), tree), [])
+            return end(host, before)
+        self.one(acts, ends, **more)
+
+    def test_e3_a_lock_file_in_a_copy_that_is_not_the_engines(self):
+        def no_tip(host):
+            host.git(host.copy, "update-ref", "-d", "refs/cleaners/tip")
+
+        def another_head(host):
+            host.git(host.copy, "commit", "-qm", "own", "--allow-empty")
+        for change in (no_tip, another_head):
+            def act(host):
+                change(host)
+                for name in ("index", "refs/cleaners/next"):
+                    (host.copy / f".git/{name}.lock").touch()
+            with self.subTest(change.__name__):
+                self.unchanged(act, lambda host, before: host.early(before, "blocked", routine.NOT_OURS, fetch="no fetch"),
+                               broken=False)
+
+    def test_e4_another_folder_is_in_the_place_of_the_copy(self):
+        for how in ("the right refs", "no refs", "a link"):
+            with self.subTest(how):
+                self.unchanged(lambda host: host.replaced(how), lambda host, before: host.not_started(
+                    before, routine.MOVED, fetch="no fetch"), broken=False)
+
+    def test_e1_the_persons_git_settings_give_the_target_another_address(self):
+        two, away = "https://github.com/team/two", "/somewhere/else"  # the second one is no address on GitHub
+
+        def rewritten(host, address):
+            """Both repositories have the same tip."""
+            (host.folder / "person/.gitconfig").write_text(
+                f'[url "{address}"]\n\tinsteadOf = https://github.com/{SLUG}\n', encoding="utf-8")
+            tips = host.hub.read()["tips"]
+            host.hub.change(tips=tips | {"team/two": tips[SLUG]})
+        for address in (two, away):
+            for name, broken, end in (
+                    ("docs-refs", True, Host.created), ("docs-refs", False, Host.noop),
+                    ("asks", True, lambda host, before: host.created(before, queries=host.queries()))):
+                with self.subTest(address, name=name, broken=broken):
+                    self.one(lambda host: rewritten(host, address), end, name=name, broken=broken)
+        with self.subTest("near miss: a rehearsal goes on reading origin"), \
+                contextlib.closing(Host(broken=False, given=True, rehearsal=True)) as host:
+            rewritten(host, two)
+            self.assertEqual(host.left(host.run())["attempts"][host.slot()]["repo"], "github.com/team/two")
+
     def test_c11_a_push_after_the_fetch(self):
         def act(host, moment):
             old = host.git(host.remote, "rev-parse", "HEAD")
@@ -1109,6 +1185,49 @@ class Copies(Rows):
             before = host.look()
             self.assertEqual((before["clocks"], before["starts"]), ([], {}))
             self.same(host.left(host.run()), host.noop(before))
+
+
+class Told(Rows):
+    """What a run reads of its own records, and what run_due reads of a receipt."""
+
+    @staticmethod
+    def doubled(host, key):
+        """The host's attempts with the first row, or the first field of it, there twice. Gives the bytes."""
+        file = host.state / f"{host.id}.attempts"
+        text = file.read_text(encoding="utf-8")
+        row = text[1:text.index("}") + 1]
+        field = '"level": "shadow", '
+        file.write_text("{" + row + ", " + text[1:] if key == "slot" else text.replace('"level"', field + '"level"', 1),
+                        encoding="utf-8")
+        return file.read_bytes()
+
+    def test_e7_a_key_twice_in_the_attempts_before_a_run(self):
+        for key in ("slot", "field"):
+            for host in self.shapes(broken=False):
+                with self.subTest(key, given=host.given):
+                    host.left(host.run())
+                    file, kept = host.state / f"{host.id}.attempts", self.doubled(host, key)
+                    host.day, before = 3, host.look()
+                    self.same(host.left(host.run(3)), host.early(before, "blocked", routine.NO_RECORD))
+                    self.assertEqual(file.read_bytes(), kept)
+                    self.assertEqual(host.value(host.id, 3)["cleaner"], host.name)  # value reads it as before
+            with self.subTest(key, near_miss="tick reads it as before"), \
+                    contextlib.closing(Host(broken=False, given=True, rehearsal=True)) as host:
+                host.left(host.run())
+                self.doubled(host, key)
+                host.day, before = 3, host.look()
+                self.same(host.left(host.run(3)), host.noop(before))
+
+    def test_e8_the_other_keys_of_a_receipt_are_not_read(self):
+        receipt = {"disposition": "noop", "transmission": "not_sent"}
+        facts = {"at_tip": 1, "writes": 7, "allowed": 7, "known_by": "reply"}
+        for more in ({}, {"facts": None}, {"facts": "secret"}, {"facts": facts}, facts):
+            with self.subTest(more), contextlib.closing(Host(broken=False, rehearsal=True)) as host:
+                look = host.left(lambda: routine.run_due(host.state, host.id, pilot.at(2), lambda *_: receipt | more))
+                self.assertEqual(look["exit"], ["returned", {"slot": host.slot(), "state": "noop", "reason": ""}])
+                slot, start = look["slots"][host.slot()], look["starts"][host.slot()]
+                self.assertEqual((slot["state"], slot["hold"], slot["transmission"]), ("noop", 0, "not_sent"))
+                self.assertEqual([start[name] for name in facts], [None] * 4)
 
 
 class Approved(Rows):
@@ -1226,6 +1345,78 @@ class Minutes(Rows):
                     now = host.look()
                     self.same(host.left(host.run(day)), host.not_taken(now, fetch="no fetch", words=BUSY))
                 self.same(ended[0], host.noop(before))
+
+    def meanwhile(self, host, act, *changes):
+        """act, with these commands of the host done whole after it started and before it takes the pair's lock."""
+        def all_of_them():
+            with contextlib.redirect_stdout(io.StringIO()):
+                return [change() for change in changes]
+
+        def both():
+            real = routine._alone
+
+            def alone(*args):
+                routine._alone = real
+                assert sweeping.apart(all_of_them, host.book / "meanwhile") == ("returned", [0] * len(changes))
+                return real(*args)
+            routine._alone = alone
+            return act()
+        return both
+
+    def installed(self):
+        """A home with look installed, and the id."""
+        host = Installs()
+        self.addCleanup(host.close)
+        id = host.installed()
+        host.words |= {host.first: "<earlier id>", id: "<id>"}
+        return host, id
+
+    def approves(self, host, pin):
+        """The look with what `clock add` with this pin leaves."""
+        before = host.look()
+        before["clocks"][-1]["pin"] = pin
+        before["detectors"] += host.detected()[:-1]
+        return before
+
+    def test_e2_another_pin_is_approved_before_the_run_has_the_lock(self):
+        rules = ".cleaners.toml"
+        with self.subTest("the one of the tip"):
+            host, _ = self.installed()
+            host.push({rules: (host.remote / rules).read_text(encoding="utf-8") + "# more\n"})
+            before = self.approves(host, host.hash())
+            before["requests"].append(host.fetch())
+            self.same(host.left(self.meanwhile(host, host.run(), host.add())), host.noop(before))
+        with self.subTest("the tip is back at the rules of the old one"):
+            host, _ = self.installed()
+            old = (host.remote / rules).read_text(encoding="utf-8")
+            host.push({rules: old + "# more\n"})
+            approved, add = host.git(host.remote, "rev-parse", "HEAD"), host.add()
+            before = self.approves(host, host.hash())
+            host.push({rules: old})
+            before["remote"], before["requests"] = host.look()["remote"], [*before["requests"], host.fetch("<old>")]
+            back = host.git(host.remote, "rev-parse", "HEAD")
+            host.git(host.remote, "reset", "-q", "--hard", approved)
+
+            def goes_back():
+                host.git(host.remote, "reset", "-q", "--hard", back)
+                return 0
+            self.same(host.left(self.meanwhile(host, host.run(), add, goes_back)),
+                      host.early(before, "blocked", routine.UNPINNED))
+
+    def test_e2_the_pair_is_removed_before_the_run_has_the_lock(self):
+        for again in (False, True):
+            with self.subTest(added_again=again):
+                host, id = self.installed()
+                changes = [host.remove(id, time="18:40"), *([host.add(time="18:41")] if again else [])]
+                alone, _ = self.installed()  # another home, where nothing runs meanwhile
+                end = [alone.left(change) for change in (
+                    alone.remove(alone.id, time="18:40"), *([alone.add(time="18:41")] if again else []))][-1]
+                act = host.run()
+                if not again:  # neither command starts a git
+                    host.stand_in(f"touch {host.book}/called")
+                look = host.left(self.meanwhile(host, act, *changes))
+                self.assertFalse((host.book / "called").exists(), "a git command")
+                self.same(look, end | {"exit": ["returned", 1], "out": [], "err": ["<id> is retired"]})
 
     def test_m6_the_program_is_not_at_its_revision(self):
         def another(host):
@@ -1930,6 +2121,61 @@ class Proof(Rows):
                 self.attempts(repeat)
                 self.proves(1, self.third(), self.last(0, reused=2))
 
+    def unconstrained(self, table, *more, state=None):
+        """The table without its key, as a damaged file can have it."""
+        self.sql(f"ALTER TABLE {table} RENAME TO old", f"CREATE TABLE {table} AS SELECT * FROM old", "DROP TABLE old", *more,
+                 state=state)
+
+    def test_e6_the_proof_with_a_record_in_excess_in_the_tables(self):
+        def twice(table):
+            key = "id" if table == "pairs" else "pair"
+            slot = " AND slot = :day3" if table in ("slots", "starts") else ""
+            return lambda state: self.unconstrained(
+                table, f"INSERT INTO {table} SELECT * FROM {table} WHERE {key} = :id{slot}", state=state)
+
+        def start(pair, slot):
+            return lambda state: self.sql(f"INSERT INTO starts (pair, slot) VALUES ({pair}, {slot})", state=state)
+
+        def hold(value):
+            return lambda state: self.sql(f"UPDATE slots SET hold = {value} WHERE pair = :id AND slot = :day3", state=state)
+        cases = {**{f"two rows in {table}": twice(table) for table in ("slots", "starts", "pairs", "clocks")},
+                 "a start with no slot": start(":id", "'2026-12-02T18:10:00+00:00'"),
+                 "a start with another text of a slot": start(":id", "'2026-12-02T18:00:00Z'"),
+                 "a start of a day to come": start(":id", f"'{self.at(9)}'"), "a start of no pair": start("'secret'", ":day2"),
+                 **{f"hold {value}": hold(value) for value in ("''", "2", "-1", "0.5", "'secret'")}}
+        none = {(place, day): self.none(place, day) for place in (1, 2, 3) for day in range(2, 9)}
+        for name, change in cases.items():
+            for own in (True, False):
+                with self.subTest(name, own=own):
+                    self.back(self.whole)
+                    state = self.host.state
+                    if not own:
+                        state = self.elsewhere()
+                        shutil.copyfile(self.host.state / "routine.db", state / "routine.db")
+                    change(state)
+                    self.proves(1, *(([*self.lines(none), routine.UNREAD],
+                                      ["-: 0 of 3 ended with nothing pending; 0 of 7 days complete", routine.UNREAD])
+                                     if own else self.unread()))
+        for table in ("slots", "starts", "pairs", "clocks"):
+            with self.subTest("near miss: a table without its key and nothing twice", table=table):
+                self.back(self.whole)
+                self.unconstrained(table)
+                self.proves(0, self.lines(), [self.LAST.format(7)])
+
+    def test_e6_the_proof_with_an_attempt_that_has_no_stored_slot(self):
+        for key, day in (("2026-12-02T18:00:00Z", 8), ("2026-12-02T18:10:00+00:00", 8), (self.at(9), 8), (self.at(9), 12),
+                         ("secret", 8), ("", 8)):  # on day 12 status shows the slot of day 9, which nobody stored
+            with self.subTest(key, day=day):
+                self.back(self.whole)
+                self.attempts(lambda rows: rows.update({key: rows[self.at(3)]}))
+                self.proves(1, self.third(), self.last(0, reused=2), day=day)
+
+    def test_e7_the_proof_after_a_run_that_met_a_key_twice(self):
+        self.attempts(lambda rows: json.dumps(rows).replace('"level"', '"level": "shadow", "level"', 1))
+        self.proves(1, self.third(), self.last(0, reused=2))
+        self.go(3, 9, "blocked")
+        self.proves(1, self.third(), self.last(0, reused=2), day=9)
+
     def test_p7_the_proof_with_one_field_that_contradicts(self):
         def starts(day, value):
             return f"UPDATE starts SET {value} WHERE pair = :id AND slot = :day{day}"
@@ -1975,11 +2221,11 @@ class Proof(Rows):
             self.proves(1, self.lines({(1, 2): self.told(1, 2, whole=False)}), [self.LAST.format(6)])
         with self.subTest("a slot that the schedule does not have"):
             self.back(self.whole)
-            self.sql(slots(3, "slot = '2026-12-03T18:01:00+00:00'"))
-            self.proves(1, self.lines({(3, 3): [
-                self.told(3, 3, "missed", writes="- of 1"), self.told(
-                    3, 3, at="18:01", began="-", writes="-", revision="-", where="destination -", whole=False)]}),
-                [self.LAST.format(6)])
+            later = "slot = '2026-12-03T18:01:00+00:00'"  # in each record of it, so that nothing else is wrong
+            self.sql(slots(3, later), starts(3, f"{later}, began = '2026-12-03T18:01:30+00:00'"))
+            self.attempts(lambda rows: rows.update({"2026-12-03T18:01:00+00:00": rows.pop(self.at(3))}))
+            self.proves(1, self.lines({(3, 3): [self.missed(3, 3), self.told(3, 3, at="18:01", whole=False)]}),
+                        [self.LAST.format(6)])
         with self.subTest("a slot from before the enrollment"):
             self.back(self.whole)
             self.sql("UPDATE pairs SET enrolled = '2026-12-02T18:00:30+00:00' WHERE id = :id")
@@ -2397,10 +2643,6 @@ class Table:
             if sweeping.unversioned(call, note, how):
                 return [self.final(self.line, record={"version": "unknown", "evidence": False}) if host.finds
                         else host.noop(self.before, record={"version": "unknown", "evidence": False})]
-            if sweeping.unnamed(call, note, how):
-                record = {"repo": "local/<version>", "evidence": False}
-                return [host.ends(self.before, "blocked", "blocked", note=True, record=record) if host.finds
-                        else host.noop(self.before, record=record)]
             return self.escaped(how, far, note)
         guarded = self.at("cleaner.run_one", "committed_names") <= number < self.at("cleaner.run_one", "detect")
         if how is RuntimeError and not guarded:
@@ -2597,7 +2839,8 @@ class Failures(Rows):
         self.sweep(lambda: Failing(("routine._attempt", "_notes"), ("routine._attempt", "str")))
 
     def test_w5_the_check_the_records_and_the_reads_before_the_send(self):
-        self.sweep(lambda: Failing(("routine._attempt", "run_one"), INTENT))
+        calls = self.sweep(lambda: Failing(("routine._attempt", "run_one"), INTENT))
+        self.assertNotIn(("cleaner.run_one", "repo_name"), calls)  # E1: no address is looked up, so none can be missing
 
     def test_w5_a_run_that_finds_nothing(self):
         self.sweep(lambda: Failing(("cleaner.run_one", "now"), broken=False), line="noop")
@@ -3122,6 +3365,60 @@ class Commands(Rows):
             look = host.left(add)
             self.assertEqual((look["exit"], look["err"]), (["returned", 1], [routine.NO_STATE]))
             self.same(host.plainly(look), host.plainly(before))
+
+    def test_e5_a_state_that_is_there_and_empty(self):
+        with contextlib.closing(Installs()) as host:
+            add, records = self.uncertain(host), host.book / "records.json"
+            records.write_text('{"observations": [], "judgments": [], "minutes": []}', encoding="utf-8")
+            (host.state / "routine.db").write_bytes(b"")
+            before = pilot.tree(host.home) | pilot.tree(host.units)
+
+            def main(*args):
+                def act():
+                    routine._utc = pilot.at(3, host.at)
+                    return routine.main(["routine.py", *map(str, args)])
+                return act
+            state, id, refuses = host.state, host.id, ["the routine state in this folder is empty, so nothing is known of it"]
+            acts = {"clock add": add, "clock remove": host.remove(id, day=3), "clock run": host.run(3)} | {
+                " ".join(args[:1 + (args[0] == "clock")]): main(*args) for args in (
+                    ("clock", "settle", host.home, id), ("enroll", state, host.copy, "look", host.daily("19:00")),
+                    ("tick", state, id), ("status", state), ("value", state, id, f"github.com/{SLUG}", records),
+                    ("pause", state, id), ("resume", state, id), ("retire", state, id),
+                    ("resolve", state, id, host.slot(2), "failed", "looked"),
+                    ("proof", host.home, "2026-12-02", host.version, id))}
+            for name, act in acts.items():
+                said = [] if name.startswith("proof") else refuses
+                with self.subTest(name):
+                    end = sweeping.apart(lambda: host.apart(act), host.out)
+                    out, err = ((host.book / name).read_text(encoding="utf-8").splitlines() for name in ("stdout", "stderr"))
+                    self.assertEqual((end, out[-1:], err), (("returned", 1), [] if said else [routine.UNREAD], said))
+                    self.assertEqual(changed(pilot.tree(host.home) | pilot.tree(host.units), before), [])
+
+    def test_e4_clock_add_where_another_folder_is(self):
+        for how in ("the right refs", "no refs", "a link"):
+            with self.subTest(how), contextlib.closing(Installs()) as host:
+                host.installed()
+                host.replaced(how)
+                before = pilot.tree(host.copy)
+                self.refuses(host, host.add(), routine.MOVED)
+                self.assertEqual(changed(pilot.tree(host.copy), before), [])
+        with self.subTest("near miss: no folder at all"), contextlib.closing(Installs()) as host:
+            host.installed()
+            host.copy.rename(host.book / "aside")
+            host.still["copy"] = None
+            self.refuses(host, host.add(), routine.MOVED)
+            self.assertFalse(host.copy.exists())
+
+    def test_e4_clock_remove_where_another_folder_is(self):
+        for how in ("the right refs", "no refs", "a link"):
+            with self.subTest(how), contextlib.closing(Installs()) as host:
+                act = self.removal(host)
+                host.replaced(how)
+                look, folders = host.look(), (host.copy, host.book / "aside")
+                before, end = list(map(pilot.tree, folders)), host.removes(look)[5] | {"copy": look["copy"]}
+                for _ in range(2):
+                    self.same(host.plainly(self.works(host, act)), end)
+                    self.assertEqual(list(map(changed, map(pilot.tree, folders), before)), [[], []])
 
     def test_h5_the_units_on_weekdays_and_with_an_odd_path(self):
         units = routine._units(pathlib.Path('/a b/50%/"c"\\$HOME'), "r", "id", "7 18 * * 1-5")

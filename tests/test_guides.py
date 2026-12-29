@@ -92,6 +92,18 @@ class Guides(unittest.TestCase):
                         self.holds_the_clock_guide(name, near)
         self.assertEqual(*commands)
 
+    def test_the_lab_page_lists_the_clock_s_tool_and_what_is_proved_about_inputs(self):
+        def lacks(text):
+            runner, = re.findall(r"^- runner tests · .*$", text, re.M)
+            return [phrase for phrase in facts if phrase not in runner] + [command] * (command not in text)
+        command = "`python3 -m unittest discover -s tests -p test_live.py -v`"
+        facts = ("a cleaner whose card names inputs reads them from files that the engine collected",
+                 "a missing one ends the run `failed`", "no request of the collector is a write or the report's send")
+        text = (ROOT / "docs/lab.md").read_text(encoding="utf-8")
+        self.assertEqual(lacks(text), [])
+        for phrase in (*facts, command):  # a page that leaves one out is caught, by that phrase
+            self.assertEqual(lacks(text.replace(phrase, "")), [phrase])
+
 
 if __name__ == "__main__":
     unittest.main()
