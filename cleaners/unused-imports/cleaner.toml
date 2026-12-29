@@ -99,6 +99,13 @@ expected = ["app.py: shutil is imported and never used"]
 [cases.after_accents.files]
 "app.py" = "a = 'éééééééé'; import shutil\nb = 'éééééééé'; import os; os.getcwd()\n"
 
+# A relative import takes from a module that has that name. Near miss: the absolute one, which switches a feature on.
+[cases.relative_future]
+expected = ["pkg/main.py: helper is imported and never used"]
+[cases.relative_future.files]
+"pkg/__future__.py" = "def helper(): pass\n"
+"pkg/main.py" = "from __future__ import annotations\nfrom .__future__ import helper\n"
+
 # Near misses: an import kept on purpose, by each mark, in any letter case, and by each spelling that says "exported".
 [cases.kept_on_purpose]
 expected = []
@@ -186,6 +193,28 @@ expected = []
 expected = []
 [cases.name_python_respells.files]
 "app.py" = "from units import µm\nprint(3 * µm)\n"
+
+# Near misses: NFKC turns the sign after the name into letters, so the word ends only in the text as it is written. In
+# the last two files the name is also written in another spelling than Python's.
+[cases.sign_after_the_name]
+expected = []
+[cases.sign_after_the_name.files]
+"app.py" = "import os\n# os™\n"
+"micro.py" = "from units import µm\n# µm™\n"
+"accent.py" = "from menu import café\n# café™\n"
+
+# Near misses: another file takes the name from a file whose own name has a combining accent, which Python composes.
+[cases.accented_file_by_import]
+expected = []
+[cases.accented_file_by_import.files]
+"café.py" = "from lib import helper\n"
+"other.py" = "from café import helper\nhelper()\n"
+
+[cases.accented_file_by_text]
+expected = []
+[cases.accented_file_by_text.files]
+"café.py" = "from lib import helper\n"
+"other.py" = "# café.helper\n"
 
 [cases.clean]
 expected = []
