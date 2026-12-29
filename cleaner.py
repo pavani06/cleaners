@@ -158,24 +158,19 @@ def is_case(case):
 
 
 def load_card(name):
+    """The card, with its `inputs` checked. Raises only Refused, and never without a reason."""
     try:
         card = tomllib.loads((CLEANERS / name / "cleaner.toml").read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise Refused(f"cleaners/{name}/cleaner.toml does not exist") from None
     except ValueError as error:
         raise Refused(f"cleaner.toml is not TOML: {error}") from None
-    asked = card.get("inputs", [])
+    except Exception as error:
+        raise Refused(str(error) or type(error).__name__) from None
+    asked = card.setdefault("inputs", [])
     if not isinstance(asked, list) or any(need not in INPUTS for need in asked):
         raise Refused(f"cleaner.toml: `inputs` is a list that takes only {', '.join(INPUTS)}")
     return card
-
-
-def needs_of(name):
-    """The inputs its card names. Raises only Refused, and never without a reason."""
-    try:
-        return load_card(name).get("inputs", [])
-    except Exception as error:
-        raise Refused(str(error) or type(error).__name__) from None
 
 
 def load_cases(name):
@@ -520,7 +515,9 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
     scheduled, runs = runs is not None, runs or RUNS
     level = rule["level"]
     problem, found, url = None, [], None
+    needs = True  # until its card is read it may need inputs
     try:
+        needs = load_card(name)["inputs"]
         if wrong := [case for case, expected, found in run_cases(name) if found != expected]:
             raise Refused(f"it fails its own cases ({', '.join(wrong)}); see: python3 cleaner.py test {name}")
         # shortcut: copies every readable file on each run; hand over a git worktree if a repo is too big for that.
@@ -535,12 +532,14 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
                 paths = tracked(repo)
                 copy_readable(repo, paths, hidden, folder, handle=path is not None)
                 refuse_reserved(paths)
-            if needs := needs_of(name):
+            if needs:
                 hand_over(folder, needs, collected)
             found = detect(name, folder, paths)
-    except (Refused, OSError) as error:
+    except Exception as error:
+        if not (needs or isinstance(error, (Refused, OSError))):
+            raise
         # An error without a text is a failure too.
-        problem = str(error) or (type(error).__name__ if scheduled or collected is not None else "")
+        problem = str(error) or (type(error).__name__ if scheduled or needs else "")
     now, target, commit = datetime.now().astimezone(), repo_name(repo, path), version()
     entry = {"ts": now.isoformat(timespec="seconds"), "cleaner": name, "repo": target, "version": commit, "level": level,
              "outcome": "failed" if problem else "reported" if found else "noop", "cost_usd": 0,
@@ -747,13 +746,17 @@ def run(target):
     enabled = {name: c for name, c in rules.get("cleaners", {}).items() if c["enabled"]}
     if not enabled:
         print("No cleaner is enabled in .cleaners.toml.")
-    needs = {}
-    for name, rule in enabled.items():
-        if not refusal(rule):
-            with contextlib.suppress(Refused):  # run_one meets the same card and records the failure
-                needs[name] = needs_of(name)
-    asked = {need for named in needs.values() for need in named}
-    collected = collect(repo, asked) if asked else None
+    needs, collected = {}, None
+    try:
+        for name, rule in enabled.items():
+            if not refusal(rule):
+                with contextlib.suppress(Exception):  # run_one meets the same card and records the failure
+                    needs[name] = load_card(name)["inputs"]
+        if asked := {need for named in needs.values() for need in named}:
+            collected = collect(repo, asked)
+    except Exception as error:  # run_one records it for each cleaner that needs a section
+        reason = f"the collection failed ({type(error).__name__})"
+        collected = {}, {need.removeprefix("github."): reason for need in INPUTS}
     ok = True
     for name, rule in enabled.items():
         if reason := refusal(rule):

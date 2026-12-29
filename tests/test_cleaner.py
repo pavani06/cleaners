@@ -697,6 +697,20 @@ class Inputs(Base):
         file.unlink(missing_ok=True)
         return f"import shutil; shutil.copy('.cleaners-input/github.json', {str(file)!r})\n", file
 
+    @contextlib.contextmanager
+    def failing(self, error, owner, name, wanted=lambda *args: True, number=1):
+        """The given call of owner.name whose arguments are wanted raises an error that says nothing, and no other does."""
+        real, calls, raised = getattr(owner, name), itertools.count(1), []
+
+        def call(*args, **more):
+            if wanted(*args) and next(calls) == number:
+                raised.append(number)
+                raise error()
+            return real(*args, **more)
+        with mock.patch.object(owner, name, call):
+            yield
+        self.assertEqual(raised, [number])
+
     def collect(self, *sections):
         """A collection. Whatever becomes of it, each of its requests is a query: answer knows no document but the constants."""
         collected = cleaner.collect(self.repo, [f"github.{section}" for section in sections or SECTIONS])
@@ -1245,36 +1259,68 @@ class Inputs(Base):
         self.assertEqual(entry["outcome"], "failed")
         self.assertIn("this run collects no inputs", out.getvalue())
         self.assertEqual((self.hub.tries, self.started()), (0, []))
+        card = lambda path, **_: path.name == "cleaner.toml"
+        for error in (OSError, RuntimeError):
+            for place in ((cleaner.shutil, "copyfile"), (pathlib.Path, "read_text", card), (pathlib.Path, "read_text", card, 2)):
+                out = io.StringIO()
+                with self.subTest(error=error, place=place[1], number=place[3:]), contextlib.redirect_stdout(out):
+                    with self.failing(error, *place):
+                        entry, _ = cleaner.run_one("look", self.repo, lambda path: False, {"level": "shadow"}, "")
+                    self.assertEqual(entry["outcome"], "failed")
+                    self.assertIn(f"look: FAILED, {error.__name__}", out.getvalue())
+                    self.assertEqual((self.hub.tries, self.started()), (0, []))
 
-    def test_a8_an_error_without_a_text_is_a_failure(self):
+    def test_a8_any_error_before_the_detector_is_a_failure(self):
+        """Each step of a run that names inputs, from its card to its detector, breaks once without a word."""
         self.look("look", ["github.pulls"])
+        self.look("next", ["github.pulls"])
+        mine = lambda name: name == "look"
+        card = lambda path: path.parent.name == "look" and path.name == "cleaner.toml"
+        on_target = lambda *words: lambda repo, *args: repo == self.repo and args[:len(words)] == words
+        both = [(pathlib.Path, "read_text", card, number) for number in (1, 2, 3)]
+        both += [(cleaner, "load_card", mine, number) for number in (1, 2, 3)]
+        both += [(cleaner, name) for name in ("run_cases", "load_cases", "refuse_reserved", "hand_over")]
+        # The first two are of the planted cases, the third is of the target.
+        both += [(owner, name, lambda *args: True, number) for number in (1, 2, 3)
+                 for owner, name in ((cleaner.tempfile, "TemporaryDirectory"), (cleaner, "detect"))]
+        alone = {
+            "shadow": [(cleaner, "tracked"), (cleaner, "git", on_target("ls-files")), (cleaner, "copy_readable"),
+                       (cleaner, "is_plain_file"), (cleaner.shutil, "copyfile")],
+            "report": [(cleaner, "git", on_target("rev-parse", "HEAD")), (cleaner, "git", on_target("show")),
+                       (pathlib.Path, "is_symlink", lambda path: path == self.repo / ".cleaners.toml"), (cleaner, "copy_commit"),
+                       (cleaner, "git", on_target("ls-tree", "-rz")), (pathlib.Path, "write_bytes"), (cleaner, "committed_names"),
+                       (cleaner.subprocess, "Popen", lambda command, **_: "cat-file" in command)]}
+        for level, more in alone.items():
+            self.enable("look", "next", level=level)
+            for place in both + more:
+                for error in (OSError, RuntimeError):
+                    with self.subTest(level=level, place=place[1], number=place[3:], error=error):
+                        self.fresh().head = self.git("rev-parse", "HEAD").strip()
+                        with self.failing(error, *place):
+                            code, out, outcomes = self.run_it()
+                        self.assertEqual((code, outcomes), (1, {"look": "failed", "next": "noop"}))
+                        self.assertRegex(out, r"look: FAILED, \S")
+                        self.assertEqual(self.started(), ["next"])
+                        self.assertEqual({call[:2] for call in self.hub.sent}, {("POST", "/graphql")})
 
-        def failing(owner, name, wanted, number):
-            """The given call of owner.name about a wanted path raises an error that says nothing."""
-            real, calls = getattr(owner, name), itertools.count(1)
-
-            def call(path, *args, **more):
-                if wanted(str(path)) and next(calls) == number:
-                    raised.append(path)
-                    raise OSError()
-                return real(path, *args, **more)
-            return mock.patch.object(owner, name, call)
-
-        card, any_file = lambda path: path.endswith("cleaner.toml"), lambda path: not path.endswith("cleaner.toml")
-        places = [("shadow", cleaner.shutil, "copyfile", any_file, 1), ("report", pathlib.Path, "write_bytes", any_file, 1)]
-        places += [(level, pathlib.Path, "read_text", card, number) for level in ("shadow", "report") for number in (1, 2, 3)]
-        for level, *place in places:
-            with self.subTest(level=level, place=place[1], number=place[-1]):
-                raised = []
-                self.fresh()
-                self.enable("look", level=level)
-                with failing(*place):
-                    code, out, outcomes = self.run_it()
-                self.assertEqual(len(raised), 1)
-                self.assertEqual((code, outcomes), (1, {"look": "failed"}))
-                self.assertRegex(out, r"look: FAILED, \S")
-                self.assertEqual(self.started(), [])
-                self.assertEqual({call[:2] for call in self.hub.sent} - {("POST", "/graphql")}, set())
+    def test_a8_what_stays_as_it_was(self):
+        """Without a cleaner yet there is nothing to record, and one without inputs meets an error as it did before them."""
+        self.look("plain")
+        self.look("needs", ["github.pulls"])
+        self.enable("plain")
+        with self.failing(OSError, cleaner.shutil, "copyfile"):
+            self.assertEqual(self.run_it()[2], {"plain": "noop"})
+        self.fresh()
+        with self.failing(RuntimeError, cleaner.shutil, "copyfile"), self.assertRaises(RuntimeError):
+            self.run_it()
+        self.assertEqual(self.ledger(), [])
+        self.enable("needs")
+        rules = lambda path, **_: path == self.repo / ".cleaners.toml"
+        with self.failing(OSError, pathlib.Path, "read_text", rules):
+            self.assertEqual(self.run_it()[::2], (1, {}))
+        with self.failing(RuntimeError, pathlib.Path, "read_text", rules), self.assertRaises(RuntimeError):
+            self.run_it()
+        self.assertEqual((self.ledger(), self.hub.tries, self.started()), ([], 0, []))
 
     def test_e9_the_collector_itself_cannot_be_loaded(self):
         self.look("needs", ["github.pulls"])
@@ -1285,6 +1331,17 @@ class Inputs(Base):
         self.assertEqual((code, outcomes), (1, {"needs": "failed", "plain": "noop"}))
         self.assertIn("github.pulls was not collected", out)
         self.assertEqual((self.hub.tries, self.started()), (0, ["plain"]))
+        for error in (OSError, RuntimeError):
+            failed = f"github.pulls was not collected: the collection failed ({error.__name__})"
+            for *place, reason in ((cleaner, "collect", failed), (inputs, "collect", failed), (cleaner, "repo_name", failed),
+                                   (cleaner, "refusal", "this run collects no inputs")):
+                with self.subTest(error=error, place=place[1]):
+                    self.fresh()
+                    with self.failing(error, *place):
+                        code, out, outcomes = self.run_it()
+                    self.assertEqual((code, outcomes), (1, {"needs": "failed", "plain": "noop"}))
+                    self.assertIn(f"needs: FAILED, {reason}", out)
+                    self.assertEqual((self.hub.tries, self.started()), (0, ["plain"]))
 
     def test_t1_t2_the_token(self):
         self.look("needs", ["github.pulls"])
@@ -1385,9 +1442,21 @@ class Inputs(Base):
         (cleaner.CLEANERS / "folder/cleaner.toml").mkdir(parents=True)
         self.look("broken")
         (cleaner.CLEANERS / "broken/cleaner.toml").write_text("= no TOML")
-        self.enable("absent", "folder", "broken", "look")
-        code, _, outcomes = self.run_it()
-        self.assertEqual((code, outcomes), (1, {"absent": "failed", "folder": "failed", "broken": "failed", "look": "noop"}))
+        self.look("deep", card=f"x = {'[' * 1500}{']' * 1500}\n{CARD}")  # the parser gives up on it, with no error of TOML
+        self.enable("absent", "folder", "broken", "deep", "look")
+        code, out, outcomes = self.run_it()
+        self.assertEqual((code, outcomes), (1, dict.fromkeys(("absent", "folder", "broken", "deep"), "failed") | {"look": "noop"}))
+        self.assertEqual(len(re.findall(r": FAILED, \S", out)), 4)
+        self.look("plain")
+        self.enable("plain", "look")
+        for error in (OSError, RuntimeError):  # a card that names no input, at the second and the third of its reads
+            for number in (2, 3):
+                with self.subTest(error=error, number=number):
+                    self.fresh()
+                    with self.failing(error, pathlib.Path, "read_text", lambda path, **_: path.parent.name == "plain", number):
+                        code, out, outcomes = self.run_it()
+                    self.assertEqual((code, outcomes), (1, {"plain": "failed", "look": "noop"}))
+                    self.assertIn(f"plain: FAILED, {error.__name__}", out)
 
     def test_r6_w5_the_file_reaches_a_real_detector_at_both_levels(self):
         code, file = self.copied()
