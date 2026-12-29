@@ -1394,7 +1394,8 @@ class Inputs(Base):
         self.look("other", ["github.issues"])
         listing = (subprocess, "run", lambda command, **_: "ls-files" in command)
         reading = (subprocess, "Popen", lambda command, **_: "cat-file" in command)
-        both = [(cleaner.Refused, inputs, "collect"), (inputs.Incomplete, inputs, "read", lambda document, *_: document == inputs.PULLS)]
+        both = [(cleaner.Refused, inputs, "collect"),
+                (inputs.Incomplete, inputs, "read", lambda document, *_: document == inputs.PULLS)]
         for level, places in (("shadow", [(OSError, *listing), (RuntimeError, *listing), *both]),
                               ("report", [(OSError, *reading), (RuntimeError, *reading), *both])):
             self.enable("needs", "other", level=level)
@@ -1588,7 +1589,7 @@ class Inputs(Base):
                 with self.failing(cleaner.Refused, cleaner, "git", origin):
                     code, out, outcomes = self.run_it()
                 self.assertEqual((code, outcomes), (1, {"first": "failed", "second": "noop"}))
-                self.assertIn("first: FAILED, github.pulls was not collected: the repo's origin is not a github.com repository", out)
+                self.assertIn("first: FAILED, github.pulls was not collected: the repo's origin is not a github.com repo", out)
                 self.assertEqual((self.hub.documents().count(inputs.START), self.started()), (1, ["second"]))
 
     def test_l5_at_most_four_turns_ask(self):
@@ -2237,8 +2238,8 @@ class Inputs(Base):
             if guard:
                 self.assertEqual(reason, f"the reserved name could not be checked ({kind})")
             elif needs and step("hand_over", "collect", "before")[0] <= at < step("run_one", "hand_over", "after")[0]:
-                self.assertRegex(reason, rf"^(the inputs could not be collected or written \({kind}\)|github\.(pulls|issues) was not "
-                                         rf"collected: no usable answer from GitHub \({kind}\))$")
+                self.assertRegex(reason, rf"^(the inputs could not be collected or written|github\.(pulls|issues) was not "
+                                         rf"collected: no usable answer from GitHub) \({kind}\)$")
             else:
                 self.assertEqual(reason, says or kind)
         self.spread(check, cases)
