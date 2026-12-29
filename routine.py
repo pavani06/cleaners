@@ -73,6 +73,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -238,7 +239,7 @@ def _load(folder, create=False):
         with _file(folder, "routine.db", "rb") as file:
             data = file.read()
     except FileNotFoundError:
-        if not create:
+        if not create or not _absent(folder, "routine.db"):  # a state made anew would take the place of one that is there
             raise Refused(NO_STATE) from None
         data = b""
     db = sqlite3.connect(":memory:", isolation_level=None)
@@ -457,11 +458,19 @@ def _refusal(target, cleaner, schedule):
     return ""
 
 
-def enroll(state, repo, cleaner, schedule, clock):
+def _pinned(db, id, clocked):
+    """Make this id one of the clock's, or give it another pin. clocked is as enroll takes it."""
+    if clocked:
+        db.execute("INSERT INTO clocks (pair, target, pin) VALUES (?, ?, ?)"
+                   " ON CONFLICT (pair) DO UPDATE SET pin = excluded.pin WHERE pin != excluded.pin", (id, *clocked))
+    return id
+
+
+def enroll(state, repo, cleaner, schedule, clock, clocked=None):
     """Let this cleaner run in this target at this exact schedule, from now on. Returns the enrollment's id.
 
     A target and schedule that an active id already has change nothing. A new schedule replaces the old one and keeps its
-    history.
+    history. clocked is (owner/repo, the approved hash of its rules file) for a pair of the clock, saved with the rest.
     """
     _parse(schedule)
     # The text of each path, taken once: a path object may answer something else the next time.
@@ -502,7 +511,7 @@ def enroll(state, repo, cleaner, schedule, clock):
                 id = secrets.token_hex(16)
                 db.execute("INSERT INTO pairs (id, repo, folder, cleaner, schedule, enrolled) VALUES (?, ?, ?, ?, ?, ?)",
                            (id, repo, identity, cleaner, schedule, now.isoformat()))
-                return id
+                return _pinned(db, id, clocked)
             pair = near[0]  # when it has both, no other active id has either
             if (pair["repo"], pair["folder"]) != (repo, identity):
                 ids = ", ".join(pair["id"] for pair in near)
@@ -515,7 +524,7 @@ def enroll(state, repo, cleaner, schedule, clock):
                     old.remove(minute)
                 _mark_missed(db, pair, old)
                 db.execute("UPDATE pairs SET schedule = ?, enrolled = ? WHERE id = ?", (schedule, enrolled, pair["id"]))
-            return pair["id"]
+            return _pinned(db, pair["id"], clocked)
 
 
 def _set_paused(state, id, paused):
@@ -724,6 +733,7 @@ NOT_APPROVED = "this program is not at the revision that its folder names"
 NOT_OURS = "the copy of the target is not as the clock left it"
 STALE = "the copy of the target could not be brought up to date"
 UNPINNED = "the rules file is not the approved one"
+BUSY = "another run of this pair is going on"
 NO_REPORT = "no saved report for this slot; look at the destination before you acknowledge it"
 REASONS = {"noop": "nothing to report", "local_only": "the findings are in the local notes",
            "created": "the destination confirms the report", "reused": "the destination already had this report",
@@ -737,7 +747,11 @@ USAGE = """usage, with the time of this machine in UTC:
     python3 routine.py value <state> <id> <repo> <records.json>
     python3 routine.py pause|resume|retire <state> <id>
     python3 routine.py resolve <state> <id> <slot> failed|blocked <evidence>
-    python3 routine.py clock run <home> <id>
+    python3 routine.py clock engine <home> <source> <revision>
+    python3 routine.py clock token <home>     with the token on standard input
+    python3 routine.py clock add <home> <units> <owner/repo> <cleaner> <schedule> <rules hash>
+    python3 routine.py clock run|settle <home> <id>
+    python3 routine.py clock remove <home> <units> <id>
     python3 routine.py proof [--daily] <home> <first-day> <revision> <id>..."""
 
 
@@ -745,9 +759,9 @@ def _utc():
     return datetime.now(timezone.utc)
 
 
-def _save(folder, name, data):
-    """Replace one private record. A death leaves the old file or the new one, whole."""
-    text = json.dumps(data).encode()
+def _save(folder, name, data, write=json.dumps):
+    """Replace one private record. A death leaves the old file or the new one, whole. write makes its text of data."""
+    text = write(data).encode()
     with contextlib.suppress(FileNotFoundError):  # a leftover, which may be another name of somebody's file
         os.unlink(f"{name}.new", dir_fd=folder)
     with _file(folder, f"{name}.new", "xb") as file:
@@ -774,6 +788,11 @@ def _absent(folder, name):
     except FileNotFoundError:
         return True
     return False
+
+
+def _gone(path):
+    """True when two looks found nothing with this name."""
+    return _absent(None, path) and _absent(None, path)
 
 
 def _attempts(folder, id, pairs=None):
@@ -1067,7 +1086,6 @@ def _refresh(copy, target, token, lock):
     refs/cleaners/tip is where the last whole refresh left the copy, and refs/cleaners/next what the last fetch got. Any
     error means that the copy may be behind.
     """
-    import cleaner
     for left in list(Path(copy, ".git").rglob("*.lock")):  # by a killed git; the pair's lock says that none is running
         left.unlink()
     refs = dict(line.split() for line in _copy_git(
@@ -1075,6 +1093,12 @@ def _refresh(copy, target, token, lock):
     tip = refs.get("refs/cleaners/tip")
     if not tip or _copy_git(copy, lock, "rev-parse", "HEAD").strip() not in (tip, refs.get("refs/cleaners/next")):
         return NOT_OURS
+    _fetch(copy, target, token, lock)
+
+
+def _fetch(copy, target, token, lock):
+    """Put the copy at the tip of the default branch of target, whatever it was at. Any error means that it may not be there."""
+    import cleaner
     env = {"GIT_ALLOW_PROTOCOL": HOST.partition(":")[0]}
     if token:  # in the environment, because everybody can read a command line, and for this host alone
         login = base64.b64encode(f"x-access-token:{token}".encode()).decode()
@@ -1101,6 +1125,27 @@ def _token(home):
     return text if re.fullmatch(r"[!-~]+", text) else ""
 
 
+def _credential(home):
+    """The home's token, put in the environment in place of every token there. Empty when there is none."""
+    token = _token(home)
+    for name in ("GH_TOKEN", "GITHUB_TOKEN"):
+        os.environ.pop(name, None)
+    if token:
+        os.environ["GH_TOKEN"] = token  # where cleaner.open_issue looks
+    return token
+
+
+@contextlib.contextmanager
+def _alone(file, words=BUSY):
+    """Hold this lock file, made when missing, or raise Refused at once. The file stays. Yields what git gets of it."""
+    with _opened(file, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused(words) from None
+        yield lock
+
+
 def clock_run(home, id, clock, destination=None):
     """One run of the clock: bring the copy of this id's target up to date, then run its cleaner if its slot is due.
 
@@ -1116,16 +1161,8 @@ def clock_run(home, id, clock, destination=None):
         pair, clocked = _enrolled(db, id), _clocked(db, id)
     if not clocked:
         raise Refused(f"{id} does not belong to the clock")
-    with _opened(Path(pair["repo"]).parent / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW) as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Refused("another run of this pair is going on") from None
-        token = _token(home)
-        for name in ("GH_TOKEN", "GITHUB_TOKEN"):
-            os.environ.pop(name, None)
-        if token:
-            os.environ["GH_TOKEN"] = token  # where cleaner.open_issue looks
+    with _alone(Path(pair["repo"]).parent / "lock") as lock:
+        token = _credential(home)
         if cleaner.version() != revision:
             stop = "blocked", NOT_APPROVED
         else:
@@ -1135,6 +1172,185 @@ def clock_run(home, id, clock, destination=None):
             except Exception:
                 stop = "failed", STALE
         return scheduled(state, id, clock, revision, clocked["pin"], stop, destination)
+
+
+# The host's commands. Each holds one lock from before its first look to its end, and git gets it too. What is half made or
+# half removed has a name that nothing reads, `part` for a folder and `*.new` for a file, until one rename.
+
+HOME_BUSY = "another command is changing this home"
+
+
+def _clear(folder):
+    """Remove a folder of ours, or what an earlier command left of it."""
+    if not _gone(folder):
+        shutil.rmtree(folder)
+
+
+def clock_engine(home, source, revision):
+    """Put this program at the commit revision of source, a repository on this machine, in <home>/engine/<revision>/. Makes the
+    home when it is missing, and changes nothing when the folder is there."""
+    engine, source = Path(home, "engine"), Path(source).absolute()
+    os.makedirs(home, 0o700, exist_ok=True)
+    with _alone(Path(home, "lock"), HOME_BUSY) as lock:
+        os.makedirs(engine, exist_ok=True)
+        if not _gone(engine / revision):
+            return
+        _copy_git(source, lock, "cat-file", "-e", f"{revision}^{{commit}}")  # before anything is made
+        part = engine / "part"
+        _clear(part)
+        # A local clone has every commit of the source, also one that only a remote branch there leads to.
+        _copy_git(engine, lock, "clone", "--quiet", "--no-hardlinks", "--no-checkout", source, "part",
+                  env={"GIT_ALLOW_PROTOCOL": "file"})
+        _copy_git(part, lock, "checkout", "--quiet", "--detach", revision)
+        os.mkdir(part / "runs")
+        (part / "runs/ledger.jsonl").touch()  # so that no two first runs make it at once
+        os.rename(part, engine / revision)
+
+
+def clock_token(home, text):
+    """Store the report's token, with or without a line end after it. Refused, with the old one kept, when it is malformed."""
+    token = text.strip()
+    if not re.fullmatch(r"[!-~]+", token):
+        raise Refused("give the token alone, in one line, on standard input")
+    with _alone(Path(home, "lock"), HOME_BUSY), _opened(home, os.O_RDONLY | os.O_DIRECTORY) as folder:
+        _save(folder, "token", token, str)
+
+
+def _clock_pairs(state):
+    """The clock's pairs in this state, retired ones too, each with the columns of pairs and clocks."""
+    with _state(state) as folder:
+        if _absent(folder, "routine.db") and _absent(folder, "routine.db"):  # a cut install leaves none
+            return []
+        with contextlib.closing(_load(folder)) as db:
+            return db.execute("SELECT * FROM pairs JOIN clocks ON pair = id").fetchall()
+
+
+def _units(home, revision, id, schedule):
+    """{kind: text} of the two units that start `clock run` for this id, in the order they are written."""
+    def quoted(text):
+        return '"' + f"{text}".replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+    minute, hour, weekdays = _parse(schedule)
+    path = f"PATH={os.path.dirname(shutil.which('git'))}:{os.defpath}"
+    program = home / "engine" / revision / "routine.py"
+    # The colon keeps systemd from reading a $ in a path as a variable.
+    return {"service": f"""[Unit]
+Description=Cleaners, one run of {id}
+
+[Service]
+Type=oneshot
+ExecStart=:{quoted(sys.executable)} {quoted(program)} clock run {quoted(home)} {id}
+TimeoutStartSec=30min
+UMask=0077
+Environment={quoted(path)}
+""", "timer": f"""[Unit]
+Description=Cleaners, the minute of {id}
+
+[Timer]
+OnCalendar={"Mon..Fri " if weekdays else ""}*-*-* {hour:02}:{minute:02}:00 UTC
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+"""}
+
+
+def clock_add(home, units, target, name, schedule, pin, clock):
+    """Install one pair: this cleaner in target, an owner/repo, from this very program, <home>/engine/<revision>/. Returns its id.
+
+    pin is the approved hash of the target's rules file. Another one than the tip's is refused, and the refusal says what the
+    tip has. units is the folder of the person's systemd units; nothing here turns them on. Given again, it finishes an
+    install that was cut, or changes the pin of the same id. Another schedule needs `clock remove` first.
+    """
+    import cleaner
+    _parse(schedule)
+    if not validate.ID.fullmatch(name) or not re.fullmatch(cleaner.SLUG, target):
+        raise Refused("name the target as owner/repo, and the cleaner by its id")
+    home, revision = Path(home).resolve(), cleaner.version()
+    if cleaner.ROOT != home / "engine" / revision:
+        raise Refused(NOT_APPROVED)
+    # Small letters, so that two spellings of a repository are one pair.
+    states, place = home / "state", home / "pairs" / name / target.lower()
+    copy, part = place / revision, place / "part"
+    os.makedirs(place, exist_ok=True)
+    with _alone(place / "lock") as lock:
+        os.makedirs(states, exist_ok=True)
+        for other in sorted(os.listdir(states)):
+            for pair in _clock_pairs(states / other):
+                if pair["retired"] or (pair["cleaner"], pair["target"].lower()) != (name, target.lower()):
+                    continue
+                if other != revision:
+                    raise Refused("another revision has this pair; give `clock remove` there first")
+                if pair["schedule"] != schedule:
+                    raise Refused("this pair has another schedule; give `clock remove` first")
+        cleaner.CAGED = True
+        if any(found != expected for _, expected, found in cleaner.run_cases(name)):
+            raise Refused(f"the planted cases of {name} do not pass in a cage on this machine")
+        token = _token(home)
+        try:
+            if _gone(copy):
+                _clear(part)
+                _copy_git(place, lock, "init", "--quiet", "part")
+                _copy_git(part, lock, "remote", "add", "origin", f"https://github.com/{target}.git")
+                _fetch(part, target, token, lock)
+                os.rename(part, copy)
+            elif refusal := _refresh(copy, target, token, lock):
+                raise Refused(refusal)
+        except (cleaner.Refused, subprocess.TimeoutExpired):
+            raise Refused(STALE) from None
+        commit = _copy_git(copy, lock, "rev-parse", "HEAD").strip()
+        try:
+            found = hashlib.sha256(os.fsencode(_copy_git(copy, lock, "cat-file", "blob", f"HEAD:{cleaner.RULES}"))).hexdigest()
+        except cleaner.Refused:
+            raise Refused(f"the target has no {cleaner.RULES} at commit {commit}") from None
+        if found != pin:
+            raise Refused(f"{UNPINNED}: at commit {commit} its hash is {found}")
+        try:
+            id = enroll(states / revision, copy, name, schedule, clock, (target, pin))
+        except Refused as error:  # it names the folders, and nothing that the clock prints has a path
+            raise Refused(f"{error}".replace(str(copy), target).replace(str(home), "<home>")) from None
+        os.makedirs(units, exist_ok=True)
+        with _opened(units, os.O_RDONLY | os.O_DIRECTORY) as folder:
+            for kind, text in _units(home, revision, id, schedule).items():
+                _save(folder, f"cleaners-{id}.{kind}", text, str)
+        return id
+
+
+def clock_settle(home, id, clock):
+    """reconcile for the held slot of this id, with the home's token."""
+    import cleaner
+    _credential(Path(home))
+    return reconcile(Path(home, "state", cleaner.ROOT.name), id, clock)
+
+
+def clock_remove(home, units, id, clock):
+    """Retire this id, then remove its units and its copy of the target. Refused as retire is, and while a run goes on.
+
+    Given again, also for a retired id, it finishes a removal that was cut. The history stays, and so does a copy that
+    another active id has.
+    """
+    import cleaner
+    state = Path(home, "state", cleaner.ROOT.name)
+
+    def pairs():
+        return {pair["id"]: pair for pair in _clock_pairs(state)}
+    if id not in (found := pairs()):
+        raise Refused(f"{id!r} does not belong to the clock")
+    copy = Path(found[id]["repo"])
+    with _alone(copy.parent / "lock"):
+        if not pairs()[id]["retired"]:
+            retire(state, id, clock)
+        for kind in ("timer", "service"):
+            for unit in (Path(units, f"cleaners-{id}.{kind}.new"), Path(units, f"cleaners-{id}.{kind}")):
+                if not _gone(unit):
+                    os.unlink(unit)
+        if any(pair["repo"] == str(copy) and not pair["retired"] for pair in pairs().values()):
+            return
+        part = copy.with_name("part")
+        _clear(part)
+        if not _gone(copy):
+            os.rename(copy, part)
+            _clear(part)
 
 
 def _shown(folder, id, clock):
@@ -1369,6 +1585,18 @@ def main(argv):
                 done = (clock_run if argv[1] == "clock" else tick)(state, id, _utc)
                 print(f"{done['slot']} {done['state']}: {done['reason']}" if done else "nothing was due")
                 return 1 if done and done["state"] in ("blocked", "failed", "uncertain", "missed") else 0
+            case ["clock", "engine", home, source, revision] if validate.COMMIT.fullmatch(revision):
+                clock_engine(home, source, revision)
+            case ["clock", "token", home]:
+                clock_token(home, sys.stdin.read())
+            case ["clock", "add", home, units, target, name, schedule, pin]:
+                print(clock_add(home, units, target, name, schedule, pin, _utc))
+            case ["clock", "settle", home, id]:
+                done = clock_settle(home, id, _utc)
+                print(f"{done['slot']} {done['state']}: {done['reason']}")
+                return 0 if done["state"] == "created" else 1
+            case ["clock", "remove", home, units, id]:
+                clock_remove(home, units, id, _utc)
             case ["status", state]:
                 print(json.dumps(status(state, _utc), indent=2))
             case ["value", state, id, repo, records]:

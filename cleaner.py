@@ -46,6 +46,7 @@ TIMEOUT = 300  # seconds one detector may take
 API_TIMEOUT = 30  # seconds GitHub may stay silent
 ISSUE_LIMIT = 65536  # local cap on characters in one report
 RULES = ".cleaners.toml"
+SLUG = r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}"  # owner/repo on github.com
 INPUTS = validate.INPUTS  # what a card's `inputs` may name
 INPUT_FOLDER = ".cleaners-input"  # where a detector finds them; no target may track the name
 
@@ -449,7 +450,7 @@ def check_issue_label(issue, label, url):
 def open_issue(name, target, found, commit, rule, transport=None):
     """(URL, True when new) of the one open issue in target that holds found. Raises Refused when there is none."""
     send = transport or github
-    slug = re.fullmatch(r"github\.com/([A-Za-z0-9][A-Za-z0-9_-]{0,38}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100})", target)
+    slug = re.fullmatch(rf"github\.com/({SLUG})", target)
     if not slug:
         raise Refused("the repo's origin is not a github.com repository, so nothing was sent")
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
