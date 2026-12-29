@@ -3,6 +3,13 @@
 A lab tool on synthetic data. A first run without a failure names the calls; then each trial runs the stretch in a process of
 its own and makes one call fail. Another new process, which knows only the disk and the destination, says what is left.
 Other test files import this module and use Stage and sweep, never its test classes.
+
+A trial is recorded whole: a look before the failure and one after each step. One judge, differs, compares each with the
+look just before it, and its text lists what it does not compare.
+
+Not promised: the sweep shows that this engine's trials end as the case table says and that each listed guard is caught when
+removed; it does not promise to notice any other fault planted in the engine when every compared value still ends as the
+table says.
 """
 import contextlib
 import http.client
@@ -257,29 +264,25 @@ SHAPES = {"contradictory": lambda made: made | {"node_id": f"I_Abc{made['number'
           "lost": lambda made: None}
 FOUR = ("contradictory", "partial", "agreeing", "non-object")
 PERSON = "a person looked"  # the evidence of a resolution that no read stands behind
-HOLDS, NONE_SAVED, NOT_KEPT = "holds nothing", "no saved report", "could not be kept"
-REFUSALS = (HOLDS, NONE_SAVED, NOT_KEPT, "another destination", "still running", "settles nothing", "needs evidence",
-            "can only be acknowledged", "sent nothing")
+ID, VERSION = "<id>", "<version>"  # what a trial holds for the two values that each lab has of its own
 
 
 def good(shape):
     return shape not in ("contradictory", "partial")
 
 
-def refusal(error):
-    return next((words for words in REFUSALS if words in str(error)), type(error).__name__)
-
-
 class Connection:
-    """http.client's connection to the destination of the lab. It logs each list of issues that was read whole: whether that
-    was after the send began, and whether it held exactly one issue that is the report."""
+    """http.client's connection to the destination of the lab. It logs each request: [method, path with its query, body,
+    whether the report was on disk, what it showed]. The last is None but for a list of issues that was read whole: then it
+    says whether the list held exactly one issue that is the report."""
 
     def __init__(self, lab):
         self.lab, self.hub = lab, lab.hub
 
     def request(self, method, path, body, headers):
-        self.method, self.path = method, path
-        answer = self.hub(method, path, headers["Authorization"].removeprefix("Bearer "), json.loads(body) if body else None)
+        self.method, self.path, payload = method, path, json.loads(body) if body else None
+        self.hub.change(log=self.hub.read()["log"] + [[method, path, payload, self.lab.saved(), None]])
+        answer = self.hub(method, path, headers["Authorization"].removeprefix("Bearer "), payload)
         self.answer = (SHAPES[self.lab.shape](answer) if method == "POST"
                        else self.lab.twist(path.removeprefix(f"/repos/{SLUG}"), answer))
 
@@ -293,8 +296,9 @@ class Connection:
         if self.method == "GET" and "/issues?" in self.path:
             exact = [issue for issue in self.answer if isinstance(issue, dict) and "pull_request" not in issue
                      and issue["title"] == pilot.TITLE and (issue["body"] or "").replace("\r\n", "\n").strip() == BODY]
+            *earlier, last = self.hub.read()["log"]
             alone = len(exact) == 1 and {"name": LABEL} in exact[0]["labels"]
-            self.hub.change(lists=self.lab.lists() + [[self.lab.saved() or self.lab.sent(), alone]])
+            self.hub.change(log=[*earlier, [*last[:4], alone]])
         return json.dumps(self.answer).encode()
 
     def close(self):
@@ -318,11 +322,11 @@ class Lab(pilot.Base):
             self.patch(mock.patch.object(cleaner, "detect", lambda *_: list(self.found)))
         self.id = self.enroll()
         if not first:
-            self.must(self.run(lambda: self.tick(1)), ("returned", "noop"))
+            self.must(self.run(lambda: self.tick(1))[1]["state"], "noop")
         self.found = [pilot.FINDING]
         self.commit(self.repo, {"README.md": pilot.BROKEN, ".cleaners.toml": self.rules(more=MORE)})
         self.hub.add(SLUG, pilot.TITLE, "other findings", [LABEL])
-        self.hub.change(requests=[], lists=[])
+        self.hub.change(log=[])
         self.keep()
 
     def close(self):
@@ -340,7 +344,7 @@ class Lab(pilot.Base):
         self.kept = {folder: {file.name: file.read_bytes() for file in folder.iterdir()} if folder.exists() else None
                      for folder in (self.state, self.tool / "runs")}
         self.kept_hub = self.hub.file.read_bytes()
-        self.past, self.reads = self.attempts(self.id), len(self.lists())
+        self.before = self.look()
 
     def restore(self):
         for folder, files in self.kept.items():
@@ -351,13 +355,38 @@ class Lab(pilot.Base):
                     (folder / name).write_bytes(data)
         self.hub.file.write_bytes(self.kept_hub)
 
-    def row(self, day=2):
-        """The slot as stored: (state, hold, transmission, resolution, evidence), or None. No process is inside it."""
+    def look(self):
+        """All that a trial can leave, and no row chooses from it: every column of every slot, the record of the attempts,
+        the saved report, and every request with its body. Read from the files, as plain data."""
+        def saved(name):
+            with contextlib.suppress(FileNotFoundError):
+                return json.loads((self.state / f"{self.id}.{name}").read_bytes())
         with contextlib.closing(sqlite3.connect(":memory:")) as db:
             db.deserialize((self.state / "routine.db").read_bytes())
-            row = db.execute("SELECT state, hold, transmission, resolution, evidence FROM slots WHERE slot = ?",
-                             (pilot.slot(day),)).fetchone()
-        return row and ({"started": "interrupted"}.get(row[0], row[0]), bool(row[1]), *row[2:])
+            db.row_factory = sqlite3.Row
+            slots = {row["slot"] if row["pair"] == self.id else f"{row['pair']} {row['slot']}": dict(row)
+                     for row in db.execute("SELECT * FROM slots")}
+        return self.plain({"slots": slots, "attempts": saved("attempts"), "report": saved("report"),
+                           "requests": self.hub.read()["log"]})
+
+    def plain(self, data):
+        return json.loads(json.dumps(data).replace(self.id, ID).replace(self.version, VERSION))
+
+    def trial(self, *steps, done=None):
+        """[[step, how it ended, look], ...]: a look before the steps, and one after each, which runs in a new process.
+        A step is (name, act, fault, ...). One that hung is the last. done holds the steps that were taken already."""
+        done = done or [["before", None, self.look()]]
+        for name, act, *faults in steps:
+            done.append([name, self.plain(self.run(act, *faults)), self.look()])
+            if done[-1][1] == ["hung"]:
+                break
+        return done
+
+    def twice(self, where="lab"):
+        """The two steps after most stretches."""
+        return [("reconcile", lambda: self.reconcile(where))] * 2
+
+    # When a failure comes, and what else can happen at a call
 
     def report(self):
         """The saved report of the attempt that is tried, or {}."""
@@ -365,22 +394,6 @@ class Lab(pilot.Base):
             saved = json.loads((self.state / f"{self.id}.report").read_bytes())
             return saved if saved["slot"] == pilot.slot(2) else {}
         return {}
-
-    def lists(self):
-        return self.hub.read()["lists"]
-
-    def records(self):
-        """What is wrong with the record of the attempts: an earlier one that is not as it was, and how the version and the
-        evidence of this one differ from a run without a failure."""
-        rows = self.attempts(self.id)
-        wrong = [f"changed the attempt of {slot}" for slot in self.past if rows.get(slot) != self.past[slot]]
-        if pilot.slot(2) not in rows:
-            return wrong + (["sent with no record of the attempt"] if self.sent() else [])
-        usual, this = {"version": self.version, "evidence": True}, rows[pilot.slot(2)]
-        differs = {field: this[field] for field in usual if this[field] != usual[field]}
-        return wrong + ([differs] if differs else [])
-
-    # When a failure comes, and what else can happen at a call
 
     def saved(self):
         return bool(self.report())
@@ -401,24 +414,17 @@ class Lab(pilot.Base):
     # The calls of a person or a clock, by the day of the slot
 
     def tick(self, day=2):
-        done = routine.tick(self.state, self.id, pilot.at(day), ("lab", cleaner.github))
-        return done and done["state"]
+        return routine.tick(self.state, self.id, pilot.at(day), ("lab", cleaner.github))
 
     def reconcile(self, where="lab"):
-        try:
-            return routine.reconcile(self.state, self.id, pilot.at(2, "18:05"), (where, cleaner.github))["state"]
-        except routine.Refused as error:
-            return refusal(error)
+        return routine.reconcile(self.state, self.id, pilot.at(2, "18:05"), (where, cleaner.github))
 
     def resolve(self, disposition, evidence=PERSON):
-        try:
-            return routine.resolve(self.state, self.id, pilot.slot(2), disposition, evidence) or "resolved"
-        except routine.Refused as error:
-            return refusal(error)
+        return routine.resolve(self.state, self.id, pilot.slot(2), disposition, evidence)
 
     def due(self, answer):
         """The attempt with a callback that gives this answer."""
-        return routine.run_due(self.state, self.id, pilot.at(2), lambda *_: answer)["state"]
+        return routine.run_due(self.state, self.id, pilot.at(2), lambda *_: answer)
 
     # Processes
 
@@ -458,35 +464,7 @@ class Lab(pilot.Base):
             yield ended
         finally:
             go.touch()
-            ended.append(told(land(pid, out)))
-
-    def twice(self, where="lab"):
-        """What reconcile says in a new process, two times."""
-        end = apart(lambda: [self.reconcile(where), self.reconcile(where)], self.out)
-        return end[1] if end[0] == "returned" else [end[0]] * 2
-
-    def judge(self, where="lab"):
-        """What every trial must show after its stretch: [writes, reconcile, reconcile again], and then, only when there is
-        any, what no row of the table allows."""
-        stored, during = self.row(), self.lists()[self.reads:]
-        after, now = self.twice(where), self.row()
-        later, wrong = self.lists()[self.reads + len(during):], self.records()
-        # The stretch and the new processes answer for their own reads. What a person resolved needs none.
-        read = stored[0] == "created" or stored[3] == "created" and stored[4] != PERSON
-        for created, lists in ((read, during), ("created" in after, later)):
-            if created and [True, True] not in lists:
-                wrong.append("created without a read")
-        if now != ((stored[0], False, stored[2], "created", now[4]) if "created" in after else stored):
-            wrong.append(f"reconcile stored {now}")
-        return [self.hub.count("POST"), *after, *wrong]
-
-    def end(self, ended):
-        """[what the caller got, slot, held, and what judge says] after a tick."""
-        return [ended, *self.row()[:2], *self.judge()]
-
-
-def told(end):
-    return end[1] if end[0] == "returned" else end[0]
+            ended.append(self.plain(land(pid, out)))
 
 
 # The stretches
@@ -513,10 +491,19 @@ class Stretch(Stage):
         while frame := frame.f_back:
             if frame.f_code.co_filename in files:
                 within.append(frame.f_code.co_name)
-        row = self.lab.row()
+        look = self.lab.look()
+        row = look["slots"].get(TWO, stored("started", hold=0))
         return {"within": within, "saved": self.lab.saved(), "claimed": self.lab.claimed(), "sent": self.lab.sent(),
-                "answered": bool(row) and row[0] != "interrupted", "held": bool(row) and row[1],
-                "next": bool(self.lab.row(3))}
+                "begun": TWO in (look["attempts"] or {}), "answered": row["state"] != "started", "held": bool(row["hold"]),
+                "next": THREE in look["slots"]}
+
+    def later(self):
+        """The steps after the stretch."""
+        return self.lab.twice()
+
+    def facts(self, end):
+        return self.lab.trial(*self.later(), done=[["before", None, self.lab.before],
+                                                   ["swept", self.lab.plain(end), self.lab.look()]])
 
 
 class Tick(Stretch):
@@ -527,9 +514,6 @@ class Tick(Stretch):
 
     def act(self):
         return self.lab.tick()
-
-    def facts(self, end):
-        return self.lab.end(told(end))
 
 
 class Checks(Tick):
@@ -553,10 +537,6 @@ class Read(Stretch):
     def act(self):
         return self.lab.reconcile()
 
-    def facts(self, end):
-        _, held, _, resolution, _ = self.lab.row()
-        return [told(end), held, resolution, *self.lab.judge()]
-
 
 class Resolution(Stretch):
     """resolve, in a new process."""
@@ -568,30 +548,21 @@ class Resolution(Stretch):
     def act(self):
         return self.lab.resolve(self.disposition)
 
-    def facts(self, end):
-        return [told(end), self.lab.row(), *self.lab.judge()]
-
 
 class Next(Stretch):
     """tick at the next slot, while the slot before it is held."""
 
-    def __init__(self, **more):
-        super().__init__(**more)
-        self.requests = self.lab.hub.count()
-
     def act(self):
         return self.lab.tick(3)
 
-    def facts(self, end):
-        new = self.lab.row(3)
-        again = None if new else told(apart(lambda: self.lab.tick(3), self.out))
-        return [told(end), self.lab.row(), new and new[:2], again, self.lab.hub.count() - self.requests, *self.lab.records()]
+    def later(self):
+        return [("tick again", self.act)]
 
 
 def killed_at(function, called, when):
     def left(lab):
         lab.must(lab.run(lab.tick, (KILL, function, called, getattr(lab, when))), ("killed",))
-        lab.must(lab.row()[:2], ("interrupted", True))
+        lab.must(lab.look()["slots"][TWO], stored("started"))
     return left
 
 
@@ -602,20 +573,190 @@ after_the_claims = killed_at("routine._attempt", "suppress", "claimed")
 
 
 def ended(state):
-    return lambda lab: lab.must(lab.run(lab.tick), ("returned", state))
+    return lambda lab: lab.must(lab.run(lab.tick)[1]["state"], state)
 
 
-# The table of the loops
+# The judge. The table gives whole ends: for each step how it ended, and all that differs from the look just before it.
+
+def step(told, writes=0, requests=(), cut=False, **changes):
+    """One step of an end. requests are the usual ones, and changes is what differs from the look before it."""
+    return {"told": told, "writes": writes, "requests": requests, "cut": cut, "changes": changes}
 
 
-def said(shape):
+def differs(trial, end):
+    """None when each step of the trial is as this end says, else the first difference: [step, what, got, wanted]. It is the
+    only judge, and compares canonical JSON text, in which 1 is not true.
+
+    Not compared:
+    - the type and text of an exception, where the table says raised and gives no words: it is the injected error, or what
+      the engine makes of it;
+    - how many of its usual requests a step made when a failure or a refused check cut it short, because that is where it
+      ended. One that is not usual, or out of its order, is refused, and the writes are counted;
+    - what a list of issues showed, but for the one that a created needs: the lab answers that, not the engine.
+    """
+    def text(data):
+        return json.dumps(data, sort_keys=True)
+
+    (_, _, before), *steps = trial
+    for (name, told, look), want in zip(steps, end):
+        changes, count = want["changes"], len(before["requests"])
+        new = look["requests"][count:]
+        made = [one[:4] for one in new]
+        usual = [one for one in want["requests"] if want["writes"] or one[0] != "POST"]
+        left = iter([text(one) for one in usual])
+        if want["cut"] and all(text(one) in left for one in made):  # each one is there, after the one before it
+            usual = made
+        wanted = before | changes | {field: (before[field] or {}) | changes[field] for field in ("slots", "attempts")
+                                     if field in changes} | {"requests": before["requests"] + new}
+        for what, got, right in (("told", told[:1] if want["told"] == ["raised"] else told, want["told"]),
+                                 ("writes", sum(one[0] != "GET" for one in made), want["writes"]),
+                                 ("requests", made, usual), *((field, look[field], wanted[field]) for field in wanted)):
+            if text(got) != text(right):
+                return [name, what, got, right]
+        # A created that no person said needs its own read in this step, after the send: one list, with exactly that issue.
+        if any(row["state"] == "created" or row["resolution"] == "created" and row["evidence"] != PERSON
+               for row in changes.get("slots", {}).values()) and not any(
+                   one[0] == "GET" and one[3] is True and one[4] is True for one in new):
+            return [name, "a created without its read", new, None]
+        before = look
+    return None if len(steps) == len(end) else ["all", "steps", len(steps), len(end)]
+
+
+# The words of the table, as whole ends
+
+ONE, TWO, THREE = (pilot.slot(day) for day in (1, 2, 3))
+SAID = {"created": "the destination confirms the report", "reused": "the destination already had this report",
+        "blocked": "the report was refused before anything was sent",
+        "failed": "the check or the delivery failed and nothing was sent",
+        "uncertain": "the report may exist; the slot is held until that is known"}
+NOT_ALLOWED, OUTSIDE = "the rules do not allow this cleaner now", "the notes of this tool could land in an enrolled target"
+UNREADABLE, TAKEN = "the record of the attempts is unreadable", "the name of the next note is taken"
+SENT = {"created": "attempted", "uncertain": "attempted", "started": None, "missed": None}
+
+
+def stored(state, day=2, words=None, **more):
+    """The whole row of a slot. started, with no process inside, is what the table calls interrupted."""
+    words = words or SAID.get(state)
+    return {"pair": ID, "slot": pilot.slot(day), "state": state, "reason": f"simulated: {words}" if words else "",
+            "hold": int(state in ("started", "uncertain")), "transmission": SENT.get(state, "not_sent"), "resolution": None,
+            "evidence": None} | more
+
+
+def resolved(row, disposition, evidence=PERSON):
+    return row | {"state": row["state"].replace("started", "interrupted"), "hold": 0, "resolution": disposition,
+                  "evidence": evidence}
+
+
+def answer(row, **more):
+    return ["returned", {field: row[field] for field in ("slot", "state", "reason")} | {"simulated": True} | more]
+
+
+def refused(words):
+    return ["raised", "Refused", words]
+
+
+HOLDS, NONE_SAVED = refused(f"{ID} holds nothing"), refused(pilot.NO_REPORT)
+NOT_KEPT = refused("the reply to this report could not be kept, so only a person can settle the slot")
+RUNNING = refused(f"the attempt of {TWO} is still running")
+RAISED, KILLED, NOTHING = ["raised"], ["killed"], ["returned", None]
+UNKNOWN = ("uncertain", "uncertain")
+
+RECORD = {"repo": f"github.com/{SLUG}", "level": "report", "version": VERSION, "evidence": True, "simulated": True}
+UNPROVEN, LOCAL = RECORD | {"version": "unknown", "evidence": False}, RECORD | {"repo": "local/one", "evidence": False}
+API, PAYLOAD = f"/repos/{SLUG}", {"title": pilot.TITLE, "body": BODY, "labels": [LABEL]}
+INTENT = {"slot": TWO, "destination": "lab", "expected": PAYLOAD | {"path": f"{API}/issues"}}
+
+
+def lists(pages=1):
+    return [["GET", f"{API}/issues?state=open&per_page=100&page={page}", None, True] for page in range(1, pages + 1)]
+
+
+def before_a_send(pages=1, saved=False):
+    return [["GET", path, None, saved] for path in (f"{API}/commits?per_page=1", *(one[1] for one in lists(pages)), API,
+                                                    f"{API}/labels/{LABEL}")]
+
+
+POST = ["POST", f"{API}/issues", PAYLOAD, True]
+
+
+def claims(shape, number=2):
+    """The saved report with what the reply said. None for a reply whose names could not be read."""
+    names = {"id": 1000 + number, "node_id": f"I_abc{number}", "number": number,
+             "url": f"https://api.github.com{API}/issues/{number}", "repository_url": f"https://api.github.com{API}",
+             "html_url": f"https://github.com/{SLUG}/issues/{number}"}
+    reply = shape and SHAPES[shape](names)
+    return INTENT | {"transmission": "attempted", "claimed": shape and (
+        {name: reply[name] for name in names if name in reply} if isinstance(reply, dict) else {})}
+
+
+def reads(row, *outcomes, pages=1):
+    """The steps of reconcile, each in a new process. An outcome is created, uncertain or a refusal."""
+    steps = []
+    for outcome in outcomes:
+        if outcome in UNKNOWN + ("created",):
+            url = f"https://github.com/{SLUG}/issues/2" if outcome == "created" else None
+            row = resolved(row, "created", f"simulated: {url}") if url else row
+            steps.append(step(answer(stored(outcome), url=url), requests=lists(pages), slots={TWO: row}))
+        else:
+            steps.append(step(outcome))
+    return steps
+
+
+def ticked(state, *outcomes, told=None, words=None, record=RECORD, report=None, writes=0, cut=False, pages=1):
+    """tick, and then what reconcile gives."""
+    row = stored(state, words=words)
+    return [step(told or answer(row), writes, [*before_a_send(pages), POST, *lists()], cut, slots={TWO: row}, report=report,
+                 **({"attempts": {TWO: record}} if record else {})), *reads(row, *(outcomes or (HOLDS, HOLDS)))]
+
+
+def retold(end, told, **changes):
+    """The same end, but for what the caller got, and for these changes of its first step."""
+    first, *rest = end
+    return [first | {"told": told, "changes": first["changes"] | changes}, *rest]
+
+
+def said(shape, number=2, **more):
     """As the reply says."""
-    state, *rest = ("created", False, 1, HOLDS, HOLDS) if good(shape) else ("uncertain", True, 1, "uncertain", "uncertain")
-    return [state, state, *rest]
+    ends = ("created",) if good(shape) else ("uncertain", *UNKNOWN)
+    return ticked(*ends, writes=1, report=claims(shape, number), **more)
 
 
 def later(shape):
-    return ["created", HOLDS] if good(shape) else ["uncertain", "uncertain"]
+    return ("created", HOLDS) if good(shape) else UNKNOWN
+
+
+def first_of_all(end):
+    """The same end on the first attempt of an id, which also records that the slot before it was missed."""
+    return retold(end, end[0]["told"], slots={ONE: stored("missed", 1)} | end[0]["changes"]["slots"])
+
+
+def settled(disposition, row=None):
+    """A person resolves the slot, and then it holds nothing."""
+    return [step(NOTHING, slots={TWO: resolved(row or stored("started"), disposition)}), step(HOLDS), step(HOLDS)]
+
+
+def refusing(state, words=None, record=RECORD, **more):
+    """A check that says no: blocked or failed, free, 0 writes."""
+    return ticked(state, words=words, record=record, cut=True, **more)
+
+
+def interrupted(told, *outcomes, **more):
+    return ticked("started", *(outcomes or (NONE_SAVED, NONE_SAVED)), told=told, cut=True, **more)
+
+
+REUSED = ticked("reused")
+REUSED[0]["requests"] = before_a_send()[:2]
+
+
+def used_up(row, **more):
+    """tick at the slot after, which stores this row, and once more."""
+    return [step(answer(row), slots={THREE: row}, **more), step(NOTHING)]
+
+
+NEXT = used_up(stored("blocked", 3, "an earlier slot is unresolved"))  # with no request at all
+
+
+# The table of the loops
 
 
 def confirming(call, note):
@@ -651,14 +792,12 @@ def unversioned(call, note, how):
 
 
 def unnamed(call, note, how):
-    """The run goes on as one of a local folder, with no evidence, and is blocked because that has no place on GitHub."""
-    return "repo_name" in note["within"] and how is cleaner.Occupied
+    """The run goes on as one of a local folder, with no evidence, and is blocked because that has no place on GitHub. At the
+    two calls after the handler, it is blocked before it is on record, as at any other call."""
+    return "repo_name" in note["within"] and call[1] not in ("fullmatch", "lower") and how is cleaner.Occupied
 
 
-UNPROVEN, LOCAL = {"version": "unknown", "evidence": False}, {"evidence": False}
-
-
-def free(call, note, how, dead=False):
+def free(call, note, how):
     """True for an error that answers no check, or says what is so. The end is then the one without a failure."""
     function, called, _ = call
     if how == KILL:
@@ -666,8 +805,7 @@ def free(call, note, how, dead=False):
     return ((function, called) == ("routine._opened", "flock") and how in (OSError, FileNotFoundError)  # F1
             or (function, called) == ("cleaner.github", "close")  # F2
             or function in ("routine._write", "routine._save") and called == "unlink" and how is FileNotFoundError  # F3
-            or dead and "_live" in note["within"] and how is FileNotFoundError  # F4
-            or unversioned(call, note, how))
+            or "_live" in note["within"] and how is FileNotFoundError)  # F4: the attempt is dead in every loop
 
 
 # On the first attempt of all there is no record and no ledger, so a missing-file error at the look for one says what is so:
@@ -675,49 +813,71 @@ def free(call, note, how, dead=False):
 TRULY_ABSENT = {("routine._attempts", "stat"), ("routine._absent", "stat"), ("routine._notes", "_name"),
                 ("routine._name", "getpid"), ("routine._notes", "own_ledger"), ("cleaner.own_ledger", "open")}
 
-UNKNOWN = ["uncertain", "uncertain"]
-ERRORS = {"T1": lambda _: ["blocked", "blocked", False, 0, HOLDS, HOLDS],
-          "T4": lambda _: ["uncertain", "uncertain", True, 0, *UNKNOWN],
+ERRORS = {"T1": lambda _: refusing("blocked"),
+          "T4": lambda _: ticked("uncertain", *UNKNOWN, report=claims("lost")),
           "T6": lambda _: said("lost"),
-          "T8": lambda _: ["uncertain", "uncertain", True, 1, *UNKNOWN],
-          "T10": lambda _: ["uncertain", "uncertain", True, 1, NONE_SAVED, NONE_SAVED],
-          "T12c": lambda shape: ["raised", "interrupted", True, 1, *later(shape)],
+          "T8": lambda _: ticked("uncertain", *UNKNOWN, writes=1, report=claims(None)),
+          "T10": lambda _: ticked("uncertain", NONE_SAVED, NONE_SAVED, writes=1, cut=True),
+          "T12c": lambda shape: interrupted(RAISED, *later(shape), writes=1, report=claims(shape)),
           **dict.fromkeys(("T7", "T9", "T12b"), said),
-          **dict.fromkeys(("T10b", "T12a"), lambda shape: ["uncertain", "uncertain", True, 1, *later(shape)])}
+          **dict.fromkeys(("T10b", "T12a"), lambda shape: ticked("uncertain", *later(shape), writes=1, report=claims(shape),
+                                                                 cut=True))}
 
 
-def kills(call, note, shape):
+def kills(note, shape):
     """Rows T2, T3, T5, T11 and T13."""
     if note["claimed"]:
-        return [1, *later(shape)]
+        return interrupted(KILLED, *later(shape), writes=1, report=claims(shape))
     if note["sent"]:
-        return [1, "created", HOLDS]  # limit 1 when the reply named another issue
-    return [0, *(UNKNOWN if note["saved"] else (NONE_SAVED, NONE_SAVED))]
+        return interrupted(KILLED, "created", HOLDS, writes=1, report=INTENT)  # limit 1 when the reply named another issue
+    return interrupted(KILLED, *UNKNOWN, report=INTENT) if note["saved"] else interrupted(KILLED)
 
 
-def of_tick(call, note, how, shape):
-    """The ends the table allows for a failure in tick from the intent on."""
-    if moment(call, note) == "T14":
-        return [[what, *said(shape)[1:]] for what in (("killed",) if how == KILL else ("raised", said(shape)[0]))]
-    if how == KILL:
-        return [["killed", "interrupted", True, *kills(call, note, shape)]]
-    return [said(shape) if free(call, note, how) else ERRORS[moment(call, note)](shape)]
+def refusals(call, note, how):
+    """Every end of a failure in the checks before a send. The record of this attempt is there once it was saved."""
+    if how == KILL:  # Q3
+        return [interrupted(KILLED, record=RECORD if note["begun"] else None)]
+    if unnamed(call, note, how):
+        return [refusing("blocked", record=LOCAL)]
+    return [end for record in ([RECORD] if note["begun"] else [None, RECORD]) for end in (
+        refusing("failed", record=record), interrupted(RAISED, record=record),
+        *(refusing("blocked", words, record) for words in (None, NOT_ALLOWED, OUTSIDE, UNREADABLE, TAKEN)))]
+
+
+def stands(whole, how):
+    """What the caller may get once the end is stored."""
+    return [retold(whole, KILLED)] if how == KILL else [retold(whole, RAISED), whole]
 
 
 class Loops(unittest.TestCase):
     """One trial per call and failure. The names of the tests hold the rows of the frozen table."""
     maxDiff = None
 
-    def compare(self, trials, calls, allowed):
-        """allowed(call, note, how) lists the ends of the table."""
-        wrong = [(number, calls[number][0], getattr(how, "__name__", how), facts) for number, how, facts in trials
-                 if facts not in allowed(*calls[number], how)]
-        self.assertEqual(wrong[:20], [], f"{len(wrong)} of {len(trials)} trials ended otherwise")
+    def compare(self, make, whole, ends, absent=lambda *_: False):
+        """whole is the end without a failure, and so that of each free error, in every loop. ends(call, note, how) lists
+        those that the table allows for any other failure. Returns the calls."""
+        calls, found, trials = sweep(make)
+        self.assertIsNone(differs(found, whole))
+        wrong = []
+        for number, how, trial in trials:
+            call, note = calls[number]
+            if free(call, note, how) or absent(call, note, how):
+                allowed = [whole]
+            elif unversioned(call, note, how):
+                allowed = [retold(whole, whole[0]["told"], attempts={TWO: UNPROVEN})]
+            else:
+                allowed = ends(call, note, how)
+            if all(differs(trial, end) for end in allowed):
+                wrong.append((number, call, getattr(how, "__name__", how), [differs(trial, end) for end in allowed]))
+        self.assertEqual(wrong[:5], [], f"{len(wrong)} of {len(trials)} trials ended otherwise")
+        return calls
 
     def ticks(self, shape):
-        calls, whole, trials = sweep(lambda: Tick(shape))
-        self.assertEqual(whole, said(shape))
-        self.compare(trials, calls, lambda call, note, how: of_tick(call, note, how, shape))
+        def ends(call, note, how):
+            if moment(call, note) == "T14":
+                return stands(said(shape), how)
+            return [kills(note, shape) if how == KILL else ERRORS[moment(call, note)](shape)]
+        calls = self.compare(lambda: Tick(shape), said(shape), ends)
         self.assertEqual({moment(*call) for call in calls}, {*ERRORS, "T14"})
         self.assertEqual({(note["saved"], note["sent"], note["claimed"]) for _, note in calls},
                          {(False, False, False), (True, False, False), (True, True, False), (True, True, True)})
@@ -737,94 +897,62 @@ class Loops(unittest.TestCase):
     def test_t1_to_t14_non_object(self):
         self.ticks("non-object")
 
-    def reads(self, shape, left, writes, held):
+    def reads(self, shape, left, *held, state="started"):
         """R1 to R3. held is what the next two calls of reconcile give while the slot is held."""
-        calls, whole, trials = sweep(lambda: Read(shape, left))
-        resolved, after = held[0] == "created", [False, "created", writes, HOLDS, HOLDS]
-        self.assertEqual(whole, ["created", *after] if resolved else ["uncertain", True, None, writes, *held])
-        self.assertEqual(any(not note["held"] for _, note in calls), resolved)
+        row = stored(state)
+        whole = reads(row, *held, held[1])
 
-        def allowed(call, note, how):
+        def ends(call, note, how):
             if not note["held"]:  # after the put
-                return [[what, *after] for what in (("killed",) if how == KILL else ("raised", "created"))]
-            if how == KILL:
-                return [["killed", True, None, writes, *held]]
-            if free(call, note, how, dead=True):
-                return [whole]
-            # The lab shows a Refused of the routine, which is raised too, by its words or its name.
-            return [[what, True, None, writes, *held] for what in
-                    (("uncertain",) if confirming(call, note) else ("raised", NONE_SAVED, "Refused"))]
-        self.compare(trials, calls, allowed)
+                return stands(whole, how)
+            told = KILLED if how == KILL else answer(stored("uncertain"), url=None) if confirming(call, note) else RAISED
+            return [[step(told, requests=lists(), cut=True), *reads(row, *held)]]
+        calls = self.compare(lambda: Read(shape, left), whole, ends)
+        self.assertEqual(any(not note["held"] for _, note in calls), held[0] == "created")
 
     def test_r1_the_reply_was_lost_with_the_process(self):
         for shape in FOUR:
             with self.subTest(shape):
-                self.reads(shape, after_the_reply, 1, ["created", HOLDS])  # limit 1 when the reply named another issue
+                self.reads(shape, after_the_reply, "created", HOLDS)  # limit 1 when the reply named another issue
 
     def test_r2_nothing_was_sent(self):
-        self.reads("agreeing", before_the_send, 0, UNKNOWN)
+        self.reads("agreeing", before_the_send, *UNKNOWN)
 
     def test_r3_the_claims_were_saved(self):
         for shape in FOUR:
             with self.subTest(shape):
-                self.reads(shape, after_the_claims, 1, later(shape))
+                self.reads(shape, after_the_claims, *later(shape))
         for shape in ("contradictory", "partial"):
             with self.subTest(shape, left="a whole tick"):
-                self.reads(shape, ended("uncertain"), 1, later(shape))
+                self.reads(shape, ended("uncertain"), *later(shape), state="uncertain")
 
     def test_r5_a_person_resolves_it(self):
         for shape in FOUR:
             for disposition in ("created", "failed"):
                 with self.subTest(shape, disposition=disposition):
-                    calls, whole, trials = sweep(lambda: Resolution(disposition, shape=shape, left=after_the_claims))
-                    before = [("interrupted", True, None, None, None), 1, *later(shape)]
-                    after = [("interrupted", False, None, disposition, PERSON), 1, HOLDS, HOLDS]
-                    self.assertEqual(whole, ["resolved", *after])
-
-                    def allowed(call, note, how):
-                        if free(call, note, how, dead=True):
-                            return [whole]
-                        if how == KILL:
-                            return [["killed", *(before if note["held"] else after)]]
-                        # Who is told that it is resolved must find it so.
-                        return ([["raised", *before], ["Refused", *before]] if note["held"]
-                                else [["raised", *after], whole])
-                    self.compare(trials, calls, allowed)
+                    self.compare(
+                        lambda: Resolution(disposition, shape=shape, left=after_the_claims), whole := settled(disposition),
+                        lambda call, note, how: stands(whole, how) if not note["held"] else [
+                            [step(KILLED if how == KILL else RAISED), *reads(stored("started"), *later(shape))]])
 
     def test_r6_the_next_slot(self):
-        old, new = ("interrupted", True, None, None, None), ("blocked", False)
-        recorded, unrecorded = [old, new, None, 0], [old, None, "blocked", 0]
+        late = [step(KILLED), NEXT[0]]  # not recorded, and blocked at the next call
+
+        def ends(call, note, how):
+            return stands(NEXT, how) if note["next"] else [late] if how == KILL else [retold(late, RAISED), NEXT]
         for shape in FOUR:
             with self.subTest(shape):
-                calls, whole, trials = sweep(lambda: Next(shape=shape, left=after_the_claims))
-                self.assertEqual(whole, ["blocked", *recorded])
-
-                def allowed(call, note, how):
-                    # Who is told that the new slot is blocked must find it recorded.
-                    broken = "killed" if how == KILL else "raised"
-                    return [[broken, *recorded], *([] if how == KILL else [whole]),
-                            *([] if note["next"] else [[broken, *unrecorded]])]
-                self.compare(trials, calls, allowed)
+                self.compare(lambda: Next(shape=shape, left=after_the_claims), NEXT, ends)
 
     def checks(self, first):
-        calls, whole, trials = sweep(lambda: Checks(real=True, first=first))
-        self.assertEqual(whole, said("agreeing"))
-
         def absent(call, note, how):
             if not first or how is not FileNotFoundError or call[:2] not in TRULY_ABSENT:
                 return False
             return call[0] != "routine._name" or note["within"][1] == "_notes"
 
-        def allowed(call, note, how):
-            if how == KILL:  # Q3
-                return [["killed", "interrupted", True, 0, NONE_SAVED, NONE_SAVED]]
-            if unversioned(call, note, how):  # Q2
-                return [[*said("agreeing"), UNPROVEN]]
-            if free(call, note, how) or absent(call, note, how):
-                return [said("agreeing")]
-            return [BLOCKED, FAILED, ["raised", "interrupted", True, 0, NONE_SAVED, NONE_SAVED],
-                    *([[*BLOCKED, LOCAL]] if unnamed(call, note, how) else [])]
-        self.compare(trials, calls, allowed)
+        there = first_of_all if first else lambda end: end
+        self.compare(lambda: Checks(real=True, first=first), there(said("agreeing")),
+                     lambda *failure: [there(end) for end in refusals(*failure)], absent)
 
     def test_q1_to_q3_the_checks_before_a_send(self):
         self.checks(first=False)
@@ -833,14 +961,8 @@ class Loops(unittest.TestCase):
         self.checks(first=True)
 
     def test_q4_the_destination_already_has_this_report(self):
-        calls, whole, trials = sweep(lambda: Checks(to_the_intent=False, left=Lab.identical))
-        self.assertEqual(whole, ["reused", "reused", False, 0, HOLDS, HOLDS])
-        settled = [[state, False, 0, HOLDS, HOLDS] for state in ("reused", "blocked", "failed")]
-        open_end = ["interrupted", True, 0, NONE_SAVED, NONE_SAVED]
-        self.compare(trials, calls, lambda call, note, how: [
-            *([what, *end, *([UNPROVEN] if unversioned(call, note, how) else [])]
-              for end in [*settled, open_end] for what in (("killed",) if how == KILL else ("raised", end[0]))),
-            *([[*BLOCKED, LOCAL]] if unnamed(call, note, how) else [])])
+        self.compare(lambda: Checks(to_the_intent=False, left=Lab.identical), REUSED, lambda call, note, how: (
+            stands(REUSED, how) if note["answered"] else [REUSED, *refusals(call, note, how)]))
 
     def test_z1_the_exits_do_not_depend_on_a_leftover(self):
         def exits(leftover):
@@ -850,7 +972,7 @@ class Loops(unittest.TestCase):
                         (stage.lab.state / name).write_text("{", encoding="utf-8")
                 stage.begin = lambda *_: True
                 (ended, calls) = apart(lambda: record(stage), stage.out)[1]
-                self.assertEqual(ended, "created")
+                self.assertEqual(ended["state"], "created")
                 return Counter(function for (function, called, _), _ in calls if called == "__exit__")
         without = exits(leftover=False)
         self.assertGreater(without["routine._save"], 0)
@@ -863,12 +985,12 @@ class Loops(unittest.TestCase):
 
 # The named rows. Each gives its end as plain data, and a fixture that breaks raises instead.
 
-ROWS = {}  # id: (how to run it, the end in the table)
+ROWS = {}  # id: (what gives its trials, the end of each in the table)
 
 
-def row(id, end):
+def row(id, *ends):
     def add(function):
-        ROWS[id] = function, end
+        ROWS[id] = function, ends
         return function
     return add
 
@@ -881,50 +1003,48 @@ def fault(how, function, called, when=None):
 
 def ticks(id, end, *faults, shape="agreeing", then=None, **more):
     """A named row that is one tick of a fresh lab, and then what is left, after then(lab) when given."""
+    @row(id, end)
     def run():
         with contextlib.closing(Lab(shape, **more)) as lab:
-            got = told(lab.run(lab.tick, *(fault(lab) for fault in faults)))
+            trial = lab.trial(("tick", lab.tick, *(fault(lab) for fault in faults)))
             if then:
                 then(lab)
-            return lab.end(got)
-    ROWS[id] = run, end
+            return [lab.trial(*lab.twice(), done=trial)]
 
 
 CREATED, UNCERTAIN = said("agreeing"), said("contradictory")
 ticks("W1", CREATED)
 ticks("W2", UNCERTAIN, shape="contradictory")
-ticks("W3", UNCERTAIN, shape="partial")
-ticks("W4", CREATED, shape="partial agreeing")
-ticks("W4 nameless", CREATED, shape="nameless")
-ticks("W5", CREATED, shape="non-object")
-ticks("W6", CREATED, shape="lost")
-ticks("H3", CREATED, first=True)
+ticks("W3", said("partial"), shape="partial")
+ticks("W4", said("partial agreeing"), shape="partial agreeing")
+ticks("W4 nameless", said("nameless"), shape="nameless")
+ticks("W5", said("non-object"), shape="non-object")
+ticks("W6", said("lost"), shape="lost")
+ticks("H3", first_of_all(CREATED), first=True)
 
 REPORT_PUT, ANSWER_PUT = ("routine._save", "replace"), ("routine._write", "replace")
-ticks("N1", UNCERTAIN, fault(OSError, "delivery.transport", "isinstance", "sent"), shape="contradictory")
+ticks("N1", ERRORS["T8"]("contradictory"), fault(OSError, "delivery.transport", "isinstance", "sent"), shape="contradictory")
 ticks("N2", UNCERTAIN, fault(OSError, "cleaner.github", "close", "sent"), shape="contradictory")
-ticks("N3", ["blocked", "blocked", False, 0, HOLDS, HOLDS],
-      fault("nothing", "routine.record", "_save"), fault(OSError, *REPORT_PUT))
-ticks("N4", ["uncertain", "uncertain", True, 1, NONE_SAVED, NONE_SAVED], fault(OSError, *REPORT_PUT, "sent"))
-ticks("N5", ["uncertain", "uncertain", True, 1, "created", HOLDS], fault(OSError, "routine._save", "fsync", "claimed"))
-ticks("N6", ["raised", "interrupted", True, 1, *UNKNOWN], fault(OSError, *ANSWER_PUT, "sent"), shape="contradictory")
+ticks("N3", ERRORS["T1"]("agreeing"), fault("nothing", "routine.record", "_save"), fault(OSError, *REPORT_PUT))
+ticks("N4", ERRORS["T10"]("agreeing"), fault(OSError, *REPORT_PUT, "sent"))
+ticks("N5", ERRORS["T10b"]("agreeing"), fault(OSError, "routine._save", "fsync", "claimed"))
+ticks("N6", ERRORS["T12c"]("contradictory"), fault(OSError, *ANSWER_PUT, "sent"), shape="contradictory")
 ticks("N14", UNCERTAIN, fault(cleaner.Occupied, "cleaner.run_one", "dumps", "sent"), shape="contradictory")
-ticks("N15", ["uncertain", "uncertain", True, 1, "created", HOLDS], fault(OSError, "delivery.listed", "<lambda>", "sent"),
-      shape="non-object")
-ticks("N7", ["killed", "interrupted", True, 1, "created", HOLDS], fault(KILL, "routine._attempt", "_save", "sent"),
+ticks("N15", ERRORS["T12a"]("non-object"), fault(OSError, "delivery.listed", "<lambda>", "sent"), shape="non-object")
+ticks("N7", interrupted(KILLED, "created", HOLDS, writes=1, report=INTENT), fault(KILL, "routine._attempt", "_save", "sent"),
       shape="contradictory")
-ticks("N8", ["killed", "interrupted", True, 0, "created", HOLDS], fault(KILL, "delivery.transport", "github", "saved"),
+ticks("N8", interrupted(KILLED, "created", HOLDS, report=INTENT), fault(KILL, "delivery.transport", "github", "saved"),
       then=Lab.identical)
-ticks("N9", ["uncertain", "uncertain", True, 0, "created", HOLDS], fault(OSError, "cleaner.github", "request", "saved"),
-      then=Lab.identical)
-ticks("N10", ["created", "created", False, 0, HOLDS, HOLDS], fault(OSError, "cleaner.github", "request", "saved"),
+ticks("N9", ticked("uncertain", "created", HOLDS, report=claims("lost")),
+      fault(OSError, "cleaner.github", "request", "saved"), then=Lab.identical)
+ticks("N10", ticked("created", report=claims("lost")), fault(OSError, "cleaner.github", "request", "saved"),
       fault("identical", "delivery.reconcile", "listed"))
-ticks("N11", ["raised", "interrupted", True, 0, NONE_SAVED, NONE_SAVED], fault(OSError, "routine._save", "fsync", "saved"),
-      fault(OSError, *ANSWER_PUT), then=Lab.identical)
-ticks("N12", ["raised", "interrupted", True, 1, NONE_SAVED, NONE_SAVED], fault(OSError, *REPORT_PUT, "sent"),
-      fault(OSError, *ANSWER_PUT), shape="contradictory")
-ticks("N13", ["uncertain", "uncertain", True, 1, NOT_KEPT, NOT_KEPT], fault(OSError, *REPORT_PUT, "sent"),
-      fault(OSError, "routine._attempt", "unlink"), shape="contradictory")
+ticks("N11", interrupted(RAISED), fault(OSError, "routine._save", "fsync", "saved"), fault(OSError, *ANSWER_PUT),
+      then=Lab.identical)
+ticks("N12", interrupted(RAISED, writes=1), fault(OSError, *REPORT_PUT, "sent"), fault(OSError, *ANSWER_PUT),
+      shape="contradictory")
+ticks("N13", ticked("uncertain", NOT_KEPT, NOT_KEPT, writes=1, report=INTENT, cut=True),
+      fault(OSError, *REPORT_PUT, "sent"), fault(OSError, "routine._attempt", "unlink"), shape="contradictory")
 
 
 # The checks before a send
@@ -934,18 +1054,18 @@ def checks(id, end, *variants, faults=()):
     """Each variant changes a fresh lab before its tick. All of them end the same."""
     variants = variants or (lambda lab: None,)
 
+    @row(id, *[end] * len(variants))
     def run():
-        ends = []
+        trials = []
         for change in variants:
             with contextlib.closing(Lab()) as lab:
                 change(lab)
-                lab.past = lab.attempts(lab.id)  # K1 has none that can be read
-                ends.append(lab.end(told(lab.run(lab.tick, *(fault(lab) for fault in faults)))))
-        return ends
-    ROWS[id] = run, [end] * len(variants)
+                trials.append(lab.trial(("tick", lab.tick, *(fault(lab) for fault in faults)), *lab.twice()))
+        return trials
 
 
-BLOCKED, FAILED = ([state, state, False, 0, HOLDS, HOLDS] for state in ("blocked", "failed"))
+BLOCKED, FAILED = refusing("blocked"), refusing("failed")
+NO_NOTES = refusing("blocked", OUTSIDE, None)
 
 
 def answers(path, change):
@@ -1037,39 +1157,41 @@ def unlistable(lab):
 
 
 checks("K0", CREATED)
-checks("K1", BLOCKED, lambda lab: (lab.state / f"{lab.id}.attempts").write_text("[]", encoding="utf-8"))
-checks("K2", BLOCKED, rules_change(enabled="false", more=MORE), rules_change("propose", more="outputs = { issue = 1 }\n"),
-       rules_change(more="outputs = { issue = 0 }\n"), faults=[fault("change_rules", "routine._attempt", "_attempts")])
-checks("K3", BLOCKED, runs_in_a_target, linked_ledger)
-checks("K4", BLOCKED, note_taken)
+checks("K1", refusing("blocked", UNREADABLE, None),
+       lambda lab: (lab.state / f"{lab.id}.attempts").write_text("[]", encoding="utf-8"))
+checks("K2", refusing("blocked", NOT_ALLOWED, None), rules_change(enabled="false", more=MORE),
+       rules_change("propose", more="outputs = { issue = 1 }\n"), rules_change(more="outputs = { issue = 0 }\n"),
+       faults=[fault("change_rules", "routine._attempt", "_attempts")])
+checks("K3", NO_NOTES, runs_in_a_target, linked_ledger)
+checks("K4", refusing("blocked", TAKEN), note_taken)
 checks("K5", FAILED, patched(cleaner, "run_cases", lambda name: [("a", ["x"], [])]))
 checks("K6", FAILED, uncommitted)
 checks("K7", FAILED, patched(cleaner, "detect", refuses))
 checks("K8", FAILED, stuck)
-checks("K9", FAILED, patched(cleaner, "version", lambda: "bogus"))
-checks("K9b", [*CREATED, UNPROVEN], patched(cleaner, "version", lambda: "unknown"))
-checks("K10", BLOCKED, lambda lab: lab.git(lab.repo, "remote", "set-url", "origin", "https://gitlab.com/team/one.git"))
+checks("K9", refusing("failed", record=None), patched(cleaner, "version", lambda: "bogus"))
+checks("K9b", said("agreeing", record=UNPROVEN), patched(cleaner, "version", lambda: "unknown"))
+checks("K10", refusing("blocked", record=RECORD | {"repo": f"gitlab.com/{SLUG}"}),
+       lambda lab: lab.git(lab.repo, "remote", "set-url", "origin", "https://gitlab.com/team/one.git"))
 checks("K11", BLOCKED, token(""), token("two words"))
 checks("K12", BLOCKED, lambda lab: lab.found.append("x" * cleaner.ISSUE_LIMIT))
 checks("K13", FAILED, answers("/commits", lambda _: {}), answers("/commits", lambda _: [{}]))
 checks("K14", BLOCKED, answers("/commits", lambda _: [{"sha": "f" * 40}]))
 checks("K15", FAILED, answers("/issues", lambda _: {}), there(number=None), there(title=7))
-checks("K16", FAILED, repeating)
+checks("K16", refusing("failed", pages=2), repeating)
 checks("K17", BLOCKED, there(pilot.BODY), there(f"Another note.\n\n{pilot.BODY}"))
 checks("K18", FAILED, there(labels=()))
-checks("K19", ["reused", "reused", False, 0, HOLDS, HOLDS], there(), there(BODY.replace("\n", "\r\n")))
-checks("K20", CREATED, there(pull_request={}), there(title="Another title"), there(BODY + "s"))
+checks("K19", REUSED, there(), there(BODY.replace("\n", "\r\n")))
+checks("K20", said("agreeing", number=3), there(pull_request={}), there(title="Another title"), there(BODY + "s"))
 checks("K21", BLOCKED, answers("", lambda _: {"permissions": {"push": False}}), answers("", lambda _: {}))
 checks("K22", BLOCKED, answers(f"/labels/{LABEL}", lambda _: {"name": "another", "archived_at": None}),
        answers(f"/labels/{LABEL}", lambda answer: answer | {"archived_at": "2026-12-01T00:00:00Z"}))
-checks("K24", ["raised", "interrupted", True, 0, NONE_SAVED, NONE_SAVED],
-       faults=[fault(FileNotFoundError, "routine._attempts", "stat")])
-checks("K25", BLOCKED, linked_ledger, faults=[fault(FileNotFoundError, "routine._notes", "own_ledger")])
-checks("K25 opening", BLOCKED, linked_ledger, faults=[fault(FileNotFoundError, "cleaner.own_ledger", "open")])
+checks("K24", interrupted(RAISED, record=None), faults=[fault(FileNotFoundError, "routine._attempts", "stat")])
+checks("K25", NO_NOTES, linked_ledger, faults=[fault(FileNotFoundError, "routine._notes", "own_ledger")])
+checks("K25 opening", NO_NOTES, linked_ledger, faults=[fault(FileNotFoundError, "cleaner.own_ledger", "open")])
 checks("K25b", CREATED, unlistable)
 
 
-@row("K23", ["sent", "refused", 1])
+@row("K23", [step(["returned", ["sent", "refused"]], 1, [["POST", f"{API}/issues", {"title": "x", "body": "x"}, False]])])
 def a_second_send():
     with contextlib.closing(Lab()) as lab:
         transport = delivery.recording(cleaner.github, lambda _: None)
@@ -1080,23 +1202,23 @@ def a_second_send():
                 return "sent"
             except cleaner.Refused:
                 return "refused"
-        return [*told(lab.run(lambda: [send(), send()])), lab.hub.count("POST")]
+        return [lab.trial(("two sends", lambda: [send(), send()]))]
 
 
 # A reply that was lost with the process. Then the destination or the record changes, and reconcile reads it.
 
 
-def reading(id, end, *variants, where="lab"):
-    """Each variant changes the lab. It gives what judge says."""
+def reading(id, outcome, *variants, where="lab", **more):
+    """Each variant changes the lab. outcome is what the table says of reconcile, and more is for reads."""
+    @row(id, *[reads(stored("started"), outcome, HOLDS if outcome == "created" else outcome, **more)] * len(variants))
     def run():
-        ends = []
+        trials = []
         for change in variants:
             with contextlib.closing(Lab()) as lab:
                 with_the_process(lab)
                 change(lab)
-                ends.append(lab.judge(where))
-        return ends
-    ROWS[id] = run, [[1, end, HOLDS if end == "created" else end]] * len(variants)
+                trials.append(lab.trial(*lab.twice(where)))
+        return trials
 
 
 def issues(change):
@@ -1147,70 +1269,69 @@ reading("L7", "uncertain", edited(pull_request={}))
 reading("L8", "uncertain", edited(labels=[]))
 reading("L9", "uncertain", edited(node_id=None), edited(repository_url="https://api.github.com/repos/team/two"))
 reading("L10", "uncertain", beside(title="x", body="x", id=1002))
-reading("L11", "uncertain", second_page(lambda mine: {}))
+reading("L11", "uncertain", second_page(lambda mine: {}), pages=2)
 reading("L12", "uncertain", beside(title=7))
-reading("L13", "uncertain", second_page(lambda mine: [mine | {"body": "edited"}]))
-reading("L14", "uncertain", repeating)
-reading("L15", "uncertain", recorded(transmission="not_sent", claimed={}))
+reading("L13", "uncertain", second_page(lambda mine: [mine | {"body": "edited"}]), pages=2)
+reading("L14", "uncertain", repeating, pages=2)
+reading("L15", "uncertain", recorded(transmission="not_sent", claimed={}), pages=0)
 reading("L16", NONE_SAVED, recorded(slot=pilot.slot(1)))
-reading("L17", "another destination", lambda lab: None, where="elsewhere")
+reading("L17", refused("the report of this slot was for another destination"), lambda lab: None, where="elsewhere")
 reading("L18", "uncertain", beside(title="x", number=None))
 
 
 # Holds, resolutions, and two processes at once
 
 
-def next_slot(left, shape):
-    """[the tick at the next slot, its requests, all writes, and what is wrong with the record of the attempts]"""
+def third(left, shape):
+    """The tick at the next slot, and once more."""
     with contextlib.closing(Lab(shape)) as lab:
         left(lab)
-        requests = lab.hub.count()
-        return [told(lab.run(lambda: lab.tick(3))), lab.hub.count() - requests, lab.hub.count("POST"), *lab.records()]
+        return lab.trial(*[("tick", lambda: lab.tick(3))] * 2)
 
 
-@row("H1", [["blocked", 0, 1]] * 2)
+@row("H1", NEXT, NEXT)
 def the_slot_after_a_hold():
-    return [next_slot(ended("uncertain"), "contradictory"), next_slot(after_the_claims, "agreeing")]
+    return [third(ended("uncertain"), "contradictory"), third(after_the_claims, "agreeing")]
 
 
-@row("H2", ["reused", 1])
+@row("H2", used_up(stored("reused", 3), requests=before_a_send(saved=True)[:2], attempts={THREE: RECORD}))
 def the_slot_after_a_confirmed_report():
-    got, _, *rest = next_slot(ended("created"), "agreeing")
-    return [got, *rest]
+    return [third(ended("created"), "agreeing")]
 
 
 def meanwhile(act, *faults):
-    """What act(lab) gives while a second process is inside the send, and how that attempt then ends."""
+    """act(lab) while a second process is inside the send, and then how that attempt ends."""
     with contextlib.closing(Lab()) as lab:
         with lab.inside_the_send() as sender:
-            got = told(lab.run(lambda: act(lab), *faults))
-        return [got, *lab.end(sender[0])]
+            trial = lab.trial(("meanwhile", lambda: act(lab), *faults))
+        return lab.trial(*lab.twice(), done=[*trial, ["the attempt", sender[0], lab.look()]])
 
 
-@row("H5", ["still running", *CREATED])
+MEANWHILE = [step(RUNNING), CREATED[0] | {"requests": [POST, *lists()]}, *CREATED[1:]]
+
+
+@row("H5", MEANWHILE)
 def reconcile_during_the_send():
-    return meanwhile(Lab.reconcile)
+    return [meanwhile(Lab.reconcile)]
 
 
 def fail_it(lab):
     return lab.resolve("failed")
 
 
-@row("H6", ["still running", *CREATED])
+@row("H6", MEANWHILE)
 def resolve_during_the_send():
-    return meanwhile(fail_it)
+    return [meanwhile(fail_it)]
 
 
 def resolving(left, *steps, shape="agreeing", faults=()):
-    """[what each resolve gives, ..., held, resolution, and what judge says]. A step is what resolve gets: a disposition, or
-    evidence too."""
+    """Each step is what resolve gets: a disposition, or evidence too."""
     with contextlib.closing(Lab(shape)) as lab:
         left(lab)
-        got = [told(lab.run(lambda: lab.resolve(*step), *faults)) for step in steps]
-        return [*got, lab.row()[1], lab.row()[3], *lab.judge()]
+        return lab.trial(*(("resolve", lambda step=step: lab.resolve(*step), *faults) for step in steps), *lab.twice())
 
 
-@row("H14", [["still running", *CREATED], *[["resolved", False, "failed", 1, HOLDS, HOLDS]] * 2])
+@row("H14", MEANWHILE, *[settled("failed")] * 2)
 def resolve_with_one_missing_file_error_at_the_lock():
     def no_lock(lab):
         after_the_claims(lab)
@@ -1220,43 +1341,51 @@ def resolve_with_one_missing_file_error_at_the_lock():
             *(resolving(left, ["failed"], faults=[missing]) for left in (after_the_claims, no_lock))]
 
 
-@row("H7", ["resolved", False, "failed", 1, HOLDS, HOLDS])
+@row("H7", settled("failed"))
 def resolve_after_an_interruption():
-    return resolving(after_the_claims, ["failed"])
+    return [resolving(after_the_claims, ["failed"])]
 
 
-@row("H8", [HOLDS, False, None, 1, HOLDS, HOLDS])
+@row("H8", [step(refused(f"{TWO} holds nothing for {ID}")), step(HOLDS), step(HOLDS)])
 def resolve_a_free_slot():
-    return resolving(ended("created"), ["failed"])
+    return [resolving(ended("created"), ["failed"])]
 
 
 def answered(disposition, transmission):
     def left(lab):
-        answer = {"disposition": disposition, "transmission": transmission}
-        lab.must(lab.run(lambda: lab.due(answer)), ("returned", disposition))
-        lab.must(lab.row()[1])
+        lab.must(lab.run(lambda: lab.due({"disposition": disposition, "transmission": transmission}))[0], "returned")
+        lab.must(lab.look()["slots"][TWO], bare(disposition, transmission))
     return left
 
 
-@row("H9", ["can only be acknowledged", "resolved", False, "blocked", 0, HOLDS, HOLDS])
+def bare(disposition, transmission):
+    """The row of a held slot whose callback gave no reason."""
+    return stored(disposition, reason="", hold=1, transmission=transmission)
+
+
+@row("H9", [step(refused("a refused or failed check can only be acknowledged as blocked")),
+            *settled("blocked", bare("blocked", "attempted"))])
 def resolve_a_refusal():
-    return resolving(answered("blocked", "attempted"), ["created"], ["blocked"])
+    return [resolving(answered("blocked", "attempted"), ["created"], ["blocked"])]
 
 
-@row("H10", ["sent nothing", True, None, 0, NONE_SAVED, NONE_SAVED])
+@row("H10", [step(refused(f"the attempt of {TWO} sent nothing, so it created nothing")),
+             step(NONE_SAVED), step(NONE_SAVED)])
 def resolve_as_created_what_sent_nothing():
-    return resolving(answered("uncertain", "not_sent"), ["created"])
+    return [resolving(answered("uncertain", "not_sent"), ["created"])]
 
 
-@row("H13", ["settles nothing", "needs evidence", True, None, 1, *UNKNOWN])
+@row("H13", [step(refused("'uncertain' settles nothing; a resolution is a disposition other than uncertain")),
+             step(refused("a resolution needs evidence of what happened")), *reads(stored("uncertain"), *UNKNOWN)])
 def resolve_without_an_answer():
-    return resolving(ended("uncertain"), ["uncertain"], ["created", " "], shape="contradictory")
+    return [resolving(ended("uncertain"), ["uncertain"], ["created", " "], shape="contradictory")]
 
 
-@row("H11", ["raised", "interrupted", True, 0, NONE_SAVED, NONE_SAVED])
+@row("H11", interrupted(RAISED, record=None))
 def an_answer_that_contradicts_itself():
     with contextlib.closing(Lab()) as lab:
-        return lab.end(told(lab.run(lambda: lab.due({"disposition": "created", "transmission": "not_sent"}))))
+        contradiction = {"disposition": "created", "transmission": "not_sent"}
+        return [lab.trial(("run_due", lambda: lab.due(contradiction)), *lab.twice())]
 
 
 class Rows(unittest.TestCase):
@@ -1264,9 +1393,15 @@ class Rows(unittest.TestCase):
     maxDiff = None
 
 
+def off(id, trials):
+    """How the trials of a row differ from the table, one entry for each that does."""
+    ends = ROWS[id][1]
+    assert len(trials) == len(ends), f"{len(trials)} trials for {len(ends)} ends"
+    return [wrong for trial, end in zip(trials, ends) if (wrong := differs(trial, end))]
+
+
 def _test(id):
-    function, end = ROWS[id]
-    return lambda self: self.assertEqual(function(), end)
+    return lambda self: self.assertEqual(off(id, ROWS[id][0]()), [])
 
 
 for _id in ROWS:
@@ -1341,7 +1476,7 @@ class Guards(unittest.TestCase):
     maxDiff = None
 
     def without(self, name, text, instead, id):
-        """How the row ends in a copy of the tool that has this instead of the text."""
+        """The trials of the row in a copy of the tool that has this instead of the text."""
         with tempfile.TemporaryDirectory() as folder:
             for file in (*pilot.TOOL, "tests/test_sweep.py"):
                 path = pathlib.Path(folder, file)
@@ -1362,12 +1497,12 @@ class Guards(unittest.TestCase):
             running = {guard: pool.submit(self.without, *entry) for guard, entry in GUARDS.items()}
             for guard, trial in running.items():
                 with self.subTest(guard):
-                    self.assertNotEqual(trial.result(), ROWS[GUARDS[guard][3]][1])
+                    self.assertTrue(off(GUARDS[guard][3], trial.result()))
                     # Only pages without an end may hang. Any other trial that did shows nothing of its guard.
                     self.assertEqual("hung" in json.dumps(trial.result()), guard == "G25")
 
     def test_guard_trial_without_a_change_ends_as_the_table_says(self):
-        self.assertEqual(self.without("routine.py", "import contextlib\n", "import contextlib\n", "N6"), ROWS["N6"][1])
+        self.assertEqual(off("N6", self.without("routine.py", "import contextlib\n", "import contextlib\n", "N6")), [])
 
 
 if __name__ == "__main__":
