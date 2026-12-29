@@ -24,6 +24,8 @@ for pull in snapshot["pulls"]:
         continue  # a draft does not ask to merge yet, whatever its state
     if state != "conflicting":  # silence here would be a wrong "clean"
         sys.exit(f"cannot tell if pr#{pull['number']} conflicts: its merge state is {state!r}")
-    found.append(f"pr#{pull['number']}: conflicts with {pull['base_ref']}")
+    # Git accepts line separators such as U+2028 in a branch name: shown as text, they keep the finding on one line.
+    base = "".join(c if c.splitlines() == [c] else ascii(c)[1:-1] for c in pull["base_ref"])
+    found.append(f"pr#{pull['number']}: conflicts with {base}")
 for line in found:
     print(line)
