@@ -748,7 +748,7 @@ FAILURES = [((where, error), UNUSABLE.format(error.__name__))
 class Turn(typing.NamedTuple):
     """What one cleaner's turn leaves: its outcome, or None when it was cut before its record; its collector's requests; the
     sections in its detector's file, [] without a file, or None when it did not start on the target; what it found; and the reason
-    of its FAILED line. What was found goes to the issue at report, unless there is such a line."""
+    of its FAILED or BLOCKED line. What was found goes to the issue at report, unless there is such a line."""
     name: str
     end: str | None
     asks: list = []
@@ -758,7 +758,7 @@ class Turn(typing.NamedTuple):
 
 
 class Inputs(Base):
-    """Each test is named after its rows in the case table of issue #42."""
+    """Each test is named after its rows in the case table of issue #42, or of issue #43 for K1 to K9."""
 
     def setUp(self):
         super().setUp()
@@ -807,10 +807,13 @@ class Inputs(Base):
         self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x", "--allow-empty")
         self.hub.head = self.git("rev-parse", "HEAD").strip()
 
-    def enable(self, *names, level="shadow", never=(), more=""):
+    def enable(self, *names, level="shadow", never=(), more="", lists={}, off=()):
+        """The rules list all four inputs for each name, or what lists has for it, None for no key. Those in off are disabled."""
         outputs = "outputs = { issue = 1 }\n" if level == "report" else ""
         self.add({"README.md": "x", ".cleaners.toml": f'[privacy]\nproviders = ["claude"]\nnever_read = {json.dumps(never)}\n'
-                  + "".join(f'[cleaners.{name}]\nenabled = true\nlevel = "{level}"\n{outputs}' for name in names) + more})
+                  + "".join(f'[cleaners.{name}]\nenabled = {json.dumps(name not in off)}\nlevel = "{level}"\n{outputs}'
+                            + (f"inputs = {json.dumps(listed)}\n" if (listed := lists.get(name, NEEDS)) is not None else "")
+                            for name in names) + more})
         self.commit()
 
     def note(self, *what):
@@ -884,7 +887,7 @@ class Inputs(Base):
                    start="2026-12-29T03:00:00Z", repo="github.com/Team/project"):
         """The run, `cleaner.py run` when none is given, leaves all that these turns leave, and nothing else.
 
-        ended is 0, or 1 when a turn failed, unless given. printed is what follows the turns' own lines, or None for a run
+        ended is 0, or 1 when a turn failed or was blocked, unless given. printed is what follows the turns' own lines, or None for a run
         whose lines are dropped, and told is what goes to stderr. start is the time of START, which every file has, whatever its
         turn. The values of a file are those of self.whole.
         """
@@ -901,7 +904,7 @@ class Inputs(Base):
                 notes.append([turn.name, turn.found + "\n"])
                 lines += [f"{turn.name}: {'would report' if level == 'shadow' else 'found'} 1, noted in NOTE", f"  {turn.found}"]
             if turn.why:
-                lines.append(f"{turn.name}: FAILED, {turn.why}")
+                lines.append(f"{turn.name}: {turn.end.upper()}, {turn.why}")
             elif not turn.found:
                 lines.append(f"{turn.name}: nothing to do")
             elif level == "report":
@@ -916,11 +919,56 @@ class Inputs(Base):
             ledger.append({"cleaner": turn.name, "repo": repo, "level": level, "outcome": turn.end,
                            "cost_usd": 0, "evidence": False})
         if ended is None:
-            ended = int("failed" in [turn.end for turn in turns])
-        self.assertEqual(self.left(run or self.command), {
+            ended = int(any(turn.end in ("failed", "blocked") for turn in turns))
+        left = self.left(run or self.command)
+        self.assertEqual(left, {
             "ended": ended, "printed": [] if printed is None else lines + [*printed], "told": [*told], "ledger": ledger,
             "log": log, "notes": notes, "target": []})
         self.assertEqual(self.hub.wrong, [])
+        return left
+
+    @contextlib.contextmanager
+    def folders(self):
+        """The temporary folders that are made meanwhile. None is left at the end."""
+        made, real = [], tempfile.mkdtemp
+
+        def making(*args, **more):
+            made.append(real(*args, **more))
+            return made[-1]
+        with mock.patch.object(tempfile, "mkdtemp", making):
+            yield made
+        self.assertEqual([path for path in made if os.path.lexists(path)], [])
+
+    def assertEverything(self, *turns, planted=(), **more):
+        """assertLeft, and what it does not look at: every start of a detector, how many temporary folders were made, the bytes of
+        the target's files, that no connection was opened without a request, the version in the ledger and the notes' whole names.
+
+        A detector that got its file also ran on its two planted cases, and so did those in planted, which got no further than
+        the copy. Returns all of it but the time, so that two runs can be compared.
+        """
+        held = lambda: {path: path.read_bytes() for path in self.repo.rglob("*") if path.is_file()}
+        before, first, starts = held(), len(self.started), []
+        for name, gets in ((turn.name, turn.gets) for turn in turns if turn.gets is not None or turn.name in planted):
+            starts += [[name, None]] * 2 + ([] if gets is None else [[name, sorted(gets) or None]])
+        given, real = [], self.running
+
+        def running(command, *args, **options):
+            if str(command[-1]).endswith("detect.py") and "cwd" in options:  # the look for evidence names that file too
+                file = pathlib.Path(options["cwd"], ".cleaners-input/github.json")
+                given.append([pathlib.Path(command[-1]).parent.name,
+                              sorted({*json.loads(file.read_text())} & {*SECTIONS}) if file.exists() else None])
+            return real(command, *args, **options)
+        with self.folders() as made, mock.patch.object(subprocess, "run", running):
+            left = self.assertLeft(*turns, **more)
+        self.assertEqual(given, starts)
+        self.assertEqual(len(made), 3 * len({name for name, _ in starts}))
+        self.assertEqual(held() == before, True)
+        self.assertEqual(self.hub.tries, len(self.hub.sent))
+        self.assertEqual([entry["version"] for entry in self.ledger()], [cleaner.version()] * len(left["ledger"]))
+        names = [file.name for file in sorted(cleaner.RUNS.glob("*.txt"))]
+        for name, (owner, _) in zip(names, left["notes"], strict=True):
+            self.assertRegex(name, rf"^\d{{8}}T\d{{12}}-Team-project-{owner}\.txt$")
+        return left | {"given": given, "started": self.started[first:], "sent": self.hub.sent, "folders": len(made)}
 
     def copied(self, name="copy"):
         """Code of a detector that keeps its file where the test can read it, and that place."""
@@ -987,7 +1035,7 @@ class Inputs(Base):
         with mock.patch.multiple(cleaner, run_cases=lambda name: [], version=lambda: "unknown", detect=None):
             self.assertLeft(*(Turn(f"needs-{section}", "failed", why=f"github.{section} was not collected: {missing[section]}")
                               for section in sections), ended=["failed"] * len(sections), run=lambda: [cleaner.run_one(
-                f"needs-{section}", self.repo, lambda path: False, {"level": "shadow"}, "",
+                f"needs-{section}", self.repo, lambda path: False, {"level": "shadow", "inputs": NEEDS}, "",
                 {"snapshot": snapshot, "missing": missing})[0]["outcome"] for section in sections])
 
     # Planted cases
@@ -1485,7 +1533,7 @@ class Inputs(Base):
         def fails(why):
             self.fresh()
             self.assertLeft(Turn("look", "failed", why=why), ended="failed", run=lambda: cleaner.run_one(
-                "look", self.repo, lambda path: False, {"level": "shadow"}, "")[0]["outcome"])
+                "look", self.repo, lambda path: False, {"level": "shadow", "inputs": NEEDS}, "")[0]["outcome"])
             self.assertEqual(self.hub.tries, 0)
         fails("this run collects no inputs")
         card = lambda path, **_: path.name == "cleaner.toml"
@@ -2089,9 +2137,9 @@ class Inputs(Base):
                 self.assertEqual(sorted(listed.read_text().splitlines()),
                                  [".cleaners.toml", "README.md", "b.md", "docs/deep/a.md", "link", "module"])
 
-    def schedule(self, *names):
+    def schedule(self, *names, **more):
         """The names are in the rules with a schedule, and the days of their slots start anew."""
-        self.enable(*names)
+        self.enable(*names, **more)
         rules = self.repo / ".cleaners.toml"
         rules.write_text(rules.read_text().replace('level = "shadow"\n', 'level = "shadow"\nschedule = "0 18 * * *"\n'))
         self.days = {}
@@ -2419,6 +2467,202 @@ class Inputs(Base):
                     leaves = clean.name == "plain" and isinstance(error(), RuntimeError) and index not in guard
                     cases.append((Turn(clean.name, None if leaves else "failed", gets=[] if noted else None), place, number))
         self.spread(lambda end, place, number: turn({}, end, place, self.ERRORS[number]), cases)
+
+    # What the rules list (K1 to K9)
+
+    PAIR = ["github.pulls", "github.issues"]
+
+    def refusal(self, name, *lacks):
+        return Turn(name, "blocked", why=f".cleaners.toml does not list {', '.join(lacks)} in cleaners.{name}.inputs")
+
+    def test_k1_a_refusal_changes_nothing_for_the_others(self):
+        self.look("first", ["github.pulls"], "print('found it')")
+        self.look("second", ["github.pulls"])
+        self.look("plain", None, "print('found it')")
+        self.look("refused", self.PAIR, "print('found it')")
+        others = {"first": Turn("first", "reported", FIRST, ["pulls"], "found it"), "second": Turn("second", "noop", gets=["pulls"]),
+                  "plain": Turn("plain", "reported", gets=[], found="found it")}
+        refused = self.refusal("refused", *self.PAIR)
+        lists = {"first": ["github.pulls"], "second": ["github.pulls"], "plain": None, "refused": None}
+        for level, position in itertools.product(("shadow", "report"), range(4)):
+            with self.subTest(level=level, position=position):
+                order = [*others]
+                order.insert(position, "refused")
+                self.fresh()
+                self.enable(*order, level=level, lists=lists, off=["refused"])
+                without = self.assertEverything(*others.values(), level=level)
+                self.fresh()
+                self.enable(*order, level=level, lists=lists)
+                turns = [*others.values()]
+                turns.insert(position, refused)
+                run = self.assertEverything(*turns, level=level)
+                self.assertEqual((without.pop("ended"), run.pop("ended")), (0, 1))
+                own = [line for line in run["printed"] if line.startswith("refused: ")]
+                self.assertEqual((len(own), own[0]), (2, f"refused: BLOCKED, {refused.why}"))
+                run["printed"] = [line for line in run["printed"] if line not in own]
+                self.assertEqual(run["ledger"].pop(position)["cleaner"], "refused")
+                for one in (without, run):  # a line of the log starts with how many the ledger had
+                    one["log"] = [line[1:] for line in one["log"]]
+                self.assertEqual(run, without)
+
+    def test_k2_each_name_that_is_missing_is_told(self):
+        self.look("two", self.PAIR)
+        self.look("four", NEEDS)
+        cases = [("two", ["github.pulls"], ["github.issues"]), ("two", ["github.issues"], ["github.pulls"]),
+                 ("two", ["github.milestones", "github.branches"], self.PAIR)]
+        cases += [("four", [need for need in NEEDS if need != lack], [lack]) for lack in NEEDS]
+        for level, (name, listed, lacks) in itertools.product(("shadow", "report"), cases):
+            with self.subTest(name, level=level, listed=listed):
+                self.fresh()
+                self.enable(name, level=level, lists={name: listed})
+                self.assertEverything(self.refusal(name, *lacks), level=level)
+
+    def test_k3_no_key_and_an_empty_list_allow_nothing(self):
+        self.look("two", self.PAIR)
+        for level, listed in itertools.product(("shadow", "report"), (None, [])):
+            with self.subTest(level=level, listed=listed):
+                self.fresh()
+                self.enable("two", level=level, lists={"two": listed})
+                self.assertEverything(self.refusal("two", *self.PAIR), level=level)
+
+    def test_k4_a_longer_list_gives_nothing_more(self):
+        self.look("one", ["github.pulls"], "print('found it')")
+        self.look("none")
+        self.look("empty", [])
+        turns = (Turn("one", "reported", FIRST, ["pulls"], "found it"), Turn("none", "noop", gets=[]), Turn("empty", "noop", gets=[]))
+        for level in ("shadow", "report"):
+            with self.subTest(level):
+                runs = []
+                for lists in ({"one": ["github.pulls"], "none": None, "empty": []}, {"empty": ["github.issues"]}):
+                    self.fresh()
+                    self.enable("one", "none", "empty", level=level, lists=lists)
+                    runs.append(self.assertEverything(*turns, level=level))
+                self.assertEqual(*runs)
+
+    def test_k5_which_refusal_wins(self):
+        self.look("look", ["github.pulls"])
+        Base.make(self, "wrong", "print('other')", 'inputs = ["github.pulls"]\n' + CARD)
+        for level, (name, token, files) in itertools.product(("shadow", "report"), (
+                ("wrong", TOKEN, {}), ("look", "", {}), ("look", TOKEN, {".cleaners-input/x": "{}"}))):
+            with self.subTest(name, level=level, token=bool(token), files=files), mock.patch.dict(os.environ, GH_TOKEN=token):
+                self.fresh_repo()
+                self.add(files)
+                self.enable(name, level=level, lists={name: None})
+                self.assertEverything(self.refusal(name, "github.pulls"), level=level)
+        self.fresh_repo()
+        self.look("broken", card="= no TOML")
+        with self.assertRaises(ValueError) as broken:
+            tomllib.loads("= no TOML")
+        self.look("unknown", ["github.pulls", "github.checks"])
+        why = {"absent": "cleaners/absent/cleaner.toml does not exist", "broken": f"cleaner.toml is not TOML: {broken.exception}",
+               "unknown": f"cleaner.toml: `inputs` is a list that takes only {', '.join(NEEDS)}"}
+        for level, (name, reason), listed in itertools.product(("shadow", "report"), why.items(), (None, NEEDS)):
+            with self.subTest(name, level=level, listed=listed):
+                self.fresh()
+                self.enable(name, level=level, lists={name: listed})
+                self.assertEverything(Turn(name, "failed", why=reason), level=level)
+        for level, reason in (("propose", "this version runs only the levels shadow and report, not propose"),
+                              ("report", "the level report needs outputs.issue of 1 or more in .cleaners.toml")):
+            with self.subTest(level, reason=reason):
+                self.fresh()
+                self.enable(more=f'[cleaners.look]\nenabled = true\nlevel = "{level}"\n')
+                self.assertEverything(ended=1, printed=[f"look: REFUSED, {reason}"])
+
+    def test_k6_a_key_that_is_not_committed_does_not_count_at_report(self):
+        self.look("look", ["github.pulls"], "print('found it')")
+        self.enable("look", level="report", lists={"look": None})
+        with open(self.repo / ".cleaners.toml", "a") as rules:
+            rules.write('inputs = ["github.pulls"]\n')
+        self.assertEverything(Turn("look", "failed", why="report needs the committed .cleaners.toml"), level="report",
+                              planted=["look"])
+
+    FAULT = "cleaners.look.inputs: must be a list from ('github.pulls', 'github.issues', 'github.milestones', 'github.branches')"
+
+    def test_k7_a_wrong_key_stops_every_cleaner(self):
+        self.look("look", ["github.pulls"])
+        self.look("other")
+        for listed in (["github.checks"], "github.pulls", ["github.pulls", "github.checks"]):
+            with self.subTest(listed):
+                self.fresh()
+                self.enable("other", "look", lists={"look": listed})
+                self.assertEverything(ended=1, told=[".cleaners.toml is invalid:", f"  {self.FAULT}"])
+
+    def test_k8_scheduled_slots_in_a_row(self):
+        import routine
+        self.look("look", ["github.pulls"])
+        now = datetime(2026, 12, 27, 18, 0, 30, tzinfo=timezone.utc)
+        self.patch(mock.patch.object(routine, "_utc", lambda: now))
+        state, id = self.folder / "state", None
+        refused, general = self.refusal("look", "github.pulls"), "the report was refused before anything was sent"
+        for listed, end, reason, turns, planted in (
+                (None, "blocked", general, [refused], []),
+                (NEEDS, "failed", "the check or the delivery failed and nothing was sent", [Turn("look", "failed")], ["look"]),
+                ([], "blocked", general, [refused], []), (["github.checks"], "blocked", "invalid rules file", [], [])):
+            with self.subTest(listed=listed):
+                self.fresh()
+                self.schedule("look", lists={"look": listed})
+                cleaner.RUNS.mkdir()
+                id = id or routine.enroll(state, self.repo, "look", "0 18 * * *", lambda: now)
+                now += timedelta(days=1)
+
+                def run():
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        code = routine.main(["routine.py", "tick", str(state), id])
+                    pair, = routine.status(state, lambda: now)
+                    row = pair["slots"][-1]
+                    return code, out.getvalue(), row["slot"], row["state"], row["transmission"], row["hold"], pair["held"]
+                slot = now.replace(second=0).isoformat()
+                self.assertEverything(*turns, planted=planted, run=run, printed=None, ended=(
+                    1, f"{slot} {end}: {reason}\n", slot, end, "not_sent", False, False))
+
+    def test_k9_one_error_at_each_call_of_a_refused_turn(self):
+        """This row looks at less: the end, the outcomes, the requests, the detectors, the temporary folders, whose the notes are."""
+        self.found = "found it\n"
+        self.patch(mock.patch.dict(os.environ, {"PATH": os.environ["PATH"], "GH_TOKEN": TOKEN}, clear=True))
+        self.look("refused", self.PAIR)
+        self.look("next", ["github.pulls"])
+        report = ["GET /repos/Team/project/commits?per_page=1", "GET /repos/Team/project/issues?state=open&per_page=100&page=1",
+                  "POST /repos/Team/project/issues"]
+        runs, cases = {}, []
+
+        def go(level, head, places, ended, outcomes, *fault):
+            self.fresh().head = head
+            first = len(self.started)
+            with self.folders() as made:
+                left = self.left(lambda: self.swept(self.command, places, *fault))
+            goes_on = len(outcomes) == 2  # the next cleaner had its turn
+            self.assertEqual(
+                (left["ended"], [(entry["cleaner"], entry["outcome"]) for entry in left["ledger"]], self.requests(),
+                 [name for name, _ in self.started[first:]], len(made), [name for name, _ in left["notes"]]),
+                (ended, [*zip(("refused", "next"), outcomes)], (FIRST + report * (level == "report")) * goes_on,
+                 ["next"] * 3 * goes_on, 3 * goes_on, ["next"] * goes_on))
+        for level in ("shadow", "report"):
+            self.fresh_repo()
+            self.enable("refused", "next", level=level, lists={"refused": None})
+            head = self.hub.head
+            for _ in range(2):  # the first run of a process makes a few calls of its own
+                places = {}
+                go(level, head, places, 1, ["blocked", "reported"])
+            mine = [place for place in places if place[0] == "refused"]
+            self.assertReaches(mine, ("run_one", "load_card"), ("run_one", "unlisted"), ("run_one", "Refused", type),
+                               ("run_one", "get"), ("run_one", "now"), ("run_one", "repo_name"), ("run_one", "version"),
+                               ("run_one", "print"), ("run_one", "write"))
+            runs[level] = self.repo, head
+            calls = [(place[2], *place[4:]) for place in mine]
+            compared, recording, written = (calls.index(("run_one", *call)) for call in (
+                ("unlisted", "after"), ("now", "before"), ("write", "after")))
+            for (index, place), (number, error) in itertools.product(enumerate(mine), enumerate(self.ERRORS)):
+                if index < recording:
+                    end = 1, ["failed" if index <= compared else "blocked", "reported"]
+                else:
+                    end = RuntimeError if isinstance(error(), RuntimeError) else 1, ["blocked"] * (index >= written)
+                cases.append((level, place, number, *end))
+
+        def check(level, place, number, ended, outcomes):
+            self.repo, head = runs[level]
+            go(level, head, {}, ended, outcomes, place, self.ERRORS[number])
+        self.spread(check, cases)
 
 
 class Init(Base):
