@@ -24,6 +24,26 @@ expected = ["pr#12: conflicts with release/2"]
   {"number": 13, "draft": true, "mergeable": "conflicting", "base_ref": "release/2"}]}
 '''
 
+# Git accepts U+0085, U+2028 and U+2029 in a branch name, and the runner splits lines on them: each is shown as text, so a
+# finding stays one line. An accent stays as it is. Beside them, one that merges cleanly into such a base.
+[cases.base_with_line_separator]
+expected = [
+  'pr#15: conflicts with release/2\x85other',
+  'pr#16: conflicts with release/2 other',
+  'pr#17: conflicts with release/2 other',
+  'pr#18: conflicts with versão/2',
+]
+[cases.base_with_line_separator.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "main",
+ "pulls": [
+  {"number": 15, "draft": false, "mergeable": "conflicting", "base_ref": "release/2\u0085other"},
+  {"number": 16, "draft": false, "mergeable": "conflicting", "base_ref": "release/2 other"},
+  {"number": 17, "draft": false, "mergeable": "conflicting", "base_ref": "release/2 other"},
+  {"number": 18, "draft": false, "mergeable": "conflicting", "base_ref": "versão/2"},
+  {"number": 19, "draft": false, "mergeable": "mergeable", "base_ref": "release/2 other"}]}
+'''
+
 # Near miss, the thing kept on purpose: a draft in conflict asks for nothing yet.
 [cases.draft_in_conflict]
 expected = []
