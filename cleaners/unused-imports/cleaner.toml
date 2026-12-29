@@ -211,13 +211,16 @@ expected = []
 "app.py" = "from units import µm\nprint(3 * µm)\n"
 
 # Near misses: NFKC turns the sign after the name into letters, so the word ends only in the text as it is written. In
-# the last two files the name is also written in another spelling than Python's.
+# micro.py and accent.py the import is in another spelling than Python's, and in other_spelling.py the comment is.
+# Near miss of the other kind: inside_a_sign.py, where one sign is the whole name, but only once NFKC spells it.
 [cases.sign_after_the_name]
 expected = []
 [cases.sign_after_the_name.files]
 "app.py" = "import os\n# os™\n"
 "micro.py" = "from units import µm\n# µm™\n"
 "accent.py" = "from menu import café\n# café™\n"
+"other_spelling.py" = "from menu import caf\u00E9\n# cafe\u0301\u2122\n"
+"inside_a_sign.py" = "from maths import log\n# \u33D2\n"
 
 # Near misses: another file takes the name from a file whose own name has a combining accent, and
 # writes that letter and its accent as one, as Python does.
