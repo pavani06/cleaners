@@ -12,6 +12,7 @@ import pathlib
 import pickle
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -37,6 +38,7 @@ GITHUB = cleaner.github  # the real one: test_pilot replaces it in each setUp
 KILL = "kill"
 HOWS = (OSError, RuntimeError, FileNotFoundError, cleaner.Occupied, KILL)
 ASTRAY = 97  # how a trial ends that never reached its call, or found another one there
+CONNECTED = 99  # how a process ends that tried a real connection
 
 
 # The helper
@@ -70,7 +72,7 @@ class Stage:
         raise NotImplementedError
 
     def close(self):
-        pass
+        """Undo every patch: the first stage of a sweep lives in the process that called it."""
 
 
 def listen(act, modules, reach):
@@ -122,6 +124,7 @@ def launch(act, out):
     try:
         signal.signal(signal.SIGALRM, signal.SIG_DFL)
         signal.alarm(20)
+        socket.socket.connect = lambda *_: os._exit(CONNECTED)
         with open(os.devnull, "wb") as nothing:  # what a failure leaves open makes Python warn, and that is no end
             os.dup2(nothing.fileno(), 2)
         try:
@@ -141,6 +144,7 @@ def land(pid, out):
         return {signal.SIGKILL: ("killed",), signal.SIGALRM: ("hung",)}[os.WTERMSIG(status)]
     if os.WEXITSTATUS(status) == ASTRAY:
         return ("astray",)
+    assert os.WEXITSTATUS(status) != CONNECTED, "a trial tried a real connection"
     assert os.WEXITSTATUS(status) == 0, f"the process of an attempt ended with {os.WEXITSTATUS(status)}"
     with open(out, "rb") as file:
         return pickle.load(file)
@@ -188,6 +192,9 @@ def work(make, calls, trials):
             stage.reset()
             end = apart(lambda: attempt(stage, calls, number, how), stage.out)
             assert end != ("astray",), f"call {number}, {calls[number][0]}, was not there again"
+            # Before any facts are read, so that no table can take a trial that hung, or outlived its kill, for a good one.
+            assert end[0] in (("killed",) if how == KILL else ("returned", "raised")), \
+                f"call {number}, {calls[number][0]}, with {how}: the trial {end[0]}"
             done.append((number, how, stage.facts(end)))
         return done
     finally:
@@ -197,7 +204,7 @@ def work(make, calls, trials):
 def sweep(make, hows=HOWS):
     """([(call, note), ...], the facts without a failure, [(number, how, facts), ...]). A call is (function, called, place).
 
-    make() gives a fresh Stage, one per worker. The caller compares the ends with its own table.
+    make() gives a fresh Stage: one here, in the calling process, and one per worker. The caller compares the ends with its own table.
     """
     stage = make()
     try:
@@ -640,7 +647,7 @@ def free(call, note, how, dead=False):
 
 
 # On the first attempt of all there is no record and no ledger, so a missing-file error at the look for one says what is so:
-# without a failure these very looks raise it. The frozen table does not list them. They must end as without a failure.
+# without a failure these very looks raise it. The amendment of row Q1 wants them to end as without a failure.
 TRULY_ABSENT = {("routine._attempts", "stat"), ("routine._absent", "stat"), ("routine._notes", "_name"),
                 ("routine._name", "getpid"), ("routine._notes", "own_ledger"), ("cleaner.own_ledger", "open")}
 
@@ -809,6 +816,10 @@ class Loops(unittest.TestCase):
         without = exits(leftover=False)
         self.assertGreater(without["routine._save"], 0)
         self.assertEqual(exits(leftover=True), without)
+
+    def test_z2_a_real_connection_fails_its_trial(self):
+        with tempfile.TemporaryDirectory() as folder, self.assertRaisesRegex(AssertionError, "real connection"):
+            apart(lambda: socket.socket().connect(("192.0.2.1", 9)), f"{folder}/out")
 
 
 # The named rows. Each gives its end as plain data, and a fixture that breaks raises instead.
@@ -1315,6 +1326,8 @@ class Guards(unittest.TestCase):
             for guard, trial in running.items():
                 with self.subTest(guard):
                     self.assertNotEqual(trial.result(), ROWS[GUARDS[guard][3]][1])
+                    # Only pages without an end may hang. Any other trial that did shows nothing of its guard.
+                    self.assertEqual("hung" in json.dumps(trial.result()), guard == "G25")
 
     def test_guard_trial_without_a_change_ends_as_the_table_says(self):
         self.assertEqual(self.without("routine.py", "import contextlib\n", "import contextlib\n", "N6"), ROWS["N6"][1])
