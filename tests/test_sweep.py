@@ -562,7 +562,6 @@ class Next(Stretch):
 def killed_at(function, called, when):
     def left(lab):
         lab.must(lab.run(lab.tick, (KILL, function, called, getattr(lab, when))), ("killed",))
-        lab.must(lab.look()["slots"][TWO], stored("started"))
     return left
 
 
@@ -572,11 +571,12 @@ after_the_reply = killed_at("routine._attempt", "_save", "sent")
 after_the_claims = killed_at("routine._attempt", "suppress", "claimed")
 
 
-def ended(state):
-    return lambda lab: lab.must(lab.run(lab.tick)[1]["state"], state)
+def after_a_whole_tick(lab):
+    lab.run(lab.tick)
 
 
-# The judge. The table gives whole ends: for each step how it ended, and all that differs from the look just before it.
+# The judge. The table gives whole ends: first what was there at the start, and then for each step how it ended and all that
+# differs from the look just before it.
 
 def step(told, writes=0, requests=(), cut=False, **changes):
     """One step of an end. requests are the usual ones, and changes is what differs from the look before it."""
@@ -597,8 +597,8 @@ def differs(trial, end):
     def text(data):
         return json.dumps(data, sort_keys=True)
 
-    (_, _, before), *steps = trial
-    for (name, told, look), want in zip(steps, end):
+    before = {"slots": {}, "attempts": None, "report": None, "requests": []}
+    for (name, told, look), want in zip(trial, end):
         changes, count = want["changes"], len(before["requests"])
         new = look["requests"][count:]
         made = [one[:4] for one in new]
@@ -606,8 +606,10 @@ def differs(trial, end):
         left = iter([text(one) for one in usual])
         if want["cut"] and all(text(one) in left for one in made):  # each one is there, after the one before it
             usual = made
-        wanted = before | changes | {field: (before[field] or {}) | changes[field] for field in ("slots", "attempts")
-                                     if field in changes} | {"requests": before["requests"] + new}
+        wanted = before | {"requests": before["requests"] + new} | changes
+        for field in ("slots", "attempts"):  # one by one, beside those that stay
+            if isinstance(changes.get(field), dict):
+                wanted[field] = (before[field] or {}) | changes[field]
         for what, got, right in (("told", told[:1] if want["told"] == ["raised"] else told, want["told"]),
                                  ("writes", sum(one[0] != "GET" for one in made), want["writes"]),
                                  ("requests", made, usual), *((field, look[field], wanted[field]) for field in wanted)):
@@ -619,7 +621,7 @@ def differs(trial, end):
                    one[0] == "GET" and one[3] is True and one[4] is True for one in new):
             return [name, "a created without its read", new, None]
         before = look
-    return None if len(steps) == len(end) else ["all", "steps", len(steps), len(end)]
+    return None if len(trial) == len(end) else ["all", "steps", len(trial), len(end)]
 
 
 # The words of the table, as whole ends
@@ -664,6 +666,7 @@ UNKNOWN = ("uncertain", "uncertain")
 RECORD = {"repo": f"github.com/{SLUG}", "level": "report", "version": VERSION, "evidence": True, "simulated": True}
 UNPROVEN, LOCAL = RECORD | {"version": "unknown", "evidence": False}, RECORD | {"repo": "local/one", "evidence": False}
 API, PAYLOAD = f"/repos/{SLUG}", {"title": pilot.TITLE, "body": BODY, "labels": [LABEL]}
+START = step(None, slots={ONE: stored("noop", 1, "nothing to report")}, attempts={ONE: RECORD})
 INTENT = {"slot": TWO, "destination": "lab", "expected": PAYLOAD | {"path": f"{API}/issues"}}
 
 
@@ -704,15 +707,23 @@ def reads(row, *outcomes, pages=1):
 
 def ticked(state, *outcomes, told=None, words=None, record=RECORD, report=None, writes=0, cut=False, pages=1):
     """tick, and then what reconcile gives."""
-    row = stored(state, words=words)
-    return [step(told or answer(row), writes, [*before_a_send(pages), POST, *lists()], cut, slots={TWO: row}, report=report,
-                 **({"attempts": {TWO: record}} if record else {})), *reads(row, *(outcomes or (HOLDS, HOLDS)))]
+    row, sent = stored(state, words=words), [POST, *lists()] if writes or not cut else []
+    return [START, step(told or answer(row), writes, [*before_a_send(pages), *sent], cut, slots={TWO: row}, report=report,
+                        **({"attempts": {TWO: record}} if record else {})), *reads(row, *(outcomes or (HOLDS, HOLDS)))]
 
 
-def retold(end, told, **changes):
-    """The same end, but for what the caller got, and for these changes of its first step."""
-    first, *rest = end
-    return [first | {"told": told, "changes": first["changes"] | changes}, *rest]
+def retold(end, told=None, **changes):
+    """The same end, but for what the caller got, or for these changes of its first step."""
+    start, first, *rest = end
+    return [start, first | {"told": told or first["told"], "changes": first["changes"] | changes}, *rest]
+
+
+def left_by(end, **changes):
+    """The start that the first step of this end leaves, but for these changes."""
+    (start, first, *_), both = end, {}
+    for field in ("slots", "attempts"):
+        both[field] = start["changes"][field] | first["changes"].get(field, {})
+    return first | {"told": None, "changes": first["changes"] | both | changes}
 
 
 def said(shape, number=2, **more):
@@ -727,7 +738,7 @@ def later(shape):
 
 def first_of_all(end):
     """The same end on the first attempt of an id, which also records that the slot before it was missed."""
-    return retold(end, end[0]["told"], slots={ONE: stored("missed", 1)} | end[0]["changes"]["slots"])
+    return [step(None), *retold(end, slots={ONE: stored("missed", 1)} | end[1]["changes"]["slots"])[1:]]
 
 
 def settled(disposition, row=None):
@@ -745,7 +756,14 @@ def interrupted(told, *outcomes, **more):
 
 
 REUSED = ticked("reused")
-REUSED[0]["requests"] = before_a_send()[:2]
+REUSED[1]["requests"] = before_a_send()[:2]
+UNSENT = left_by(interrupted(KILLED, report=INTENT))  # what a kill before the send leaves
+LOST = left_by(interrupted(KILLED, writes=1, report=INTENT))  # and one before the reply is saved
+
+
+def claimed(shape):
+    """What a kill leaves once the reply is saved."""
+    return left_by(interrupted(KILLED, writes=1, report=claims(shape)))
 
 
 def used_up(row, **more):
@@ -864,7 +882,7 @@ class Loops(unittest.TestCase):
             if free(call, note, how) or absent(call, note, how):
                 allowed = [whole]
             elif unversioned(call, note, how):
-                allowed = [retold(whole, whole[0]["told"], attempts={TWO: UNPROVEN})]
+                allowed = [retold(whole, attempts={TWO: UNPROVEN})]
             else:
                 allowed = ends(call, note, how)
             if all(differs(trial, end) for end in allowed):
@@ -897,52 +915,55 @@ class Loops(unittest.TestCase):
     def test_t1_to_t14_non_object(self):
         self.ticks("non-object")
 
-    def reads(self, shape, left, *held, state="started"):
+    def reads(self, shape, left, start, *held):
         """R1 to R3. held is what the next two calls of reconcile give while the slot is held."""
-        row = stored(state)
-        whole = reads(row, *held, held[1])
+        row = start["changes"]["slots"][TWO]
+        whole = [start, *reads(row, *held, held[1])]
 
         def ends(call, note, how):
             if not note["held"]:  # after the put
                 return stands(whole, how)
             told = KILLED if how == KILL else answer(stored("uncertain"), url=None) if confirming(call, note) else RAISED
-            return [[step(told, requests=lists(), cut=True), *reads(row, *held)]]
+            return [[start, step(told, requests=lists(), cut=True), *reads(row, *held)]]
         calls = self.compare(lambda: Read(shape, left), whole, ends)
         self.assertEqual(any(not note["held"] for _, note in calls), held[0] == "created")
 
     def test_r1_the_reply_was_lost_with_the_process(self):
         for shape in FOUR:
             with self.subTest(shape):
-                self.reads(shape, after_the_reply, "created", HOLDS)  # limit 1 when the reply named another issue
+                self.reads(shape, after_the_reply, LOST, "created", HOLDS)  # limit 1 when the reply named another issue
 
     def test_r2_nothing_was_sent(self):
-        self.reads("agreeing", before_the_send, *UNKNOWN)
+        self.reads("agreeing", before_the_send, UNSENT, *UNKNOWN)
 
     def test_r3_the_claims_were_saved(self):
         for shape in FOUR:
             with self.subTest(shape):
-                self.reads(shape, after_the_claims, *later(shape))
+                self.reads(shape, after_the_claims, claimed(shape), *later(shape))
         for shape in ("contradictory", "partial"):
             with self.subTest(shape, left="a whole tick"):
-                self.reads(shape, ended("uncertain"), *later(shape), state="uncertain")
+                self.reads(shape, after_a_whole_tick, left_by(said(shape)), *later(shape))
 
     def test_r5_a_person_resolves_it(self):
         for shape in FOUR:
             for disposition in ("created", "failed"):
                 with self.subTest(shape, disposition=disposition):
-                    self.compare(
-                        lambda: Resolution(disposition, shape=shape, left=after_the_claims), whole := settled(disposition),
-                        lambda call, note, how: stands(whole, how) if not note["held"] else [
-                            [step(KILLED if how == KILL else RAISED), *reads(stored("started"), *later(shape))]])
+                    whole = [claimed(shape), *settled(disposition)]
+
+                    def ends(call, note, how):
+                        held = [step(KILLED if how == KILL else RAISED), *reads(stored("started"), *later(shape))]
+                        return [[whole[0], *held]] if note["held"] else stands(whole, how)
+                    self.compare(lambda: Resolution(disposition, shape=shape, left=after_the_claims), whole, ends)
 
     def test_r6_the_next_slot(self):
-        late = [step(KILLED), NEXT[0]]  # not recorded, and blocked at the next call
-
-        def ends(call, note, how):
-            return stands(NEXT, how) if note["next"] else [late] if how == KILL else [retold(late, RAISED), NEXT]
         for shape in FOUR:
+            whole = [claimed(shape), *NEXT]
+            late = [claimed(shape), step(KILLED), NEXT[0]]  # not recorded, and blocked at the next call
+
+            def ends(call, note, how):
+                return stands(whole, how) if note["next"] else [late] if how == KILL else [retold(late, RAISED), whole]
             with self.subTest(shape):
-                self.compare(lambda: Next(shape=shape, left=after_the_claims), NEXT, ends)
+                self.compare(lambda: Next(shape=shape, left=after_the_claims), whole, ends)
 
     def checks(self, first):
         def absent(call, note, how):
@@ -1157,7 +1178,7 @@ def unlistable(lab):
 
 
 checks("K0", CREATED)
-checks("K1", refusing("blocked", UNREADABLE, None),
+checks("K1", [step(None, slots=START["changes"]["slots"], attempts=[]), *refusing("blocked", UNREADABLE, None)[1:]],
        lambda lab: (lab.state / f"{lab.id}.attempts").write_text("[]", encoding="utf-8"))
 checks("K2", refusing("blocked", NOT_ALLOWED, None), rules_change(enabled="false", more=MORE),
        rules_change("propose", more="outputs = { issue = 1 }\n"), rules_change(more="outputs = { issue = 0 }\n"),
@@ -1191,7 +1212,8 @@ checks("K25 opening", NO_NOTES, linked_ledger, faults=[fault(FileNotFoundError, 
 checks("K25b", CREATED, unlistable)
 
 
-@row("K23", [step(["returned", ["sent", "refused"]], 1, [["POST", f"{API}/issues", {"title": "x", "body": "x"}, False]])])
+@row("K23", [START, step(["returned", ["sent", "refused"]], 1,
+                         [["POST", f"{API}/issues", {"title": "x", "body": "x"}, False]])])
 def a_second_send():
     with contextlib.closing(Lab()) as lab:
         transport = delivery.recording(cleaner.github, lambda _: None)
@@ -1208,9 +1230,11 @@ def a_second_send():
 # A reply that was lost with the process. Then the destination or the record changes, and reconcile reads it.
 
 
-def reading(id, outcome, *variants, where="lab", **more):
+def reading(id, outcome, *variants, where="lab", start=LOST, **more):
     """Each variant changes the lab. outcome is what the table says of reconcile, and more is for reads."""
-    @row(id, *[reads(stored("started"), outcome, HOLDS if outcome == "created" else outcome, **more)] * len(variants))
+    then = HOLDS if outcome == "created" else outcome
+
+    @row(id, *[[start, *reads(stored("started"), outcome, then, **more)]] * len(variants))
     def run():
         trials = []
         for change in variants:
@@ -1273,8 +1297,9 @@ reading("L11", "uncertain", second_page(lambda mine: {}), pages=2)
 reading("L12", "uncertain", beside(title=7))
 reading("L13", "uncertain", second_page(lambda mine: [mine | {"body": "edited"}]), pages=2)
 reading("L14", "uncertain", repeating, pages=2)
-reading("L15", "uncertain", recorded(transmission="not_sent", claimed={}), pages=0)
-reading("L16", NONE_SAVED, recorded(slot=pilot.slot(1)))
+reading("L15", "uncertain", recorded(transmission="not_sent", claimed={}), pages=0,
+        start=left_by([START, LOST], report=INTENT | {"transmission": "not_sent", "claimed": {}}))
+reading("L16", NONE_SAVED, recorded(slot=ONE), start=left_by([START, LOST], report=INTENT | {"slot": ONE}))
 reading("L17", refused("the report of this slot was for another destination"), lambda lab: None, where="elsewhere")
 reading("L18", "uncertain", beside(title="x", number=None))
 
@@ -1289,14 +1314,15 @@ def third(left, shape):
         return lab.trial(*[("tick", lambda: lab.tick(3))] * 2)
 
 
-@row("H1", NEXT, NEXT)
+@row("H1", [left_by(UNCERTAIN), *NEXT], [claimed("agreeing"), *NEXT])
 def the_slot_after_a_hold():
-    return [third(ended("uncertain"), "contradictory"), third(after_the_claims, "agreeing")]
+    return [third(after_a_whole_tick, "contradictory"), third(after_the_claims, "agreeing")]
 
 
-@row("H2", used_up(stored("reused", 3), requests=before_a_send(saved=True)[:2], attempts={THREE: RECORD}))
+@row("H2", [left_by(CREATED), *used_up(stored("reused", 3), requests=before_a_send(saved=True)[:2],
+                                      attempts={THREE: RECORD})])
 def the_slot_after_a_confirmed_report():
-    return [third(ended("created"), "agreeing")]
+    return [third(after_a_whole_tick, "agreeing")]
 
 
 def meanwhile(act, *faults):
@@ -1307,7 +1333,8 @@ def meanwhile(act, *faults):
         return lab.trial(*lab.twice(), done=[*trial, ["the attempt", sender[0], lab.look()]])
 
 
-MEANWHILE = [step(RUNNING), CREATED[0] | {"requests": [POST, *lists()]}, *CREATED[1:]]
+MEANWHILE = [UNSENT, step(RUNNING), CREATED[1] | {"requests": [POST, *lists()]}, *CREATED[2:]]
+RESOLVED = [claimed("agreeing"), *settled("failed")]
 
 
 @row("H5", MEANWHILE)
@@ -1331,7 +1358,7 @@ def resolving(left, *steps, shape="agreeing", faults=()):
         return lab.trial(*(("resolve", lambda step=step: lab.resolve(*step), *faults) for step in steps), *lab.twice())
 
 
-@row("H14", MEANWHILE, *[settled("failed")] * 2)
+@row("H14", MEANWHILE, RESOLVED, RESOLVED)
 def resolve_with_one_missing_file_error_at_the_lock():
     def no_lock(lab):
         after_the_claims(lab)
@@ -1341,44 +1368,46 @@ def resolve_with_one_missing_file_error_at_the_lock():
             *(resolving(left, ["failed"], faults=[missing]) for left in (after_the_claims, no_lock))]
 
 
-@row("H7", settled("failed"))
+@row("H7", RESOLVED)
 def resolve_after_an_interruption():
     return [resolving(after_the_claims, ["failed"])]
 
 
-@row("H8", [step(refused(f"{TWO} holds nothing for {ID}")), step(HOLDS), step(HOLDS)])
+@row("H8", [left_by(CREATED), step(refused(f"{TWO} holds nothing for {ID}")), step(HOLDS), step(HOLDS)])
 def resolve_a_free_slot():
-    return [resolving(ended("created"), ["failed"])]
+    return [resolving(after_a_whole_tick, ["failed"])]
 
 
 def answered(disposition, transmission):
     def left(lab):
-        lab.must(lab.run(lambda: lab.due({"disposition": disposition, "transmission": transmission}))[0], "returned")
-        lab.must(lab.look()["slots"][TWO], bare(disposition, transmission))
+        lab.run(lambda: lab.due({"disposition": disposition, "transmission": transmission}))
     return left
 
 
 def bare(disposition, transmission):
-    """The row of a held slot whose callback gave no reason."""
+    """A held slot whose callback gave no reason."""
     return stored(disposition, reason="", hold=1, transmission=transmission)
 
 
-@row("H9", [step(refused("a refused or failed check can only be acknowledged as blocked")),
+@row("H9", [left_by([START, step(None, slots={TWO: bare("blocked", "attempted")})]),
+            step(refused("a refused or failed check can only be acknowledged as blocked")),
             *settled("blocked", bare("blocked", "attempted"))])
 def resolve_a_refusal():
     return [resolving(answered("blocked", "attempted"), ["created"], ["blocked"])]
 
 
-@row("H10", [step(refused(f"the attempt of {TWO} sent nothing, so it created nothing")),
+@row("H10", [left_by([START, step(None, slots={TWO: bare("uncertain", "not_sent")})]),
+             step(refused(f"the attempt of {TWO} sent nothing, so it created nothing")),
              step(NONE_SAVED), step(NONE_SAVED)])
 def resolve_as_created_what_sent_nothing():
     return [resolving(answered("uncertain", "not_sent"), ["created"])]
 
 
-@row("H13", [step(refused("'uncertain' settles nothing; a resolution is a disposition other than uncertain")),
+@row("H13", [left_by(UNCERTAIN),
+             step(refused("'uncertain' settles nothing; a resolution is a disposition other than uncertain")),
              step(refused("a resolution needs evidence of what happened")), *reads(stored("uncertain"), *UNKNOWN)])
 def resolve_without_an_answer():
-    return [resolving(ended("uncertain"), ["uncertain"], ["created", " "], shape="contradictory")]
+    return [resolving(after_a_whole_tick, ["uncertain"], ["created", " "], shape="contradictory")]
 
 
 @row("H11", interrupted(RAISED, record=None))
@@ -1497,7 +1526,8 @@ class Guards(unittest.TestCase):
             running = {guard: pool.submit(self.without, *entry) for guard, entry in GUARDS.items()}
             for guard, trial in running.items():
                 with self.subTest(guard):
-                    self.assertTrue(off(GUARDS[guard][3], trial.result()))
+                    self.assertTrue(wrong := off(GUARDS[guard][3], trial.result()))
+                    self.assertNotIn("before", [step for step, *_ in wrong], "a broken fixture")
                     # Only pages without an end may hang. Any other trial that did shows nothing of its guard.
                     self.assertEqual("hung" in json.dumps(trial.result()), guard == "G25")
 
