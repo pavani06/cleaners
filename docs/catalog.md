@@ -53,11 +53,12 @@ entry of `files`, and it is listed on stdin; the engine's contract keeps it out 
 detector that reads stdin skips paths under `.cleaners-input/`. A section that is absent was not collected: refuse. A
 section that is present is complete. `collected_at` is when the collection started. The engine collects the file in a
 run by hand, `python3 cleaner.py run <repo>`, with the token in `GH_TOKEN` or `GITHUB_TOKEN`, and only when the target
-consents: under `[cleaners.<id>]` of its `.cleaners.toml`, `inputs` lists every name the card's own `inputs` has. When
-one is missing, that cleaner ends `blocked` and nothing is requested from GitHub for it. A scheduled run collects
-nothing: even with the consent, a cleaner that needs the file ends `failed` there, before its detector reads the target.
-The owner adds the key, by the target's rules PR, and only once the revision of this project that runs there knows it:
-an older one takes `inputs` for an unknown key and refuses the whole rules file, so no cleaner runs in that repository.
+consents: under `[cleaners.<id>]` of its `.cleaners.toml`, `inputs` lists every name the card's own `inputs` has. When a
+name is missing from that list, the cleaner ends `blocked`, in a run by hand and in a scheduled run alike, and nothing
+is requested from GitHub for it. When every name is listed, a scheduled run still collects nothing, and the cleaner ends
+`failed` there. Each of these ends comes before the detector reads the target. The owner adds the key, by the target's
+rules PR, and only once the revision of this project that runs there knows it: an older one takes `inputs` for an
+unknown key and refuses the whole rules file, so no cleaner runs in that repository.
 
 ## Review
 A cleaner is an easy item in the `fleet` skill's sort: one session writes it, and a fresh agent of another model than
