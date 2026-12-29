@@ -951,7 +951,8 @@ def _attempt(folder, id, repo, name, slot, destination, clocked, facts):
         return blocked("the notes of this tool could land in an enrolled target")
     try:
         entry, url = cleaner.run_one(name, root, hidden, rule, source, transport=transport, path=str(repo), begun=begun,
-                                     runs=Path(_name(notes)), commit=clocked and clocked[0])
+                                     runs=Path(_name(notes)), commit=clocked and clocked[0],
+                                     collected={} if clocked else None)
     except Exception as error:
         if isinstance(error, cleaner.Occupied) and transport.transmission == "not_sent":
             return blocked("the name of the next note is taken")
@@ -1103,9 +1104,10 @@ def clock_run(home, id, clock, destination=None):
 
     This program must be <home>/engine/<revision>/, at that revision. Returns what tick returns, and takes a destination as
     scheduled does. Refused, with nothing recorded, while another run of the pair or a git that it left goes on. The tokens
-    in the environment of this process are replaced by the one of the home.
+    in the environment of this process are replaced by the one of the home, and from here on it starts detectors in a cage.
     """
     import cleaner
+    cleaner.CAGED = True
     home, revision = Path(home), cleaner.ROOT.name
     state = home / "state" / revision
     with _state(state) as folder, contextlib.closing(_load(folder)) as db:

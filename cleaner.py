@@ -14,12 +14,16 @@ names `inputs`, a run also reads that repo's data from GitHub, with the same tok
 Exit 0 when everything ran or you cancelled setup, 1 when something failed or was refused, 2 on wrong usage.
 """
 import contextlib
+import ctypes
 import http.client
 import json
 import os
 import re
+import select
 import shutil
+import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -37,6 +41,7 @@ import validate  # noqa: E402
 
 CLEANERS = ROOT / "cleaners"
 RUNS = ROOT / "runs"
+CAGED = False  # whether each detector starts in a cage; only `routine.py clock run` sets it
 TIMEOUT = 300  # seconds one detector may take
 API_TIMEOUT = 30  # seconds GitHub may stay silent
 ISSUE_LIMIT = 65536  # local cap on characters in one report
@@ -121,8 +126,9 @@ def detect(cleaner, folder, paths):
     """The lines cleaner's detector prints for the files in folder. Raises Refused when it could not check."""
     # Only PATH goes in, so no token of the person's environment reaches a detector.
     env = {"PATH": os.environ.get("PATH", ""), "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    command = [str(ROOT / "cleaner.py"), "caged", cleaner] if CAGED else [str(CLEANERS / cleaner / "detect.py")]
     try:
-        done = subprocess.run([sys.executable, str(CLEANERS / cleaner / "detect.py")], cwd=folder, env=env,
+        done = subprocess.run([sys.executable, *command], cwd=folder, env=env,
                               input="\n".join(paths), capture_output=True, text=True, encoding="utf-8",
                               errors="surrogateescape", timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
@@ -131,6 +137,59 @@ def detect(cleaner, folder, paths):
         reason = done.stderr.strip()
         raise (Declined if one_line(reason) and not done.stdout else Refused)(f"the detector could not check: {reason}")
     return done.stdout.splitlines()
+
+
+def caged(name):
+    """Become the detector of this cleaner in a cage around the working folder. Returns its exit code; an error starts none.
+
+    It sees that folder, the cleaners, Python and the system's programs, and may write in the folder alone. It has no network
+    and no other process in sight. All that it starts dies with it, and it dies with the process that called this one.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def call(function, *args):
+        if getattr(libc, function)(*(ctypes.c_long(arg) if isinstance(arg, int) else arg for arg in args)) == -1:
+            raise OSError(ctypes.get_errno(), f"no cage, {function}: {os.strerror(ctypes.get_errno())}")
+
+    def bind(source, folder):
+        call("mount", source, folder, None, 0x1000 | 0x4000, None)  # MS_BIND, MS_REC
+
+    def read_only(folder, takes, gives, flags):  # mount_setattr(AT_FDCWD, ...) of MOUNT_ATTR_RDONLY
+        call("syscall", 442, -100, folder, flags, struct.pack("4Q", takes, gives, 0, 0), 32)
+
+    def die_with_the_parent():
+        call("prctl", 1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
+
+    copy, python = os.getcwd(), os.path.realpath(sys.executable)
+    shown = [folder for folder in ("/usr", "/bin", "/lib", "/lib64", "/nix/store", os.path.realpath(sys.base_prefix),
+                                   str(CLEANERS), str(ROOT / "scripts")) if os.path.isdir(folder)]
+    user, group = os.getuid(), os.getgid()
+    call("unshare", 0x10000000 | 0x00020000 | 0x40000000 | 0x20000000 | 0x08000000)  # user, mount, network, process, IPC
+    for file, text in (("setgroups", "deny"), ("uid_map", f"1000 {user} 1"), ("gid_map", f"1000 {group} 1")):
+        Path("/proc/self", file).write_text(text, encoding="ascii")
+    die_with_the_parent()
+    if child := os.fork():
+        code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+        return code if code >= 0 else 128 - code
+    die_with_the_parent()
+    output = select.poll()
+    output.register(1, 0)
+    if any(event & select.POLLERR for _, event in output.poll(0)):  # nobody reads: the caller died before the lines above
+        raise Refused("no cage, its caller is gone")
+    call("mount", None, b"/", None, 0x40000 | 0x4000, None)  # MS_PRIVATE, MS_REC
+    call("mount", b"tmpfs", b"/tmp", b"tmpfs", 2 | 4, b"mode=755")  # MS_NOSUID, MS_NODEV
+    os.mkdir("/tmp/.old")
+    call("pivot_root", b"/tmp", b"/tmp/.old")
+    os.chdir("/")
+    for folder in (*shown, copy):
+        os.makedirs(folder, exist_ok=True)
+        bind(os.fsencode("/.old" + folder), os.fsencode(folder))
+    call("umount2", b"/.old", 2)  # MNT_DETACH
+    os.rmdir("/.old")
+    read_only(b"/", 1, 0, 0x8000)  # AT_RECURSIVE
+    read_only(os.fsencode(copy), 0, 1, 0)
+    os.chdir(copy)
+    os.execv(python, [python, str(CLEANERS / name / "detect.py")])
 
 
 def new(name):
@@ -803,6 +862,8 @@ def main(argv):
                 return 0 if onboard(onboarding.repositories(owner)) else 1
             case ["run", target]:
                 return 0 if run(target) else 1
+            case ["caged", name]:  # private: how detect starts a detector while CAGED
+                return caged(name)
     except EOFError:
         print("Cancelled.")
         return 0
