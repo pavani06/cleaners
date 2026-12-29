@@ -1230,6 +1230,7 @@ class Refreshing(Failing):
 
     def __init__(self):
         super().__init__(last=("routine.run_due", "_record"), broken=False)
+        self.taken = False
 
     def prepare(self):
         self.host.behind()
@@ -1240,7 +1241,10 @@ class Refreshing(Failing):
         return True
 
     def note(self):
+        if self.taken:  # no trial goes this far, and each note takes time from the limit of the first run
+            return {}
         note = super().note()
+        self.taken = bool(note["slots"])
         if "_copy_git" in note["within"]:  # a git that the refresh just started is done first
             with contextlib.suppress(ChildProcessError):
                 os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)
@@ -1591,7 +1595,7 @@ class Failures(Rows):
 
     def test_w3_the_save_that_takes_the_slot_and_the_dispatch(self):
         calls = self.sweep(lambda: Failing(last=("routine._attempt", "_notes")))
-        for called in ("_attempts", "git", "sha256", "_write"):  # W4: its record, the rules' blob, the pin, the allowance's save
+        for called in ("_attempts", "git", "hexdigest", "_write"):  # W4: its record, the rules' blob, the pin, the allowance's save
             self.assertIn(("routine._attempt", called), calls)
 
     def test_w4_the_folder_of_the_notes(self):
