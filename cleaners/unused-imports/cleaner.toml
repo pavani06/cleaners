@@ -55,6 +55,16 @@ expected = ["app.py: नमस्ते is imported and never used"]
 [cases.ends_in_a_combining_sign.files]
 "app.py" = "from greetings import नमस्ते, संधि\nसंधि()\n"
 
+# The name as the file writes it (U+00B5, where Python has U+03BC), inside a longer word. Near misses: the same comments
+# with a combining accent in place of the x, which is no word character.
+[cases.written_name_in_a_longer_word]
+expected = ["alias.py: \u03BCm is imported and never used", "direct.py: \u03BCm is imported and never used"]
+[cases.written_name_in_a_longer_word.files]
+"direct.py" = "from units import \u00B5m\n# \u00B5mx\n"
+"alias.py" = "from units import factor as \u00B5m\n# \u00B5mx\n"
+"direct_whole.py" = "from units import \u00B5m\n# \u00B5m\u0301\n"
+"alias_whole.py" = "from units import factor as \u00B5m\n# \u00B5m\u0301\n"
+
 # One line per file, in path order. Near miss: c.py, which uses the same name.
 [cases.two_files]
 expected = ["a.py: json is imported and never used", "b.py: json is imported and never used"]
@@ -209,18 +219,40 @@ expected = []
 "micro.py" = "from units import µm\n# µm™\n"
 "accent.py" = "from menu import café\n# café™\n"
 
-# Near misses: another file takes the name from a file whose own name has a combining accent, which Python composes.
+# Near misses: another file takes the name from a file whose own name has a combining accent, and
+# writes that letter and its accent as one, as Python does.
 [cases.accented_file_by_import]
 expected = []
 [cases.accented_file_by_import.files]
-"café.py" = "from lib import helper\n"
-"other.py" = "from café import helper\nhelper()\n"
+"cafe\u0301.py" = "from lib import helper\n"
+"other.py" = "from caf\u00E9 import helper\nhelper()\n"
 
 [cases.accented_file_by_text]
 expected = []
 [cases.accented_file_by_text.files]
-"café.py" = "from lib import helper\n"
-"other.py" = "# café.helper\n"
+"cafe\u0301.py" = "from lib import helper\n"
+"other.py" = "# caf\u00E9.helper\n"
+
+# Near misses: the name as the file writes it, before what an NFKC view joins to it, a combining accent or a sign.
+[cases.written_name_beside_a_mark]
+expected = []
+[cases.written_name_beside_a_mark.files]
+"accent.py" = "from units import \u00B5m\n# \u00B5m\u0301\n"
+"accent_alias.py" = "from units import factor as \u00B5m\n# \u00B5m\u0301\n"
+"accent_lines.py" = "from units import (\n    factor as  # in metres\n    \u00B5m,\n)\n# \u00B5m\u0301\n"
+"accent_dotted.py" = "import \u00B5m . sub\n# \u00B5m\u0301\n"
+"sign.py" = "from units import \u00B5m\n# \u00B5m\u2122\n"
+"sign_alias.py" = "from units import factor as \u00B5m\n# \u00B5m\u2122\n"
+
+# Near misses: the other file writes the module as Python does and the name as the first file does, alone and before a
+# combining accent, where only the text as written holds both.
+[cases.written_name_in_another_file]
+expected = []
+[cases.written_name_in_another_file.files]
+"cafe\u0301.py" = "from units import \u00B5m\n"
+"uses_cafe.py" = "# caf\u00E9.\u00B5m\n"
+"the\u0301.py" = "from units import \u00B5m\n"
+"uses_the.py" = "# th\u00E9.\u00B5m\u0301\n"
 
 # Near miss for a reader that looks for a word edge, as \b does: none stands between a combining sign and "(".
 [cases.combining_sign_used]
