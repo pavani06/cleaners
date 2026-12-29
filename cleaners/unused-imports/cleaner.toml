@@ -74,10 +74,11 @@ expected = ["gear.py: helper is imported and never used"]
 
 # A file that imports from a namesake takes nothing from itself. Near miss: lib/tools.py, the namesake it takes it from.
 [cases.namesake]
-expected = ["app/tools.py: helper is imported and never used"]
+expected = ["app/tools.py: helper is imported and never used", "kit.py: helper is imported and never used"]
 [cases.namesake.files]
 "app/tools.py" = "from lib.tools import helper\n"
 "lib/tools.py" = "from base import helper\n"
+"kit.py" = "from kit.helper import helper\n"
 
 # A mark holds for its own statement only. Near miss: os, which has it.
 [cases.mark_on_another_line]
