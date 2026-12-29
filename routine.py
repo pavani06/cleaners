@@ -82,7 +82,7 @@ import threading
 import time
 import tomllib
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "schema"))
@@ -737,7 +737,8 @@ USAGE = """usage, with the time of this machine in UTC:
     python3 routine.py value <state> <id> <repo> <records.json>
     python3 routine.py pause|resume|retire <state> <id>
     python3 routine.py resolve <state> <id> <slot> failed|blocked <evidence>
-    python3 routine.py clock run <home> <id>"""
+    python3 routine.py clock run <home> <id>
+    python3 routine.py proof [--daily] <home> <first-day> <revision> <id>..."""
 
 
 def _utc():
@@ -757,11 +758,11 @@ def _save(folder, name, data):
     os.fsync(folder)
 
 
-def _saved(folder, name):
-    """The private record with this name, or None when it is absent or unreadable."""
+def _saved(folder, name, pairs=None):
+    """The private record with this name, or None when it is absent or unreadable. pairs is json's object_pairs_hook."""
     try:
         with _file(folder, name, "rb") as file:
-            return json.loads(file.read())
+            return json.loads(file.read(), object_pairs_hook=pairs)
     except (OSError, ValueError, RecursionError):
         return None
 
@@ -775,8 +776,9 @@ def _absent(folder, name):
     return False
 
 
-def _attempts(folder, id):
-    """The attempts of this id by slot, none when no file is there. Raises Refused on a file that says anything else."""
+def _attempts(folder, id, pairs=None):
+    """The attempts of this id by slot, none when no file is there. Raises Refused on a file that says anything else, or that
+    pairs, as _saved takes it, refuses."""
     import outcomes
     name = f"{id}.attempts"
     try:
@@ -787,7 +789,7 @@ def _attempts(folder, id):
         raise
     checks = {field: outcomes.ATTEMPT[field] for field in ("repo", "level", "version", "evidence")}
     checks["simulated"] = checks["evidence"]
-    rows = _saved(folder, name)
+    rows = _saved(folder, name, pairs)
     if not isinstance(rows, dict) or not all(
             isinstance(row, dict) and row.keys() == checks.keys() and all(checks[field](row[field]) for field in checks)
             for row in rows.values()):
@@ -1214,6 +1216,150 @@ def value(state, id, clock, repo, records):
             "other_repositories": sum(row["repo"] != repo for row in tried), "without_attempt": dict(without)}
 
 
+UNREAD = "a state of this home could not be read"
+WORDS = (*DISPOSITIONS, "missed", "due", "running", "interrupted")  # the states of a slot, as status has them
+
+
+def _once_each(pairs):
+    """A JSON object whose keys are each there once. json keeps the last of two."""
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("a key is there twice")
+    return dict(pairs)
+
+
+def _moment(text):
+    """The time that this text of a record says, or None when it says none."""
+    try:
+        return _now(lambda: datetime.fromisoformat(text))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _enrollments(folder, now):
+    """{id: (cleaner, owner/repo in small letters, slots)} of the clock's pairs in this open state, retired ones too.
+
+    The slots are those of status at now, each with its day, whether the schedule has it, its row in starts and its writes.
+    Raises on anything in the state that cannot be read.
+    """
+    if not os.stat("routine.db", dir_fd=folder).st_size:
+        raise Refused(NO_STATE)  # _load takes an empty file for a new state
+    found = {}
+    with contextlib.closing(_load(folder)) as db:
+        if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise Refused(NO_STATE)
+        shown = {pair["id"]: pair for pair in status(_name(folder), lambda: now)}
+        for row in db.execute("SELECT pair, target, enrolled FROM clocks LEFT JOIN pairs ON id = pair").fetchall():
+            id, pair = row["pair"], shown[row["pair"]]
+            until = datetime.fromisoformat(pair["retired"]) if pair["retired"] else now
+            expected = set(_expected(pair["schedule"], row["enrolled"], until))
+            starts = {start["slot"]: dict(start) for start in db.execute("SELECT * FROM starts WHERE pair = ?", (id,))}
+            found[id] = pair["cleaner"], row["target"].lower(), [
+                slot | {"at": _now(lambda: datetime.fromisoformat(slot["slot"])), "expected": slot["slot"] in expected,
+                        "start": starts.get(slot["slot"], {}), "writes": _writes(folder, db, id, slot["slot"])}
+                for slot in pair["slots"]]
+    return found
+
+
+def _complete(slot, attempt, target, revision):
+    """Whether this one slot of a day, with its row of the attempts, is all that a complete day needs."""
+    start, state, writes = slot["start"], slot["state"], slot["writes"]
+    began, allowed, known_by = _moment(start.get("began")), start.get("allowed"), start.get("known_by")
+    if state == "created":
+        sent = slot["transmission"] == "attempted" and known_by in ("reply", "text")
+        least, most = 1, allowed
+    else:
+        sent = slot["transmission"] == "not_sent" and known_by is None
+        least = most = 0
+    return (state in ("noop", "created", "reused") and slot["expected"] and not slot["hold"]
+            and slot["resolution"] is None and slot["evidence"] is None
+            and began is not None and began.replace(second=0, microsecond=0) == slot["at"]
+            and start["revision"] == revision and start["destination"] == LIVE
+            and attempt is not None and attempt["version"] == revision and attempt["simulated"] is False
+            and attempt["repo"].lower() == f"github.com/{target}" and attempt["level"] == "report"
+            and type(allowed) is int and allowed >= 1 and sent and type(writes) is int and least <= writes <= most)
+
+
+def _ended(slot):
+    return slot["state"] if slot["state"] in WORDS else "-"
+
+
+def _told(slot):
+    """How the proof prints this slot, a value that is empty or none of its kind as `-`."""
+    start, began = slot["start"], _moment(slot["start"].get("began"))
+    revision, destination = start.get("revision"), start.get("destination")
+    writes, allowed = (str(count) if type(count) is int else "-" for count in (slot["writes"], start.get("allowed")))
+    return (f"slot {slot['at']:%H:%M}Z ended {_ended(slot)} started {f'{began:%H:%M:%S}Z' if began else '-'}"
+            f" revision {revision if isinstance(revision, str) and validate.COMMIT.fullmatch(revision) else '-'}"
+            f" {destination if destination in (LIVE, 'simulated') else 'destination -'}"
+            f" writes {'-' if writes == allowed == '-' else f'{writes} of {allowed}'}")
+
+
+def proof(home, first, revision, ids, clock, daily=False):
+    """Whether seven days in a row, from the date first, were complete for every one of these ids at this revision.
+
+    Returns (the lines to print, that verdict). Writes nothing. An id is named by its place, and a line has no path or name.
+    A day is complete when its one slot, in all states of the home, was dispatched in its minute by this revision against
+    the live destination and ended with nothing pending, and every record of it says so. Whatever is missing, twice,
+    contradictory or unreadable never counts. daily gives one line, on the last day that has a slot which is not due.
+    """
+    folders, states, unread = {}, {}, False
+    with contextlib.ExitStack() as held:
+        try:
+            names = sorted(os.listdir(Path(home, "state")))
+        except OSError:
+            names, unread = [], True
+        for name in names:
+            try:
+                folder = held.enter_context(_opened(Path(home, "state", name), os.O_RDONLY | os.O_DIRECTORY))
+                held.enter_context(_locked(folder, fcntl.LOCK_SH))
+                folders[name] = folder
+            except OSError:
+                unread = True
+        now = _now(clock)
+        for name, folder in folders.items():
+            try:
+                if not (_absent(folder, "routine.db") and _absent(folder, "routine.db")):  # a cut install leaves none
+                    states[name] = _enrollments(folder, now)
+            except Exception:  # whatever it is, this state may have an entry for any pair
+                unread = True
+        given, pairs = states.get(revision, {}), []
+        whose = [given[id][:2] if id in given else None for id in ids]
+        for id, pair in zip(ids, whose):
+            attempts, days = {}, {first + timedelta(days=number): [] for number in range(7)}
+            with contextlib.suppress(Exception):  # without its attempts no day is complete
+                attempts = _attempts(folders[revision], id, _once_each)
+            for name, state in states.items():
+                for other, (*same, slots) in state.items():
+                    for slot in slots if pair == tuple(same) else ():
+                        if slot["at"].date() in days:
+                            days[slot["at"].date()].append(slot | {"own": (name, other) == (revision, id)})
+            pairs.append({day: (sorted(slots, key=lambda slot: slot["at"]), not unread and whose.count(pair) == 1
+                                and len(slots) == 1 and slots[0]["own"]
+                                and _complete(slots[0], attempts.get(slots[0]["slot"]), pair[1], revision))
+                          for day, slots in days.items()})
+    done = {day: [pair[day][1] for pair in pairs] for day in days}
+    if daily:
+        day = max((day for pair in pairs for day, (slots, _) in pair.items()
+                   if any(slot["state"] != "due" for slot in slots)), default=None)
+        ended = Counter(_ended(slot) for pair in pairs for slot in (pair[day][0] if day else ()))
+        lines = [", ".join([f"{day or '-'}: {sum(done.get(day, ()))} of {len(ids)} ended with nothing pending",
+                            *(f"{word} {ended[word]}" for word in WORDS if ended[word])])
+                 + f"; {sum(map(all, done.values()))} of 7 days complete"]
+    else:
+        lines = [f"pair {place} {day} {told}: {'complete' if whole else f'not complete, {word}'}"
+                 for place, pair in enumerate(pairs, 1) for day, (slots, whole) in pair.items()
+                 for told, word in [(_told(slot), _ended(slot)) for slot in slots] or [
+                     ("slot - ended - started - revision - destination - writes -", "-")]]
+        lines.append(f"{sum(map(sum, done.values()))} of {7 * len(ids)} complete")
+    return lines + [UNREAD] * unread, all(map(all, done.values()))
+
+
+def _day(text):
+    """The date that this argument of a command names, or None."""
+    with contextlib.suppress(ValueError):  # no such date
+        return date.fromisoformat(text) if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text) else None
+
+
 def main(argv):
     try:
         match argv[1:]:
@@ -1237,6 +1383,11 @@ def main(argv):
                 if disposition not in ("failed", "blocked"):
                     raise Refused("this command only acknowledges a slot as failed or blocked")
                 resolve(state, id, slot, disposition, evidence)
+            case (["proof", "--daily", home, first, revision, *ids] | ["proof", home, first, revision, *ids]) if (
+                    ids and _day(first) and validate.COMMIT.fullmatch(revision)):
+                lines, whole = proof(home, _day(first), revision, ids, _utc, argv[2] == "--daily")
+                print(*lines, sep="\n")
+                return 0 if whole else 1
             case _:
                 print(USAGE, file=sys.stderr)
                 return 2
