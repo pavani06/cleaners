@@ -23,7 +23,9 @@ def spellings(text):
 
 def mentions(name, texts):
     """How often name stands as a whole word in each of the spellings of a text."""
-    return [len(re.findall(rf"\b{re.escape(word)}\b", text)) for word, text in zip(spellings(name), texts)]
+    # not \b, which finds no edge after a name that ends in a combining sign
+    return [len(re.findall(rf"(?<!\w){re.escape(word)}(?!\w)", text)) if word in text else 0  # `in` first: it is fast
+            for word, text in zip(spellings(name), texts)]
 
 
 paths = sorted({path for path in sys.stdin.read().splitlines() if path.endswith(".py")})
