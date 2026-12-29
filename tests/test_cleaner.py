@@ -1,3 +1,4 @@
+import collections
 import contextlib
 import io
 import itertools
@@ -15,6 +16,7 @@ import time
 import tomllib
 import traceback
 import types
+import typing
 import unittest
 import warnings
 from datetime import datetime, timedelta, timezone
@@ -115,8 +117,8 @@ class Factory(Base):
                 'expected = ["x"]\nfiles = {"/out.md" = "x"}', 'expected = ["x"]\nfiles = {"a\\u0000" = "x"}')):
             with self.subTest(bad):
                 self.assertIn(good, CARD)
-                self.make(f"bad-{number}", "", CARD.replace(good, bad))
-                code, out = self.call("test", f"bad-{number}")
+                self.make(f"bad{number}", "", CARD.replace(good, bad))
+                code, out = self.call("test", f"bad{number}")
                 self.assertEqual(code, 1)
                 self.assertIn("case a needs", out)
         self.make("blank", "", CARD.replace('"x"', '" "', 1))
@@ -472,6 +474,26 @@ def named(*names):
 CONNECTIONS = {"pulls": "pullRequests", "issues": "issues", "milestones": "milestones", "branches": "refs"}
 
 
+# Every request of a clean collection of the full target, as asked says it.
+ASKS = {"pulls": ["PULLS", "PULLS cursor 2", "AGAIN PR_1", "PullRequest labels PR_1 cursor 2"],
+        "issues": ["ISSUES", "ISSUES cursor 2", "Issue labels I_4 cursor 2", "Issue assignedActors I_4 cursor 2",
+                   "Issue blockedBy I_4 cursor 2"],
+        "milestones": ["MILESTONES", "MILESTONES cursor 2"],
+        "branches": ["BRANCHES", "BRANCHES cursor 2", "Ref associatedPullRequests REF_task/done cursor 2"]}
+FIRST = ["START", *ASKS["pulls"]]  # those of a first turn that needs pulls
+DOCUMENTS = {getattr(inputs, name): name for name in ("START", "AGAIN", *map(str.upper, SECTIONS))} \
+    | {document: " ".join(kind) for kind, document in inputs.MORE.items()}
+
+
+def asked(method, path, body):
+    """A request in words. Of a query, its document and what tells one of its pages from another."""
+    if path != "/graphql":
+        return f"{method} {path}"
+    query = json.loads(body)
+    more = query["variables"]
+    return " ".join([DOCUMENTS[query["query"]], *more.get("ids", ()), *filter(None, map(more.get, ("id", "after")))])
+
+
 def selected(document):
     """What a query asks for, as {name in the answer: (field, its arguments, what is asked of it in the same form)}.
 
@@ -523,6 +545,7 @@ class Hub:
         self.head = None  # the commit of the default branch, for the report
         self.sent, self.wrong, self.tries = [], [], 0
         self.fail, self.tamper, self.before = {}, lambda document, variables, data: None, lambda number: None
+        self.note = lambda *what: None
 
     def __call__(self, host, timeout=None):
         if host != "api.github.com":
@@ -609,6 +632,7 @@ class Connection:
 
     def request(self, method, path, body=None, headers=None):
         self.hub.sent.append((method, path, body))
+        self.hub.note(asked(method, path, body), *([json.loads(body)] if body and path != "/graphql" else []))
         self.sent, self.headers = (method, path, body), headers
         self.hub.tokens = headers["Authorization"]
         self.reached("send")
@@ -668,13 +692,26 @@ FAILURES = [(where, error) for where in ("connect", "send", "answer", "read") fo
     + [("body", beside([{"message": f"{WORDS} {TOKEN}"}])), ("body", beside([])), ("body", beside(None))]
 
 
+class Turn(typing.NamedTuple):
+    """What one cleaner's turn leaves: its outcome, or None when it was cut before its record; its collector's requests; the
+    sections in its detector's file, [] without a file, or None when it did not start on the target; what it found; and the reason
+    of its FAILED line. What was found goes to the issue at report, unless there is such a line."""
+    name: str
+    end: str | None
+    asks: list = []
+    gets: list | None = None
+    found: str = ""
+    why: str = ""
+
+
 class Inputs(Base):
     """Each test is named after its rows in the case table of issue #42."""
 
     def setUp(self):
         super().setUp()
         self.folder = self.folder.resolve()
-        self.targets = 0
+        self.targets, self.noted, self.found, self.real_run = 0, 0, None, subprocess.run
+        self.patch(mock.patch.object(subprocess, "run", self.running))
         self.git("remote", "add", "origin", "git@github.com:Team/project.git")
         self.patch(mock.patch.dict(os.environ, GH_TOKEN=TOKEN, GITHUB_TOKEN=""))
         self.fresh()
@@ -690,6 +727,7 @@ class Inputs(Base):
         if hasattr(self, "hub"):
             self.assertEqual(self.hub.wrong, [])
         self.hub, self.clock = Hub(), Clock()
+        self.hub.note = self.note
         self.patch(mock.patch("http.client.HTTPSConnection", self.hub))
         self.patch(mock.patch.object(inputs, "time", self.clock))
         shutil.rmtree(cleaner.RUNS, ignore_errors=True)
@@ -727,6 +765,111 @@ class Inputs(Base):
         """(exit code, output, {cleaner: outcome}) of a run of the target."""
         code, out = self.call("run", self.repo)
         return code, out, {entry["cleaner"]: entry["outcome"] for entry in self.ledger()}
+
+    def note(self, *what):
+        """Add a line to the log of a run, with the turn it fell in: how many the ledger had before. A killed run leaves it too."""
+        self.noted += 1
+        ledger = cleaner.RUNS / "ledger.jsonl"
+        turn = ledger.read_bytes().count(b"\n") if ledger.exists() else 0
+        with open(cleaner.RUNS.parent / "log", "a") as log:
+            log.write(json.dumps([turn, *what]) + "\n")
+
+    def running(self, command, *args, **more):
+        """subprocess.run, but a detector that starts on the target is noted, with the keys and the clock of its file.
+
+        When the test has set found, each detector's answer is given here, and no process starts for it.
+        """
+        if not str(command[-1]).endswith("detect.py") or "cwd" not in more:
+            return self.real_run(command, *args, **more)
+        folder, answer = pathlib.Path(more["cwd"]), self.found
+        if (folder / ".cleaners.toml").exists():
+            file = folder / ".cleaners-input/github.json"
+            kept = json.loads(file.read_text()) if file.exists() else {}
+            self.note("detector", pathlib.Path(command[-1]).parent.name, sorted(kept), kept.get("collected_at"))
+        elif answer is not None:
+            answer = "README.md\n" if (folder / "README.md").exists() else ""
+        if answer is None:
+            return self.real_run(command, *args, **more)
+        return subprocess.CompletedProcess(command, 0, answer, "")
+
+    def command(self):
+        return cleaner.main(["cleaner.py", "run", str(self.repo)])
+
+    def left(self, run):
+        """All that one run leaves: how it ended (the exit code, or the error that left the command), the lines it printed, the
+        ledger, the log, the other files in runs/, and what changed in the target's folder, .git included.
+
+        The log has, in one order and each with its turn, every request, reads and the destination's too, and every detector
+        that started on the target, with the exact keys of its file and its `collected_at`. Not looked at here:
+        - the values in a file: C1 compares them key by key, R4 those of a later turn;
+        - the time and the version in the ledger, and a note's whole name: they change from run to run and are not this item's;
+        - a request's headers and time, and a connection nothing was sent through: T2, L5 and T1 look at them;
+        - what a detector gets on stdin and as its environment: G7 and T3;
+        - a scheduled run's own state and what it prints, which the routine drops: S3 reads the slot;
+        - what a killed run leaves in the temporary folder, which is not promised to go.
+        """
+        def state():
+            return {path: (info.st_mode, info.st_size, info.st_mtime_ns) for folder, folders, files in os.walk(self.repo)
+                    for path in (folder, *(os.path.join(folder, name) for name in folders + files))
+                    for info in (os.lstat(path),)}
+        here, before = cleaner.RUNS.parent, state()
+        (here / "log").write_text("")
+        self.noted = 0
+        with open(here / "printed", "w", buffering=1) as out, contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                ended = run()
+            except Exception as error:
+                ended = type(error)
+        printed = re.sub(re.escape(str(cleaner.RUNS)) + r"/\S+\.txt", "NOTE", (here / "printed").read_text())
+        files = sorted(cleaner.RUNS.iterdir()) if cleaner.RUNS.exists() else []
+        after = state()
+        return {"ended": ended, "printed": printed.splitlines(),
+                "ledger": [{key: entry[key] for key in entry if key not in ("ts", "version")} for entry in self.ledger()],
+                "log": [json.loads(line) for line in (here / "log").read_text().splitlines()],
+                "notes": [[file.stem.split("-")[-1], file.read_text()] for file in files if file.name != "ledger.jsonl"],
+                "target": sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))}
+
+    maxDiff = None
+
+    def assertLeft(self, *turns, level="shadow", ended=None, printed=(), run=None, start="2026-12-29T03:00:00Z"):
+        """The run, `cleaner.py run` when none is given, leaves all that these turns leave, and nothing else.
+
+        ended is 0, or 1 when a turn failed, unless given. printed is what follows the turns' own lines, or None for a run
+        whose lines are dropped. start is the time of START, which every file has, whatever its turn.
+        """
+        lines, ledger, log, notes = [], [], [], []
+        for turn in turns:
+            tell = lambda *what: log.append([len(ledger), *what])
+            for ask in turn.asks:
+                tell(ask)
+            if turn.gets is not None:
+                keys = sorted(["schema", "repo", "collected_at", "default_branch", *turn.gets]) if turn.gets else []
+                tell("detector", turn.name, keys, start if keys else None)
+            if turn.end is None:  # the turn was cut before its record
+                continue
+            if turn.found:
+                notes.append([turn.name, turn.found + "\n"])
+                lines += [f"{turn.name}: {'would report' if level == 'shadow' else 'found'} 1, noted in NOTE", f"  {turn.found}"]
+            if turn.why:
+                lines.append(f"{turn.name}: FAILED, {turn.why}")
+            elif not turn.found:
+                lines.append(f"{turn.name}: nothing to do")
+            elif level == "report":
+                tell("GET /repos/Team/project/commits?per_page=1")
+                tell("GET /repos/Team/project/issues?state=open&per_page=100&page=1")
+                tell("POST /repos/Team/project/issues", {
+                    "title": f"Cleaner {turn.name}: findings",
+                    "body": f"The cleaner `{turn.name}` found 1:\n\n    {turn.found}"})
+                lines.append(f"{turn.name}: opened https://github.com/Team/project/issues/7")
+            lines.append(f"{turn.name}: {'a test run, ' if level == 'shadow' else ''}no evidence for a higher level: that takes a "
+                         "committed cleaner, with nothing changed or new in this folder, and a repo with a remote address")
+            ledger.append({"cleaner": turn.name, "repo": "github.com/Team/project", "level": level, "outcome": turn.end,
+                           "cost_usd": 0, "evidence": False})
+        if ended is None:
+            ended = int("failed" in [turn.end for turn in turns])
+        self.assertEqual(self.left(run or self.command), {
+            "ended": ended, "printed": [] if printed is None else lines + [*printed], "ledger": ledger, "log": log,
+            "notes": notes, "target": []})
 
     def copied(self, name="copy"):
         """Code of a detector that keeps its file where the test can read it, and that place."""
@@ -848,10 +991,8 @@ class Inputs(Base):
             self.enable("look", level=level)
             with self.subTest(level), mock.patch.object(cleaner, "tracked") as listing, \
                     mock.patch.object(cleaner, "copy_readable") as folder, mock.patch.object(cleaner, "copy_commit") as commit:
-                code, out, outcomes = self.run_it()
-                self.assertEqual((code, outcomes), (1, {"look": "failed"}))
-                self.assertIn("fails its own cases (refused)", out)
-                self.assertEqual(self.started(), [])
+                self.assertLeft(Turn("look", "failed", why="it fails its own cases (refused); see: python3 cleaner.py test look"),
+                                level=level)
                 self.assertEqual([read.called for read in (listing, folder, commit)], [False] * 3)
                 self.assertEqual(self.hub.tries, 0)
 
@@ -1276,12 +1417,10 @@ class Inputs(Base):
                                       ["GitHub.pulls"])):
             with self.subTest(bad):
                 self.fresh()
-                self.look(f"bad-{number}", bad)
-                self.enable(f"bad-{number}")
-                code, out, outcomes = self.run_it()
-                self.assertEqual((code, outcomes), (1, {f"bad-{number}": "failed"}))
-                self.assertIn("github.milestones", out)
-                self.assertEqual((self.hub.tries, self.started()), (0, []))
+                self.look(f"bad{number}", bad)
+                self.enable(f"bad{number}")
+                self.assertLeft(Turn(f"bad{number}", "failed",
+                                     why=f"cleaner.toml: `inputs` is a list that takes only {', '.join(NEEDS)}"))
 
     def test_a6_a_name_given_twice_counts_once(self):
         code, file = self.copied()
@@ -1345,49 +1484,34 @@ class Inputs(Base):
                         self.assertEqual({call[:2] for call in self.hub.sent}, {("POST", "/graphql")})
 
     def test_a8_what_stays_as_it_was(self):
-        """Without a cleaner yet there is nothing to record, and one without inputs meets an error as it did before them."""
+        """A cleaner without inputs meets an error as it did before them. N3 has the errors before any cleaner's turn."""
         self.look("plain")
-        self.look("needs", ["github.pulls"])
         self.enable("plain")
-        with self.failing(OSError, cleaner.shutil, "copyfile"):
-            self.assertEqual(self.run_it()[2], {"plain": "noop"})
-        self.fresh()
-        with self.failing(RuntimeError, cleaner.shutil, "copyfile"), self.assertRaises(RuntimeError):
-            self.run_it()
-        self.assertEqual(self.ledger(), [])
-        self.enable("needs")
-        rules = lambda path, **_: path == self.repo / ".cleaners.toml"
-        with self.failing(OSError, pathlib.Path, "read_text", rules):
-            self.assertEqual(self.run_it()[::2], (1, {}))
-        with self.failing(RuntimeError, pathlib.Path, "read_text", rules), self.assertRaises(RuntimeError):
-            self.run_it()
-        self.assertEqual((self.ledger(), self.hub.tries, self.started()), ([], 0, []))
+        for error in (OSError, RuntimeError):
+            self.fresh()
+            leaves = error is RuntimeError
+            with self.failing(error, cleaner.shutil, "copyfile"):
+                self.assertLeft(Turn("plain", None if leaves else "noop"), ended=RuntimeError if leaves else 0)
 
     def test_e9_the_collector_itself_cannot_be_loaded(self):
         self.look("needs", ["github.pulls"])
         self.look("plain")
         self.enable("needs", "plain")
+        plain, fixed = Turn("plain", "noop", gets=[]), "the inputs could not be collected or written ({})"
         with mock.patch.dict(sys.modules, inputs=None):
-            code, out, outcomes = self.run_it()
-        self.assertEqual((code, outcomes), (1, {"needs": "failed", "plain": "noop"}))
-        self.assertRegex(out, r"needs: FAILED, \S")
-        self.assertEqual((self.hub.tries, self.started()), (0, ["plain"]))
+            self.assertLeft(Turn("needs", "failed", why=fixed.format("ModuleNotFoundError")), plain)
+        self.assertEqual(self.hub.tries, 0)
         self.look("other", ["github.pulls"])
         self.enable("needs", "other", "plain")
         for error in (OSError, RuntimeError):
-            fixed = f"the inputs could not be collected or written ({error.__name__})"
+            told = fixed.format(error.__name__)
             # The token is not read before cleaner.collect is called, and from there on no error's text is shown.
-            for owner, name, text, reason in ((cleaner, "hand_over", "some words", "some words"), (cleaner, "collect", TOKEN, fixed),
-                                              (inputs, "collect", TOKEN, fixed), (cleaner, "repo_name", TOKEN, fixed)):
+            for owner, name, text, reason in ((cleaner, "hand_over", "some words", "some words"), (cleaner, "collect", TOKEN, told),
+                                              (inputs, "collect", TOKEN, told), (cleaner, "repo_name", TOKEN, told)):
                 with self.subTest(error=error, place=(owner.__name__, name)):
                     self.fresh()
                     with self.failing(lambda: error(text), owner, name):
-                        code, out, outcomes = self.run_it()
-                    self.assertEqual((code, outcomes), (1, {"needs": "failed", "other": "noop", "plain": "noop"}))
-                    self.assertIn(f"needs: FAILED, {reason}\n", out)
-                    kept = [file.read_text() for file in cleaner.RUNS.iterdir()]
-                    self.assertNotIn(TOKEN, "".join([out, *kept]))
-                    self.assertEqual((self.hub.documents().count(inputs.START), self.started()), (1, ["other", "plain"]))
+                        self.assertLeft(Turn("needs", "failed", why=reason), Turn("other", "noop", FIRST, ["pulls"]), plain)
 
     def test_e9_an_error_that_holds_the_token_is_told_by_its_type(self):
         self.look("needs", ["github.pulls"])
@@ -1403,13 +1527,11 @@ class Inputs(Base):
                 with self.subTest(level=level, variable=variable, error=error, place=place[1]), \
                         mock.patch.dict(os.environ, {"GH_TOKEN": "", "GITHUB_TOKEN": ""} | {variable: TOKEN}):
                     self.fresh().head = self.git("rev-parse", "HEAD").strip()
-                    with self.failing(lambda: error(f"with {TOKEN} in it"), *place):
-                        code, out, outcomes = self.run_it()
-                    self.assertEqual((code, outcomes), (1, {"needs": "failed", "other": "noop"}))
                     # What read raises reaches the turn as the reason of a missing section, inside a Refused.
-                    self.assertIn(f"needs: FAILED, {'Refused' if error is inputs.Incomplete else error.__name__}\n", out)
-                    self.assertNotIn(TOKEN, "".join([out, *(file.read_text() for file in cleaner.RUNS.iterdir())]))
-                    self.assertEqual(self.started(), ["other"])
+                    begun, told = (["START"], "Refused") if error is inputs.Incomplete else ([], error.__name__)
+                    with self.failing(lambda: error(f"with {TOKEN} in it"), *place):
+                        self.assertLeft(Turn("needs", "failed", begun, why=told), level=level, *[
+                            Turn("other", "noop", [*([] if begun else ["START"]), *ASKS["issues"]], ["issues"])])
 
     def test_t1_t2_the_token(self):
         self.look("needs", ["github.pulls"])
@@ -1423,10 +1545,9 @@ class Inputs(Base):
                         os.environ.pop(name)
                         if value is not None:
                             os.environ[name] = value
-                    code, out, outcomes = self.run_it()
-                self.assertEqual((code, outcomes), (1, {"needs": "failed", "plain": "noop"}))
-                self.assertIn("set GH_TOKEN or GITHUB_TOKEN", out)
-                self.assertEqual((self.hub.tries, self.started()), (0, ["plain"]))
+                    self.assertLeft(Turn("needs", "failed", why="github.pulls was not collected: set GH_TOKEN or GITHUB_TOKEN"),
+                                    Turn("plain", "noop", gets=[]))
+                self.assertEqual(self.hub.tries, 0)
         for first, second, sent in (("one", "two", "one"), ("", "two", "two")):
             with self.subTest(sent), mock.patch.dict(os.environ, GH_TOKEN=first, GITHUB_TOKEN=second):
                 self.fresh()
@@ -1454,32 +1575,25 @@ class Inputs(Base):
         self.assertEqual([private in text for private in (TOKEN, "ANOTHER", "private-value")], [False] * 3)
 
     def three(self):
-        """R1's cleaners, and where each leaves its file."""
-        files = {}
-        for name, needs in (("first", ["github.pulls"]), ("second", ["github.pulls", "github.branches"])):
-            code, files[name] = self.copied(name)
-            self.look(name, needs, code)
+        """R1's cleaners."""
+        self.look("first", ["github.pulls"])
+        self.look("second", ["github.pulls", "github.branches"])
         self.look("third", None, "print(os.path.lexists('.cleaners-input'))")
         self.enable("first", "second", "third")
-        return files
 
     def test_r1_one_collection_and_a_file_for_each(self):
-        files = self.three()
-        self.assertEqual(self.run_it()[2], {"first": "noop", "second": "noop", "third": "reported"})
-        self.assertEqual([len(self.hub.variables(document)) for document in
-                          (inputs.START, inputs.PULLS, inputs.BRANCHES, inputs.ISSUES, inputs.MILESTONES)], [1, 2, 2, 0, 0])
-        top = {"schema", "repo", "collected_at", "default_branch"}
-        self.assertEqual(json.loads(files["first"].read_text()).keys(), top | {"pulls"})
-        self.assertEqual(json.loads(files["second"].read_text()).keys(), top | {"pulls", "branches"})
-        self.assertEqual([note.read_text() for note in cleaner.RUNS.glob("*.txt")], ["False\n"])
+        self.three()
+        self.assertLeft(Turn("first", "noop", FIRST, ["pulls"]),
+                        Turn("second", "noop", ASKS["branches"], ["pulls", "branches"]),
+                        Turn("third", "reported", gets=[], found="False"))
 
     def test_r2_a_section_that_is_missing_fails_only_who_needs_it(self):
         self.three()
-        self.hub.branches[0]["rules"] = None
-        code, out, outcomes = self.run_it()
-        self.assertEqual((code, outcomes), (1, {"first": "noop", "second": "failed", "third": "reported"}))
-        self.assertIn("github.branches was not collected", out)
-        self.assertEqual(self.started(), ["first", "third"])
+        self.hub.branches[0]["rules"] = None  # seen once both pages of branches are there
+        self.assertLeft(Turn("first", "noop", FIRST, ["pulls"]),
+                        Turn("second", "failed", ASKS["branches"][:2],
+                             why="github.branches was not collected: no usable answer from GitHub (TypeError)"),
+                        Turn("third", "reported", gets=[], found="False"))
 
     def test_r3_a_cleaner_that_will_not_run_asks_for_nothing(self):
         for name in ("off", "high", "mute"):
@@ -1517,25 +1631,15 @@ class Inputs(Base):
         self.look("plain")
         self.enable("plain", "look")
         card = lambda path, **_: path.parent.name == "plain"
-        for number in (1, 2):
-            for level in ("shadow", "report"):
-                with self.subTest(number=number, level=level):
-                    self.fresh()
-                    self.enable("plain", "look", level=level)
-                    with self.failing(lambda: OSError("disk unavailable"), pathlib.Path, "read_text", card, number):
-                        code, out, outcomes = self.run_it()
-                    self.assertEqual((code, outcomes), (1, {"plain": "failed", "look": "noop"}))
-                    self.assertIn("plain: FAILED, disk unavailable", out)
-                    self.assertEqual((self.started(), {call[1] for call in self.hub.sent}), (["look"], {"/graphql"}))
-                    self.fresh()
-                    with self.failing(OSError, pathlib.Path, "read_text", card, number):
-                        self.assertEqual(self.run_it()[::2], (0, {"plain": "noop", "look": "noop"}))
-                    self.assertEqual(self.started(), ["look"])
-                    self.fresh()
-                    with self.failing(RuntimeError, pathlib.Path, "read_text", card, number), self.assertRaises(RuntimeError):
-                        self.run_it()
-                    self.assertEqual((self.ledger(), self.hub.tries), ([], 0))
-                    self.fresh()
+        look = Turn("look", "noop", FIRST, ["pulls"])
+        for number, level, (error, ended, *turns) in itertools.product((1, 2), ("shadow", "report"), (
+                (lambda: OSError("disk unavailable"), 1, Turn("plain", "failed", why="disk unavailable"), look),
+                (OSError, 0, Turn("plain", "noop"), look), (RuntimeError, RuntimeError, Turn("plain", None)))):
+            with self.subTest(number=number, level=level, ended=ended):
+                self.fresh()
+                self.enable("plain", "look", level=level)
+                with self.failing(error, pathlib.Path, "read_text", card, number):
+                    self.assertLeft(*turns, level=level, ended=ended)
 
     def test_r9_a_card_the_parser_gives_up_on_ends_the_command_as_before(self):
         self.look("first", ["github.pulls"])
@@ -1545,10 +1649,7 @@ class Inputs(Base):
             with self.subTest(level):
                 self.fresh()
                 self.enable("first", "deep", "last", level=level)
-                with self.assertRaises(RecursionError):
-                    self.run_it()
-                self.assertEqual(([entry["cleaner"] for entry in self.ledger()], self.started()), (["first"], ["first"]))
-                self.assertEqual({call[1] for call in self.hub.sent}, {"/graphql"})
+                self.assertLeft(Turn("first", "noop", FIRST, ["pulls"]), Turn("deep", None), level=level, ended=RecursionError)
 
     def test_n4_an_error_that_says_a_file_is_not_there(self):
         """At the look for a tracked file such an error is the answer that the file is gone, as before."""
@@ -1587,17 +1688,14 @@ class Inputs(Base):
                 self.fresh()
                 self.enable("first", "second", level=level)
                 with self.failing(cleaner.Refused, cleaner, "git", origin):
-                    code, out, outcomes = self.run_it()
-                self.assertEqual((code, outcomes), (1, {"first": "failed", "second": "noop"}))
-                self.assertIn("first: FAILED, github.pulls was not collected: the repo's origin is not a github.com repo", out)
-                self.assertEqual((self.hub.documents().count(inputs.START), self.started()), (1, ["second"]))
+                    self.assertLeft(Turn("first", "failed", why="github.pulls was not collected: the repo's origin is not a "
+                                         "github.com repository"), Turn("second", "noop", FIRST, ["pulls"]), level=level)
 
     def test_l5_at_most_four_turns_ask(self):
         """One error at any call that inputs.collect makes, from the first turn on, in five turns whose requests take 299 s."""
-        names = ("first", "second", "third", "fourth", "fifth")
-        for name, need in zip(names, ("pulls", "pulls", "issues", "milestones", "branches")):
-            self.look(name, [f"github.{need}"])
-        self.enable(*names)
+        needs = {"first": ["pulls"], "second": ["pulls"], "third": ["issues"], "fourth": ["milestones"], "fifth": ["branches"]}
+        self.cards(needs)
+        self.enable(*needs)
         self.quick(found="")
         turns = {}
 
@@ -1606,40 +1704,43 @@ class Inputs(Base):
             self.clock.sleep(299)
 
         def go(*fault):
+            """One such run. START and pulls share a turn, so the answer to pulls comes after that turn's time."""
             turns.clear()
             self.fresh().before = ask
             self.hub.pulls = self.hub.issues = self.hub.milestones = self.hub.branches = []
-            return self.swept(self.run_it, *fault)
-        (code, _, outcomes), places = go()
-        # START and pulls share a turn, so the answer to pulls comes after that turn's time.
-        self.assertEqual((code, outcomes, len(turns)),
-                         (1, dict.fromkeys(names, "noop") | dict.fromkeys(("first", "second"), "failed"), 4))
-        places = [place for place in places if place[1:3] == ("inputs", "collect")]
-        self.assertReaches(places, ("collect", "attempt"), ("collect", "strftime"))
-        for place in places:
+            self.assertTurns(needs, places, *fault, asks={section: [section.upper()] for section in SECTIONS},
+                             late=inputs.LIMIT)
+            self.assertLessEqual(len(turns), 4)
+            self.assertTrue(all(start - starts[0] <= 300 for starts in turns.values() for start in starts))
+        places = {}
+        go()
+        self.assertEqual(len(turns), 4)
+        mine = [place for place in places if place[1:3] == ("inputs", "collect")]
+        self.assertReaches(mine, ("collect", "attempt"), ("collect", "strftime"))
+        for place in mine:
             with self.subTest(place):
-                self.assertEqual(go(place, RuntimeError)[0][0], 1)
-                self.assertLessEqual(len(turns), 4)
-                self.assertTrue(all(start - starts[0] <= 300 for starts in turns.values() for start in starts))
-                self.assertEqual(len(self.hub.documents()), len(set(self.hub.documents())))
+                go(place, RuntimeError)
 
     def test_r7_r8_l5_one_memory_for_the_run(self):
         """What a turn asked for, good or failed, is not asked for again, and no clock runs while a detector works."""
-        for name, needs in (("a", ["github.pulls"]), ("b", ["github.pulls", "github.issues"]), ("c", ["github.issues"]),
-                            ("d", ["github.pulls"])):
-            self.look(name, needs)
-        self.look("plain")
-        self.enable("a", "b", "plain", "c", "d")
-        self.assertEqual(self.run_it()[2], dict.fromkeys(("a", "b", "plain", "c", "d"), "noop"))
-        clean = [(call[2]) for call in self.hub.sent]
-        self.assertEqual(len(clean), len(set(clean)))
+        needs = {"a": ["pulls"], "b": ["pulls", "issues"], "plain": [], "c": ["issues"], "d": ["pulls"]}
+        self.cards(needs)
+        self.enable(*needs)
+        pulls, issues = ASKS["pulls"], ASKS["issues"]
+        usual = [Turn("a", "noop", ["START", *pulls], ["pulls"]), Turn("b", "noop", issues, ["pulls", "issues"]),
+                 Turn("plain", "noop", gets=[]), Turn("c", "noop", gets=["issues"]), Turn("d", "noop", gets=["pulls"])]
+        self.assertLeft(*usual)
+
+        def without_pulls(reason, asks):
+            why = f"github.pulls was not collected: {reason}"
+            self.assertLeft(Turn("a", "failed", ["START", *asks], why=why), Turn("b", "failed", issues, why=why),
+                            *usual[2:4], Turn("d", "failed", why=why))
         self.fresh().fail = {2: ("status", 500)}  # pulls, in the turn of a
-        code, _, outcomes = self.run_it()
-        self.assertEqual((code, outcomes), (1, {"a": "failed", "b": "failed", "plain": "noop", "c": "noop", "d": "failed"}))
-        self.assertEqual([self.hub.documents().count(d) for d in (inputs.START, inputs.PULLS)], [1, 1])
+        without_pulls("GitHub answered with status 500", pulls[:1])
         self.fresh().fail = {1: ("status", 500)}  # START
-        self.assertEqual(self.run_it()[2], {"a": "failed", "b": "failed", "plain": "noop", "c": "failed", "d": "failed"})
-        self.assertEqual(self.hub.tries, 1)
+        why = {section: f"github.{section} was not collected: GitHub answered with status 500" for section in SECTIONS}
+        self.assertLeft(Turn("a", "failed", ["START"], why=why["pulls"]), Turn("b", "failed", why=why["pulls"]), usual[2],
+                        Turn("c", "failed", why=why["issues"]), Turn("d", "failed", why=why["pulls"]))
         self.fresh()
         real = cleaner.detect
 
@@ -1647,10 +1748,10 @@ class Inputs(Base):
             self.clock.now += 299
             return real(name, folder, paths)
         with mock.patch.object(cleaner, "detect", slow):
-            self.assertEqual(self.run_it()[2], dict.fromkeys(("a", "b", "plain", "c", "d"), "noop"))
+            self.assertLeft(*usual, start="2026-12-29T03:09:58Z")  # after the two planted cases of a
         self.fresh()
         self.hub.before = lambda number: number == 2 and self.clock.sleep(301)
-        self.assertEqual(self.run_it()[2], {"a": "failed", "b": "failed", "plain": "noop", "c": "noop", "d": "failed"})
+        without_pulls(inputs.LIMIT, pulls[:1])
 
     def test_a9_a_planted_refusal_keeps_its_reason_in_a_run(self):
         Base.make(self, "plain", "import sys; sys.exit('no idea')")
@@ -1669,26 +1770,16 @@ class Inputs(Base):
             with self.subTest(level):
                 self.fresh()
                 self.enable("look", level=level)
-                state = lambda: (self.git("status", "--porcelain", "--ignored"),
-                                 sorted(path.name for path in self.repo.iterdir()))
-                before = state()
-                code, out, outcomes = self.run_it()
-                self.assertEqual((code, outcomes), (0, {"look": "reported"}), out)
+                self.assertLeft(Turn("look", "reported", FIRST, ["pulls"], "found it"), level=level)
                 snapshot = json.loads(file.read_text())
                 self.assertEqual((snapshot["schema"], len(snapshot["pulls"])), ("cleaners.github/1", 3))
-                self.assertEqual(state(), before)
-                calls = [call[:2] for call in self.hub.sent]
-                read = calls.count(("POST", "/graphql"))
-                self.assertEqual(calls[:read], [("POST", "/graphql")] * read)
-                self.assertEqual([method for method, _ in calls[read:]], ["GET", "GET", "POST"] if level == "report" else [])
-                self.assertEqual(calls[-1][1], "/repos/Team/project/issues" if level == "report" else "/graphql")
 
     def test_w6_a_missing_section_sends_no_report(self):
         self.look("look", ["github.issues"], "print('found it')")
         self.enable("look", level="report")
         self.hub.fail = {2: ("status", 500)}
-        self.assertEqual(self.run_it()[2], {"look": "failed"})
-        self.assertEqual([call[:2] for call in self.hub.sent], [("POST", "/graphql")] * 2)
+        self.assertLeft(Turn("look", "failed", ["START", "ISSUES"], why="github.issues was not collected: GitHub answered with "
+                             "status 500"), level="report")
 
     def test_w4_a_collection_is_not_the_send_of_a_report(self):
         import delivery
@@ -1749,12 +1840,9 @@ class Inputs(Base):
                 with self.subTest(where, error=error):
                     self.fresh()
                     with mock.patch.object(cleaner, "open", opening, create=True), mock.patch.object(os, "mkdir", making):
-                        code, out, outcomes = self.run_it()
+                        self.assertLeft(Turn("first", "failed", FIRST, why="the inputs could not be collected or written "
+                                             f"({error.__name__})"), Turn("second", "noop", gets=["pulls"]))
                     self.assertEqual(hits, [where])
-                    self.assertEqual((code, outcomes), (1, {"first": "failed", "second": "noop"}))
-                    self.assertIn(f"the inputs could not be collected or written ({error.__name__})", out)
-                    self.assertNotIn(WORDS, out)
-                    self.assertEqual(self.started(), ["second"])
 
     def stuck(self, error):
         """The temporary folder of the target's copy is removed, and then says it was not."""
@@ -1770,9 +1858,7 @@ class Inputs(Base):
         self.look("look", ["github.pulls"])
         self.enable("look")
         with self.stuck(OSError("it is still there")):
-            code, out, outcomes = self.run_it()
-        self.assertEqual((code, outcomes, self.started()), (1, {"look": "failed"}, ["look"]))
-        self.assertIn("it is still there", out)
+            self.assertLeft(Turn("look", "failed", FIRST, ["pulls"], why="it is still there"))
 
     def test_f2_a_check_that_failed_after_its_findings_sends_nothing(self):
         self.look("needs", ["github.pulls"], "print('found it')")
@@ -1784,120 +1870,77 @@ class Inputs(Base):
                           cleaner.Refused()):
                 with self.subTest(name, level=level, error=error), self.stuck(error):
                     self.fresh().head = self.git("rev-parse", "HEAD").strip()
-                    code, out, outcomes = self.run_it()
-                    self.assertEqual((code, outcomes, self.started()), (1, {name: "failed"}, [name]))
-                    self.assertIn(f"{name}: FAILED, {str(error) or type(error).__name__}", out)
-                    self.assertEqual([note.read_text() for note in cleaner.RUNS.glob("*.txt")],
-                                     ["found it\n"] if name == "needs" else [])
-                    self.assertEqual({call[:2] for call in self.hub.sent}, {("POST", "/graphql")})
+                    self.assertLeft(Turn(name, "failed", FIRST, ["pulls"], "found it" if name == "needs" else "",
+                                         str(error) or type(error).__name__), level=level)
         # Near miss: without inputs it ends as before them, by the kind of the error and by what was found.
         self.look("clean")
-        for name, lines in (("plain", ["found it\n"]), ("clean", [])):
+        for name, found in (("plain", "found it"), ("clean", "")):
             for level in ("shadow", "report"):
                 self.enable(name, level=level)
                 for error in (OSError("it is still there"), OSError(), RuntimeError("it is still there"), RuntimeError()):
                     with self.subTest(name, level=level, error=error), self.stuck(error):
                         self.fresh().head = self.git("rev-parse", "HEAD").strip()
                         if isinstance(error, RuntimeError):
-                            with self.assertRaises(RuntimeError):
-                                self.run_it()
-                            self.assertEqual((self.ledger(), cleaner.RUNS.exists(), self.hub.tries), ([], False, 0))
+                            self.assertLeft(Turn(name, None, gets=[]), level=level, ended=RuntimeError)
                             continue
-                        end = "failed" if str(error) else "reported" if lines else "noop"
-                        self.assertEqual(self.run_it()[::2], (int(end == "failed"), {name: end}))
-                        self.assertEqual([note.read_text() for note in cleaner.RUNS.glob("*.txt")], lines)
-                        self.assertEqual([call[0] for call in self.hub.sent],
-                                         ["GET", "GET", "POST"] if lines and level == "report" else [])
+                        end = "failed" if str(error) else "reported" if found else "noop"
+                        self.assertLeft(Turn(name, end, gets=[], found=found, why="" if found else str(error)), level=level)
+
+    def killed(self, wanted):
+        """The exit code of a run in a process of its own, killed when it reaches the wanted request or, with None, the detector."""
+        def child():
+            detect, reply = cleaner.detect, self.hub.reply
+
+            def dying(name, folder, paths):
+                if wanted is None and os.path.exists(os.path.join(folder, ".cleaners-input/github.json")):
+                    os.kill(os.getpid(), signal.SIGKILL)
+                return detect(name, folder, paths)
+
+            def noted(method, path, body):
+                if asked(method, path, body) == wanted:  # GitHub has the request, and the run waits for the answer
+                    os.kill(os.getpid(), signal.SIGKILL)
+                return reply(method, path, body)
+            cleaner.detect, self.hub.reply = dying, noted
+            tempfile.tempdir, os.environ["TMPDIR"] = None, str(self.folder / "temp")
+            self.command()
+        (self.folder / "temp").mkdir(exist_ok=True)
+        process = multiprocessing.get_context("fork").Process(target=child)
+        process.start()
+        process.join(30)
+        return process.exitcode
 
     def test_f3_a_killed_run_leaves_no_word(self):
         self.look("look", ["github.pulls"], "print('found it')")
         self.enable("look", level="report")
-        self.assertEqual(self.run_it()[2], {"look": "reported"})
-        requests = len(self.hub.documents())
-        temp, status = self.folder / "temp", self.git("status", "--porcelain", "--ignored")
-        temp.mkdir()
-
-        def die(where):
-            point.write_text(where)
-            os.kill(os.getpid(), signal.SIGKILL)
-        for number in [*range(1, requests + 1), "between"]:
-            with self.subTest(number):
+        asks = FIRST
+        self.assertLeft(Turn("look", "reported", asks, ["pulls"], "found it"), level="report")
+        for number, wanted in enumerate([*asks, None], 1):
+            with self.subTest(wanted):
                 self.fresh()
                 self.commit()
-                reported, point = self.folder / "reported", self.folder / "point"
-
-                def child():
-                    detect, reply = cleaner.detect, self.hub.reply
-
-                    def dying(name, folder, paths):
-                        if number == "between" and os.path.exists(os.path.join(folder, ".cleaners-input/github.json")):
-                            die("detector")
-                        return detect(name, folder, paths)
-                    cleaner.detect = dying
-
-                    def noted(method, path, body):
-                        if path != "/graphql":
-                            reported.touch()
-                        if len(self.hub.sent) == number:  # GitHub has the request, and the run waits for the answer
-                            die(f"request {number}")
-                        return reply(method, path, body)
-                    self.hub.reply = noted
-                    tempfile.tempdir, os.environ["TMPDIR"] = None, str(temp)
-                    self.call("run", self.repo)
-                process = multiprocessing.get_context("fork").Process(target=child)
-                process.start()
-                process.join(30)
-                self.assertEqual((process.exitcode, point.read_text()),
-                                 (-signal.SIGKILL, "detector" if number == "between" else f"request {number}"))
-                self.assertEqual((self.ledger(), list(cleaner.RUNS.glob("*")), self.started()), ([], [], []))
-                self.assertFalse(reported.exists())
-                self.assertEqual(self.git("status", "--porcelain", "--ignored"), status)
+                self.assertLeft(Turn("look", None, asks[:number]), level="report", ended=-signal.SIGKILL,
+                                run=lambda: self.killed(wanted))
 
     def test_f3_killed_in_the_second_turn(self):
         self.look("first", ["github.pulls"], "print('found it')")
         self.look("second", ["github.issues"], "print('found it')")
         self.enable("first", "second", level="report")
-        temp = self.folder / "temp"
-        temp.mkdir()
-        point = self.folder / "point"
-
-        def child():
-            reply = self.hub.reply
-
-            def noted(method, path, body):
-                with point.open("a") as file:
-                    file.write(path + "\n")
-                if path == "/graphql" and json.loads(body)["query"] == inputs.ISSUES:
-                    os.kill(os.getpid(), signal.SIGKILL)
-                return reply(method, path, body)
-            self.hub.reply = noted
-            tempfile.tempdir, os.environ["TMPDIR"] = None, str(temp)
-            self.call("run", self.repo)
-        process = multiprocessing.get_context("fork").Process(target=child)
-        process.start()
-        process.join(30)
-        self.assertEqual(process.exitcode, -signal.SIGKILL)
-        self.assertEqual([(e["cleaner"], e["outcome"]) for e in self.ledger()], [("first", "reported")])
-        self.assertEqual(self.started(), ["first"])
-        self.assertEqual(point.read_text().split().count("/repos/Team/project/issues"), 1)
+        self.assertLeft(Turn("first", "reported", FIRST, ["pulls"], "found it"), Turn("second", None, ["ISSUES"]),
+                        level="report", ended=-signal.SIGKILL, run=lambda: self.killed("ISSUES"))
 
     # The reserved name
 
     def reserve(self, level, commit, never=()):
-        """The run of a new target whose git holds what commit put there, by a cleaner with inputs and by one without."""
+        """A new target whose git holds what commit put there, for a cleaner with inputs and for one without."""
         self.fresh_repo()
         self.enable("needs", "plain", level=level, never=never)
         commit()
         self.commit()
-        return self.run_it()
 
-    def assertReserved(self, ran, reason="something named .cleaners-input,"):
-        code, out, outcomes = ran
-        self.assertEqual((code, outcomes), (1, {"needs": "failed", "plain": "failed"}), out)
-        self.assertEqual(out.count("FAILED, "), 2)
-        self.assertEqual(out.count(reason), 2)
-        self.assertEqual(self.started(), [])
-        self.assertEqual({call[1] for call in self.hub.sent} - {"/graphql"}, set())
+    def assertReserved(self, level):
+        why = "the target tracks something named .cleaners-input, a name reserved for the collected inputs"
+        self.assertLeft(Turn("needs", "failed", why=why), Turn("plain", "failed", why=why), level=level)
+        self.assertEqual(self.hub.tries, 0)
 
     def test_g1_g2_a_target_that_tracks_the_reserved_name(self):
         self.look("needs", ["github.pulls"])
@@ -1922,7 +1965,8 @@ class Inputs(Base):
         for level in ("shadow", "report"):
             for shape, commit, never in shapes:
                 with self.subTest(ascii(shape), level=level):
-                    self.assertReserved(self.reserve(level, commit, never))
+                    self.reserve(level, commit, never)
+                    self.assertReserved(level)
 
     def test_g1_an_empty_folder_in_a_commit(self):
         self.look("needs", ["github.pulls"])
@@ -1938,7 +1982,8 @@ class Inputs(Base):
             self.git("update-ref", "HEAD", commit)
             self.commit = lambda: setattr(self.hub, "head", commit)
         self.addCleanup(lambda: self.__dict__.pop("commit", None))
-        self.assertReserved(self.reserve("report", empty))
+        self.reserve("report", empty)
+        self.assertReserved("report")
 
     def test_g1_the_names_cannot_be_checked(self):
         """The listing, the look at the names and what each calls break once without a word, for either cleaner."""
@@ -1952,12 +1997,11 @@ class Inputs(Base):
                 for place, error in itertools.product(places, (OSError, RuntimeError, cleaner.Refused)):
                     with self.subTest(level=level, name=name, place=place[1], error=error):
                         self.fresh().head = self.git("rev-parse", "HEAD").strip()
+                        usual = {"needs": Turn("needs", "noop", FIRST, ["pulls"]),
+                                 "plain": Turn("plain", "noop", gets=[])}
                         with self.failing(error, *place):
-                            code, out, outcomes = self.run_it()
-                        self.assertEqual((code, outcomes), (1, {name: "failed", other: "noop"}))
-                        self.assertIn(f"{name}: FAILED, the reserved name could not be checked ({error.__name__})", out)
-                        self.assertEqual(self.started(), [other])
-                        self.assertEqual({call[:2] for call in self.hub.sent}, set() if name == "needs" else {("POST", "/graphql")})
+                            self.assertLeft(Turn(name, "failed", why=f"the reserved name could not be checked ({error.__name__})"),
+                                            usual[other], level=level)
 
     def test_g3_g5_names_that_only_look_alike(self):
         code, file = self.copied()
@@ -1972,9 +2016,8 @@ class Inputs(Base):
         for level in ("shadow", "report"):
             for shape, commit in (("alike", lambda: self.add(dict.fromkeys(names, "x"))), ("untracked", untracked)):
                 with self.subTest(shape, level=level):
-                    code, out, outcomes = self.reserve(level, commit)
-                    self.assertEqual((code, outcomes), (0, {"needs": "noop", "plain": "noop"}), out)
-                    self.assertEqual(self.started(), ["needs", "plain"])
+                    self.reserve(level, commit)
+                    self.assertLeft(Turn("needs", "noop", FIRST, ["pulls"]), Turn("plain", "noop", gets=[]), level=level)
                     self.assertEqual(json.loads(file.read_text())["schema"], "cleaners.github/1")
 
     def test_g7_the_file_is_not_listed(self):
@@ -1989,7 +2032,8 @@ class Inputs(Base):
             self.git("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},module")
         for level in ("shadow", "report"):
             with self.subTest(level):
-                self.assertEqual(self.reserve(level, more)[0], 0)
+                self.reserve(level, more)
+                self.assertEqual(self.run_it()[0], 0)
                 self.assertEqual(sorted(listed.read_text().splitlines()),
                                  [".cleaners.toml", "README.md", "b.md", "docs/deep/a.md", "link", "module"])
 
@@ -2073,16 +2117,16 @@ class Inputs(Base):
                 monitoring.set_events(tool, 0)
                 monitoring.free_tool_id(tool)
 
-    def swept(self, run, meant=None, error=None):
-        """(what run returns or the error that left it, the places it reached). At the place that was meant it raises error.
+    def swept(self, run, places, meant=None, error=None):
+        """What run returns, or the error that left it. places gets each place it reached, with how many lines the log had then.
 
-        A place counts once in each turn, at its first call.
+        At the place that was meant it raises error instead. A place counts once in each turn, at its first call.
         """
-        places, fired = {}, []
+        fired = []
 
         def reached(place):
             if meant is None:
-                places.setdefault(place)
+                places.setdefault(place, self.noted)
             elif place == meant and not fired:
                 fired.append(place)
                 raise error()
@@ -2092,7 +2136,7 @@ class Inputs(Base):
             except (OSError, RuntimeError) as left:
                 ended = type(left)
         self.assertEqual(fired, [meant] if meant else [])
-        return ended, list(places)
+        return ended
 
     def assertReaches(self, places, *calls):
         """The list holds these calls, before and after. The profiler of Python 3.11 says nothing of a type."""
@@ -2101,27 +2145,15 @@ class Inputs(Base):
             if hasattr(sys, "monitoring") or not of_a_type:
                 self.assertLessEqual({(function, name, "before"), (function, name, "after")}, listed)
 
-    def quick(self, found="found it\n"):
-        """Answer for the detectors, with a small environment and without what comes after the stretch.
-
-        Returns what each detector that started on the target was given, as {cleaner: the keys of its file, or None}.
-        """
-        real, given = subprocess.run, {}
-
-        def run(command, *args, **more):
-            if not command[-1].endswith("detect.py"):
-                return real(command, *args, **more)
-            folder, answer = pathlib.Path(more["cwd"]), found
-            if (folder / ".cleaners.toml").exists():
-                file = folder / ".cleaners-input/github.json"
-                given[pathlib.Path(command[-1]).parent.name] = set(json.loads(file.read_text())) if file.exists() else None
-            else:
-                answer = "README.md\n" if (folder / "README.md").exists() else ""
-            return subprocess.CompletedProcess(command, 0, answer, "")
+    def quick(self, found):
+        """Answer for the detectors, with a small environment and without what comes after the stretch."""
+        self.found = found
         self.patch(mock.patch.dict(os.environ, {"PATH": os.environ["PATH"], "GH_TOKEN": TOKEN}, clear=True))
-        self.patch(mock.patch.object(subprocess, "run", run))
         self.patch(mock.patch.multiple(cleaner, version=lambda: "unknown", is_evidence=lambda *_: False))
-        return given
+
+    def cards(self, needs):
+        for name, sections in needs.items():
+            self.look(name, [f"github.{section}" for section in sections] or None)
 
     def spread(self, check, cases):
         """check(*case) for each case, in up to eight processes, each with a folder of its own for what a run leaves."""
@@ -2149,123 +2181,132 @@ class Inputs(Base):
         wrong = [text for _, texts in answers for text in texts]
         self.assertEqual(len(wrong), 0, "\n".join(wrong[:5]))
 
-    TURNS = {"needs": ["github.pulls"], "plain": None, "both": ["github.pulls", "github.issues"], "other": None}
+    def assertTurns(self, needs, places, place=None, error=OSError, level="shadow", asks=ASKS, late=""):
+        """A run of cleaners with these needs, {name: sections}, leaves what section 1 of the record gives for one error at place.
+
+        Without a place nothing goes wrong, and places, {}, is filled with the calls of that run. late is why a section that is
+        asked for in START's turn is missing.
+        """
+        at, turns, memory = [*places].index(place) if place else None, [], {}  # {section settled: why it is missing, or ""}
+        kind, says, leaves = type(error()).__name__, str(error()), isinstance(error(), RuntimeError)
+        found = self.found.strip()
+
+        def step(function, name, moment="before"):
+            return next(index for index, (turn, _, code, _, called, when) in enumerate(places)
+                        if (turn, code.split(".")[0], called, when) == (place[0], function, name, moment))
+
+        def why():
+            section = next(filter(memory.get, needs[name]), None)
+            return section and f"github.{section} was not collected: {memory[section]}"
+        for name in [*needs][:place[0]] if place and type(place[0]) is int else needs:  # P1 stops at the turns done
+            lacks = [section for section in needs[name] if section not in memory]
+            if not place or place[0] != name or (place[2], place[4]) == ("read", "close"):
+                asked = ["START"] if lacks and not memory else []
+                memory |= dict.fromkeys(lacks, late if asked else "")
+                asked += [ask for section in lacks for ask in asks[section]]
+                turns.append(Turn(name, "failed", asked, why=why()) if why() else
+                             Turn(name, "reported" if found else "noop", asked, needs[name], found))
+                continue
+            # The turn of the error: what the clean run had noted in it by then, and no more.
+            log = [line for line in self.clean[:places[place]] if line[0] == len(turns)]
+            asked, gets = [line[1] for line in log if line[1] != "detector"], needs[name] if "detector" in str(log) else None
+            leaving = at >= step("run_one", "__exit__")
+            first = step("run_one", "committed_names" if level == "report" else "has_reserved")
+            if first <= at <= step("run_one", "has_reserved", "after"):  # P3
+                turns.append(Turn(name, "failed", asked, why=f"the reserved name could not be checked ({kind})"))
+            elif not needs[name]:  # P2 and P4 without inputs
+                end = None if leaves else "failed" if says else "reported" if leaving and found else "noop"
+                kept = found if leaving and end else ""
+                turns.append(Turn(name, end, gets=gets, found=kept, why="" if kept else says))
+                if leaves:
+                    break
+            else:
+                caught = False
+                for number, one in enumerate(steps := ([] if memory else ["start"]) + lacks):
+                    begun, done = step("collect", one), step("collect", one, "after")
+                    if at < begun - 1:  # not even the call of attempt was reached
+                        break
+                    # attempt returns some calls later when it has a reason to tell; its place is listed for the first section only.
+                    if at > next((index for index, place in enumerate(places) if index > done
+                                  and (place[0], place[2], *place[4:]) == (name, "collect", "attempt", "after")), done):
+                        memory |= {} if one == "start" else {one: late if "start" in steps else ""}
+                        continue
+                    caught = begun <= at <= done
+                    reason = f"no usable answer from GitHub ({kind})" if caught else inputs.CUT
+                    memory |= dict.fromkeys(SECTIONS if one == "start" else [one], reason)
+                    if caught and one != "start":  # each section is on its own
+                        memory |= dict.fromkeys(steps[number + 1:], "")
+                        asked += [ask for section in steps[number + 1:] for ask in asks[section]]
+                    break
+                inside = step("hand_over", "collect") <= at < step("run_one", "hand_over", "after")
+                turns.append(Turn(name, "failed", asked, gets, found if leaving else "", why() if caught else
+                                  f"the inputs could not be collected or written ({kind})" if inside else says or kind))
+        ended, printed = None, []
+        if place and type(place[0]) is int:  # P1
+            ended, printed = (RuntimeError, []) if leaves else (1, [says])
+        elif turns[-1].end is None:
+            ended = RuntimeError
+        self.assertLeft(*turns, level=level, ended=ended, printed=printed,
+                        run=lambda: self.swept(self.command, places, place, error))
+        if not place:
+            self.clean = [json.loads(line) for line in (cleaner.RUNS.parent / "log").read_text().splitlines()]
+
+    CARDS = {"needs": ["pulls"], "plain": [], "both": ["pulls", "issues"], "other": [], "few": ["issues"]}
+    ORDERS = ("needs", "plain", "both"), ("plain", "needs", "other"), ("both", "few")
 
     def test_n1_n2_one_error_at_each_call_of_a_run(self):
-        given = self.quick()
-        for name, needs in self.TURNS.items():
-            self.look(name, needs)
-        orders, targets, lists, cases = (("needs", "plain", "both"), ("plain", "needs", "other")), {}, {}, []
-        some = itertools.cycle(self.ERRORS)
-        for level, order in itertools.product(("shadow", "report"), orders):
+        self.quick(found="found it\n")
+        self.cards(self.CARDS)
+        runs, cases, some, seen = {}, [], itertools.cycle(range(4)), collections.defaultdict(set)
+        for where in itertools.product(("shadow", "report"), self.ORDERS):
+            level, order = where
+            needs = {name: self.CARDS[name] for name in order}
             self.fresh_repo()
             self.enable(*order, level=level)
-            where = level, order
-            targets[where] = self.repo, self.hub.head
+            head = self.hub.head
             for _ in range(2):  # the first run of a process makes a few calls of its own
-                self.fresh().head = targets[where][1]
-                (code, _, outcomes), places = self.swept(self.run_it)
-                self.assertEqual((code, outcomes), (0, dict.fromkeys(order, "reported")))
-            lists[where] = places
-            self.assertReaches(places, ("run", "run_one"), ("load_card", "read_text"), ("is_case", "map", type),
-                               ("run_cases", "detect"), ("run_one", "list", type), ("has_reserved", "fold"),
-                               ("hand_over", "collect"), ("hand_over", "mkdir"), ("read", "request"), ("_is", "type", type),
-                               ("run_one", "__exit__"),
-                               ("is_plain_file", "lstat") if level == "shadow" else ("copy_commit", "int", type))
-            for place in places:
-                each = self.ERRORS if place[0] == order[0] or type(place[0]) is int else [next(some)]
-                cases += [(where, place, self.ERRORS.index(error)) for error in each]
+                self.fresh().head, places = head, {}
+                self.assertTurns(needs, places, level=level)
+            runs[where] = self.repo, head, needs, places, self.clean
+            if len(order) == 3:
+                self.assertReaches(places, ("run", "run_one"), ("load_card", "read_text"), ("is_case", "map", type),
+                                   ("run_cases", "detect"), ("run_one", "list", type), ("has_reserved", "fold"),
+                                   ("hand_over", "collect"), ("hand_over", "mkdir"), ("read", "request"), ("_is", "type", type),
+                                   ("run_one", "__exit__"),
+                                   ("is_plain_file", "lstat") if level == "shadow" else ("copy_commit", "int", type))
+            # The third order is there for what one turn's collection leaves to the next.
+            for place in places if len(order) == 3 else [place for place in places if place[1] == "inputs"]:
+                # All four errors where a call first shows for this level and kind of cleaner, or is the loop's; then one in turn.
+                call = level, place[0] if type(place[0]) is int else bool(needs[place[0]]), place[1:]
+                errors = [next(some)] if call in seen and type(place[0]) is not int else range(4)
+                seen[call] |= {*errors}
+                cases += [(where, place, number) for number in errors]
+        self.assertEqual({frozenset(errors) for errors in seen.values()}, {frozenset(range(4))})
 
         def check(where, place, number):
-            level, order = where
-            self.repo, head = targets[where]
+            self.repo, head, needs, places, self.clean = runs[where]
             self.fresh().head = head
-            given.clear()
-            error = self.ERRORS[number]()
-            ended, _ = self.swept(self.run_it, place, self.ERRORS[number])
-            leaves, says, kind = isinstance(error, RuntimeError), str(error), type(error).__name__
-            turn, places = place[0], lists[where]
-            at = places.index(place)
-            step = lambda function, name, moment, turn=turn: [
-                index for index, (of, _, code, _, called, when) in enumerate(places)
-                if (of, code.split(".")[0], called, when) == (turn, function, name, moment)]
-            sent = {json.loads(body)["title"].split()[1].rstrip(":") for method, path, body in self.hub.sent
-                    if (method, path) == ("POST", "/repos/Team/project/issues")}
-            asked = [call[2] for call in self.hub.graphql()]
-            self.assertEqual(len(asked), len(set(asked)))
-            for name, keys in given.items():
-                mine = {need.removeprefix("github.") for need in self.TURNS[name] or ()}
-                self.assertEqual(keys, mine | {"schema", "repo", "collected_at", "default_branch"} if mine else None)
-            ends = {entry["cleaner"]: entry["outcome"] for entry in self.ledger()}
-            notes = {file.stem.split("-")[-1] for file in cleaner.RUNS.glob("*.txt")}
-
-            if type(turn) is int:  # P1: the turns done stay, and no other begins
-                self.assertEqual(ended if leaves else ended[0], RuntimeError if leaves else 1)
-                done = dict.fromkeys(order[:turn], "reported")
-                self.assertEqual((ends, set(given), notes), (done, set(done), set(done)))
-                self.assertEqual(sent, set(done) if level == "report" else set())
-                return
-            first = step("run_one", "committed_names" if level == "report" else "has_reserved", "before")[0]
-            guard = first <= at <= step("run_one", "has_reserved", "after")[0]
-            leaving = at >= step("run_one", "__exit__", "before")[0]
-            needs, later = self.TURNS[turn], order[order.index(turn) + 1:]
-            expected = dict.fromkeys(order, "reported")
-            closing = place[2:] and (place[2], place[4]) == ("read", "close")
-            if needs and not closing:
-                expected[turn] = "failed"
-                tries = step("collect", "attempt", "before") + step("collect", "attempt", "after")
-                if "both" in later and tries and min(tries) <= at <= max(tries):
-                    expected["both"] = "failed"  # a section that failed is not asked for again
-            elif guard:
-                expected[turn] = "failed"
-            elif not needs:
-                expected[turn] = "failed" if says else "reported" if leaving else "noop"
-                if leaves:
-                    self.assertIs(ended, RuntimeError)
-                    expected = dict.fromkeys(order[:order.index(turn)], "reported")
-            self.assertEqual(ends, expected)
-            found = {name for name, end in ends.items() if end == "reported"} | ({turn} & set(ends) if leaving else set())
-            self.assertEqual(notes, found)
-            publishes = {name for name in found if ends[name] == "reported" or not self.TURNS[name]}
-            self.assertEqual(sent, publishes if level == "report" else set())
-            if leaves and not needs and not guard:
-                return
-            code, out, _ = ended
-            self.assertEqual(code, int("failed" in expected.values()))
-            if expected[turn] != "failed" or leaving and not needs:  # as before inputs, a run that found something says only that
-                return
-            reason, = re.findall(rf"^{turn}: FAILED, (.*)$", out, re.MULTILINE)
-            if guard:
-                self.assertEqual(reason, f"the reserved name could not be checked ({kind})")
-            elif needs and step("hand_over", "collect", "before")[0] <= at < step("run_one", "hand_over", "after")[0]:
-                self.assertRegex(reason, rf"^(the inputs could not be collected or written|github\.(pulls|issues) was not "
-                                         rf"collected: no usable answer from GitHub) \({kind}\)$")
-            else:
-                self.assertEqual(reason, says or kind)
+            self.assertTurns(needs, places, place, self.ERRORS[number], where[0])
         self.spread(check, cases)
 
     def test_n2_nothing_found(self):
         self.quick(found="")
-        for name, needs in self.TURNS.items():
-            self.look(name, needs)
-        for level in ("shadow", "report"):
-            self.fresh()
-            self.enable("needs", "plain", "both", level=level)
-            self.assertEqual(self.run_it()[::2], (0, dict.fromkeys(("needs", "plain", "both"), "noop")))
-            self.assertEqual({call[1] for call in self.hub.sent}, {"/graphql"})
+        self.cards(self.CARDS)
+        for level, order in itertools.product(("shadow", "report"), self.ORDERS):
+            with self.subTest(level=level, order=order):
+                self.fresh()
+                self.enable(*order, level=level)
+                self.assertTurns({name: self.CARDS[name] for name in order}, {}, level=level)
 
     def test_n3_an_error_before_the_first_turn(self):
         self.look("needs", ["github.pulls"])
         self.look("plain")
         self.enable("needs", "plain")
         for error in self.ERRORS:
+            leaves = isinstance(error(), RuntimeError)
             with self.failing(error, pathlib.Path, "read_text", lambda path, **_: path == self.repo / ".cleaners.toml"):
-                if isinstance(error(), RuntimeError):
-                    with self.assertRaises(RuntimeError):
-                        self.run_it()
-                else:
-                    self.assertEqual(self.run_it()[::2], (1, {}))
-            self.assertEqual((self.ledger(), self.hub.tries, self.started()), ([], 0, []))
+                self.assertLeft(ended=RuntimeError if leaves else 1, printed=[] if leaves else [str(error())])
+            self.assertEqual(self.hub.tries, 0)
 
     def test_s3_one_error_at_each_call_of_a_scheduled_turn(self):
         import routine
@@ -2278,39 +2319,38 @@ class Inputs(Base):
         at = lambda day: lambda: datetime(2026, 12, 27, 18, 0, 30, tzinfo=timezone.utc) + timedelta(days=day)
         ids = {}
 
-        def turn(name, *fault):
-            """(the slot, the outcomes in the ledger, the places reached) of the next day's turn."""
+        def turn(places, end, *fault):
+            """The next day's turn of a cleaner leaves this end, with its slot failed or as the ledger says. Nothing is printed."""
             self.fresh()
             cleaner.RUNS.mkdir()
-            state = cleaner.RUNS.parent / f"state-{name}"
+            state = cleaner.RUNS.parent / f"state-{end.name}"
             if state not in ids:
-                ids[state] = routine.enroll(state, self.repo, name, "0 18 * * *", at(0)), itertools.count(1)
+                ids[state] = routine.enroll(state, self.repo, end.name, "0 18 * * *", at(0)), itertools.count(1)
             id, days = ids[state]
             now = at(next(days))
-            ended, places = self.swept(lambda: routine.tick(state, id, now), *fault)
-            pair, = routine.status(state, now)
-            row = pair["slots"][-1]
-            self.assertEqual((row["state"], row["slot"]), (ended["state"], ended["slot"]))
-            return ((row["state"], bool(row["hold"]), row["transmission"]), [entry["outcome"] for entry in self.ledger()],
-                    [place for place in places if place[0] == name])
+
+            def run():
+                ended = self.swept(lambda: routine.tick(state, id, now), places, *fault)
+                pair, = routine.status(state, now)
+                row = pair["slots"][-1]
+                self.assertEqual((row["state"], row["slot"]), (ended["state"], ended["slot"]))
+                return row["state"], bool(row["hold"]), row["transmission"]
+            self.assertLeft(end, run=run, ended=(end.end or "failed", False, "not_sent"), printed=None)
         cases = []
-        for name, end, last in (("needs", "failed", "hand_over"), ("plain", "noop", "detect")):
+        for clean, last in ((Turn("needs", "failed"), "hand_over"), (Turn("plain", "noop", gets=[]), "detect")):
             for _ in range(2):
-                slot, ledger, places = turn(name)
-                self.assertEqual((slot, ledger), ((end, False, "not_sent"), [end]))
+                places = {}
+                turn(places, clean)
+            places = {place: noted for place, noted in places.items() if place[0] == clean.name}
             self.assertReaches(places, ("load_card", "read_text"), ("is_case", "map", type), ("run_one", "list", type),
                                ("is_plain_file", "lstat"), ("has_reserved", "fold"), ("run_one", "__exit__"), ("run_one", last))
             calls = [place[2:3] + place[4:] for place in places]
             guard = range(calls.index(("run_one", "has_reserved", "before")), calls.index(("run_one", "has_reserved", "after")) + 1)
-            cases += [(name, place, number, index in guard) for index, place in enumerate(places) for number in range(4)]
-
-        def check(name, place, number, guard):
-            slot, ledger, _ = turn(name, place, self.ERRORS[number])
-            self.assertEqual(slot, ("failed", False, "not_sent"))
-            leaves = name == "plain" and isinstance(self.ERRORS[number](), RuntimeError) and not guard
-            self.assertEqual(ledger, [] if leaves else ["failed"])
-            self.assertEqual(self.hub.tries, 0)
-        self.spread(check, cases)
+            for index, (place, noted) in enumerate(places.items()):
+                for number, error in enumerate(self.ERRORS):
+                    leaves = clean.name == "plain" and isinstance(error(), RuntimeError) and index not in guard
+                    cases.append((Turn(clean.name, None if leaves else "failed", gets=[] if noted else None), place, number))
+        self.spread(lambda end, place, number: turn({}, end, place, self.ERRORS[number]), cases)
 
 
 class Init(Base):
