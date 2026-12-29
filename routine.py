@@ -248,7 +248,9 @@ def _load(folder, create=False):
     except FileNotFoundError:
         if not create or not _absent(folder, "routine.db"):  # a state made anew would take the place of one that is there
             raise Refused(NO_STATE) from None
-        data = b""
+        data = None
+    if data == b"":  # SQLite would take it for a new state
+        raise Refused("the routine state in this folder is empty, so nothing is known of it")
     db = sqlite3.connect(":memory:", isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA temp_store = MEMORY")
@@ -1461,14 +1463,20 @@ def _moment(text):
 def _enrollments(folder, now):
     """{id: (cleaner, owner/repo in small letters, slots)} of the clock's pairs in this open state, retired ones too.
 
-    The slots are those of status at now, each with its day, whether the schedule has it, its row in starts and its writes.
-    Raises on anything in the state that cannot be read.
+    The slots are those of status at now, each with its day, whether the schedule has it and the state stores it, its row in
+    starts and its writes. Raises on anything in the state that cannot be read, on a key that a table has twice, on a row of
+    starts with no slot and on a hold that is neither 0 nor 1.
     """
-    if not os.stat("routine.db", dir_fd=folder).st_size:
-        raise Refused(NO_STATE)  # _load takes an empty file for a new state
     found = {}
     with contextlib.closing(_load(folder)) as db:
         if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise Refused(NO_STATE)
+        keys = {table: [tuple(row) for row in db.execute(f"SELECT {key} FROM {table}")] for table, key in (
+            ("pairs", "id"), ("clocks", "pair"), ("slots", "pair, slot"), ("starts", "pair, slot"))}
+        stored = set(keys["slots"])
+        # On the rows as they are stored, because from here on the last of two is kept and nobody meets a start with no slot.
+        if (any(len(set(rows)) != len(rows) for rows in keys.values()) or not stored.issuperset(keys["starts"])
+                or db.execute("SELECT 1 FROM slots WHERE hold IS NOT 0 AND hold IS NOT 1").fetchone()):
             raise Refused(NO_STATE)
         shown = {pair["id"]: pair for pair in status(_name(folder), lambda: now)}
         for row in db.execute("SELECT pair, target, enrolled FROM clocks LEFT JOIN pairs ON id = pair").fetchall():
@@ -1478,7 +1486,8 @@ def _enrollments(folder, now):
             starts = {start["slot"]: dict(start) for start in db.execute("SELECT * FROM starts WHERE pair = ?", (id,))}
             found[id] = pair["cleaner"], row["target"].lower(), [
                 slot | {"at": _now(lambda: datetime.fromisoformat(slot["slot"])), "expected": slot["slot"] in expected,
-                        "start": starts.get(slot["slot"], {}), "writes": _writes(folder, db, id, slot["slot"])}
+                        "stored": (id, slot["slot"]) in stored, "start": starts.get(slot["slot"], {}),
+                        "writes": _writes(folder, db, id, slot["slot"])}
                 for slot in pair["slots"]]
     return found
 
@@ -1551,6 +1560,8 @@ def proof(home, first, revision, ids, clock, daily=False):
             attempts, days = {}, {first + timedelta(days=number): [] for number in range(7)}
             with contextlib.suppress(Exception):  # without its attempts no day is complete
                 attempts = _attempts(folders[revision], id, _once_each)
+                if not attempts.keys() <= {slot["slot"] for slot in given[id][2] if slot["stored"]}:
+                    attempts = {}
             for name, state in states.items():
                 for other, (*same, slots) in state.items():
                     for slot in slots if pair == tuple(same) else ():
