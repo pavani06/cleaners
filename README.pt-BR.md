@@ -75,7 +75,7 @@ outputs = { issue = 1 }
 
 Use `python3 cleaner.py run ../your-repo`, com o repositório verificado na versão mais recente da branch padrão no GitHub.com. O endereço de `origin` define onde abrir a issue. Configure `GH_TOKEN` ou `GITHUB_TOKEN` no ambiente com acesso apenas a esse repositório, leitura de Contents e leitura e escrita de Issues. Nunca coloque o token no arquivo de regras.
 
-O motor verifica os arquivos do commit e ignora edições locais. As regras locais precisam coincidir com as do commit. Sem achados, o motor não consulta o GitHub. Com achados, confirma a versão no GitHub e envia **todas as linhas que o detector imprimir** para uma issue. Use apenas detectores confiáveis cuja saída possa ser vista por todos com acesso às issues. Os nomes dos arquivos cobertos por `never_read` ainda chegam ao detector.
+O motor verifica os arquivos do commit e ignora edições locais. As regras locais precisam coincidir com as do commit. Sem achados, o motor não consulta o GitHub, a não ser que um cleaner declare `inputs`. Com achados, confirma a versão no GitHub e envia **todas as linhas que o detector imprimir** para uma issue. Use apenas detectores confiáveis cuja saída possa ser vista por todos com acesso às issues. Os nomes dos arquivos cobertos por `never_read` ainda chegam ao detector.
 
 O repositório pode incluir uma nota (`issue_note`) antes dos achados e pedir uma etiqueta existente (`issue_label`) ao abrir a issue. Revise a nota como Markdown do GitHub. Para pedir a etiqueta, defina `outputs = { issue = 1, label = 1 }` e use um token de uma pessoa com acesso de escrita no repositório. Mantenha as permissões do token indicadas acima. O motor confere o acesso, o nome exato da etiqueta e se ela está ativa antes de abrir a issue e confirma a etiqueta na resposta. Veja o [exemplo de regras](schema/example.cleaners.toml).
 
@@ -201,6 +201,8 @@ Exemplo: um cleaner que acha anotações `FIXME` esquecidas.
    enabled = true
    level = "shadow"
    ```
+
+Um cleaner também pode ler dados do GitHub. A ficha diz do que ele precisa: `inputs = ["github.pulls"]`, e os outros nomes são `github.issues`, `github.milestones` e `github.branches`. **O que o motor deve:** antes de o detector rodar, `cleaner.py run` lê essas seções no GitHub, sem mudar nada lá, com o token de `GH_TOKEN` ou `GITHUB_TOKEN`, e as deixa em `.cleaners-input/github.json` na cópia temporária, no formato `cleaners.github/1`. Uma seção que está lá está completa. Quando uma não pode ser completada, a rodada é registrada como `failed`. O detector nunca recebe o token, o arquivo não aparece na lista que ele recebe, e um repositório que tenha no git qualquer coisa chamada `.cleaners-input` é recusado. **O que o detector deve:** não abre a rede nem consulta o relógio, porque o "agora" é `collected_at`. Ele recusa um `schema` que não conhece e a falta de uma seção de que precisa: saída diferente de zero, com uma linha de motivo. Ignora `.cleaners-input/` na lista, onde um caso de teste o mostra. Escreve como código visível um caractere que quebraria a linha, que o nome de um branch pode ter. Um caso de teste com `refuses = true` no lugar de `expected` só passa quando o detector recusa. Uma rodada agendada ainda não coleta nada, então nela esse cleaner termina como `failed`.
 
 ## O que protege o seu repositório
 
