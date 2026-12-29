@@ -1296,16 +1296,18 @@ class Inputs(Base):
         seen, real = [], subprocess.run
 
         def spy(command, **more):
-            if str(command[-1]).endswith("detect.py"):
+            if command[0] == sys.executable:
                 seen.append(more["env"])
             return real(command, **more)
         with mock.patch.dict(os.environ, ANOTHER="private-value"), mock.patch.object(cleaner.subprocess, "run", spy):
             self.assertEqual(self.run_it()[2], {"look": "reported"})
-        self.assertEqual(seen, [{"PATH": os.environ["PATH"], "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}] * 3)
+        # A failure here must not print the environment of whoever runs the tests, so only a verdict is compared.
+        exact = {"PATH": os.environ["PATH"], "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+        self.assertEqual([env == exact for env in seen], [True] * 3)
         note, = cleaner.RUNS.glob("*.txt")
-        self.assertIn("cleaners.github/1", note.read_text())
-        for private in (TOKEN, "ANOTHER", "private-value"):
-            self.assertNotIn(private, note.read_text())
+        text = note.read_text()
+        self.assertTrue("cleaners.github/1" in text)
+        self.assertEqual([private in text for private in (TOKEN, "ANOTHER", "private-value")], [False] * 3)
 
     def three(self):
         """R1's cleaners, and where each leaves its file."""
