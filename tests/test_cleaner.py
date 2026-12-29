@@ -1621,17 +1621,34 @@ class Inputs(Base):
 
     def test_r5_a_card_that_cannot_be_read_stops_nobody_else(self):
         self.look("look", ["github.pulls"])
-        (cleaner.CLEANERS / "folder/cleaner.toml").mkdir(parents=True)
-        self.look("broken")
-        (cleaner.CLEANERS / "broken/cleaner.toml").write_text("= no TOML")
-        self.enable("absent", "folder", "broken", "look")
-        code, out, outcomes = self.run_it()
-        self.assertEqual((code, outcomes), (1, dict.fromkeys(("absent", "folder", "broken"), "failed") | {"look": "noop"}))
-        self.assertEqual(len(re.findall(r": FAILED, \S", out)), 3)
-        self.look("plain")
-        self.enable("plain", "look")
-        card = lambda path, **_: path.parent.name == "plain"
         look = Turn("look", "noop", FIRST, ["pulls"])
+        (cleaner.CLEANERS / "folder/cleaner.toml").mkdir(parents=True)
+        with self.assertRaises(IsADirectoryError) as folder:
+            (cleaner.CLEANERS / "folder/cleaner.toml").read_text()
+        self.look("broken", card="= no TOML")
+        with self.assertRaises(ValueError) as broken:
+            tomllib.loads("= no TOML")
+        self.look("wrong", ["github.pulls", "github.checks"])
+        why = {"absent": "cleaners/absent/cleaner.toml does not exist", "folder": str(folder.exception),
+               "broken": f"cleaner.toml is not TOML: {broken.exception}",
+               "wrong": f"cleaner.toml: `inputs` is a list that takes only {', '.join(NEEDS)}"}
+        for level in ("shadow", "report"):
+            with self.subTest(level):
+                self.fresh()
+                self.enable(*why, "look", level=level)
+                self.assertLeft(*(Turn(name, "failed", why=reason) for name, reason in why.items()), look, level=level)
+            # One error at a reading of a card that never tells the kind of its cleaner. The second gives nothing but the kind.
+            for name, number, error in itertools.product(("broken", "wrong"), (1, 2), self.ERRORS):
+                with self.subTest(name, level=level, number=number, error=error()):
+                    self.fresh()
+                    self.enable(name, "look", level=level)
+                    leaves = number == 1 and isinstance(error(), RuntimeError)
+                    reason = why[name] if number == 2 else str(error()) or "OSError"
+                    with self.failing(error, pathlib.Path, "read_text", lambda path, **_: path.parent.name == name, number):
+                        self.assertLeft(*([Turn(name, None)] if leaves else [Turn(name, "failed", why=reason), look]), level=level,
+                                        ended=RuntimeError if leaves else 1)
+        self.look("plain")
+        card = lambda path, **_: path.parent.name == "plain"
         for number, level, (error, ended, *turns) in itertools.product((1, 2), ("shadow", "report"), (
                 (lambda: OSError("disk unavailable"), 1, Turn("plain", "failed", why="disk unavailable"), look),
                 (OSError, 0, Turn("plain", "noop"), look), (RuntimeError, RuntimeError, Turn("plain", None)))):

@@ -554,8 +554,8 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
                     text = kind
             except Exception as unchecked:  # neither text is known to be free of the token
                 text = unchecked.__class__.__name__
-        # An error without a text is a failure too.
-        problem = guard % {"kind": kind} if guard else text or (kind if scheduled or needs else "")
+        # An error without a text is a failure too, unless the card could be read and names no input.
+        problem = guard % {"kind": kind} if guard else text or (kind if scheduled or needs != [] else "")
     now, target, commit = datetime.now().astimezone(), repo_name(repo, path), version()
     entry = {"ts": now.isoformat(timespec="seconds"), "cleaner": name, "repo": target, "version": commit, "level": level,
              "outcome": "failed" if problem else "reported" if found else "noop", "cost_usd": 0,
