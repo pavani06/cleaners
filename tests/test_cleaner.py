@@ -1429,7 +1429,7 @@ class Inputs(Base):
         for document, variables in ((inputs.START, {"owner": text, "name": "project"}),
                                     (inputs.PULLS, {"owner": "team", "name": "project", "after": text}),
                                     (inputs.BRANCHES, {"owner": "team", "name": "project", "after": None, "base": text})):
-            inputs.read(document, variables, TOKEN)
+            inputs.read(document, dict(variables), TOKEN)  # a copy, so that a change to it shows
             self.assertEqual(json.loads(self.hub.sent[-1][2]), {"query": document, "variables": variables})
 
     # Runs
