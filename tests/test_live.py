@@ -1259,6 +1259,7 @@ home, root = tool.parents[1], tool.parents[2]
 SEARCH = PLACES + """
 found = [str(path) for path in (home / 'token', home / 'state' / tool.name / 'routine.db', tool / 'runs/ledger.jsonl',
                                 root / 'person/notes.txt', pathlib.Path('/proc', str(os.getppid()), 'environ')) if path.exists()]
+found += [top for top in os.listdir('/') if os.path.exists(f'/{top}{home}/token')]  # another way to the same place
 found += [name for name in os.environ if 'TOKEN' in name]
 try:
     found.append(str(socket.create_connection(('127.0.0.1', PORT), 5).getpeername()))
