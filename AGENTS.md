@@ -11,8 +11,8 @@ Keep the maintainer's repositories healthy with little work from them.
 
 ## Project
 - Owner and decider: @pavani06
-- Done when: cleaners run in three of the maintainer's repositories, and in one of them a cleaner has moved up a level on its own record.
-- Next step: the open [GitHub milestone](https://github.com/pavani06/cleaners/milestones) with the nearest due date. A milestone's title is an outcome; it has a due date the owner gave, and its description has a `Done when:` line and a `Decider:` line, plus an `Evidence:` line with links when it closes.
+- Done when: one cleaner has fixed a genuine problem in one of the maintainer's repositories at `merge-silent`, with its digest received, 24 hours of observation and its writer stopped, and a second cleaner of another kind has passed the same lab qualification, on that same engine release, with no change outside `cleaners/<id>/`.
+- Next step: the open [GitHub milestone](https://github.com/pavani06/cleaners/milestones) with the nearest due date. One engine mission is built at a time, under one coordinator. A milestone's title is an outcome; it has a due date the owner gave, and its description has a `Done when:` line and a `Decider:` line, plus an `Evidence:` line with links when it closes.
 - An issue has a `Done when:` line and sits in the milestone it serves; one that serves only the initiative says how in a `Serves:` line.
 
 ## Build and test
@@ -23,6 +23,13 @@ Keep the maintainer's repositories healthy with little work from them.
 - Docs check: `python3 scripts/check_docs.py`
 - Lab: [docs/lab.md](docs/lab.md) lists the verification tools; a PR that adds, renames or retires one updates it.
 - CI: no required checks configured
+
+## Catalog
+The cleaners in `cleaners/<id>/`. Before you create or change one, read [docs/catalog.md](docs/catalog.md): the done criteria, the line format, the snapshot and the batch.
+- A catalog change touches only `cleaners/<id>/cleaner.toml` and `cleaners/<id>/detect.py`. Any other path is an engine change with its own task. The detector imports the standard library only and reads no clock, and its reviewer reads the whole file, because a merged detector is a program every test run executes.
+- Write it on the bench: a worktree of your own, because `cleaner.py new` creates the folder beside the tool, and a new file that git sees in the main checkout turns every run's `version` to `-dirty` and stops a fleet's dispatch.
+- Catalog PRs wait in draft and merge as one batch in the window, because every merge to `main` makes an open mission PR repeat its checks. Each PR of a batch still merges only as `## Merge` says: its own checks and reviews at its head, and a current test merge.
+- A cleaner on `main` runs nowhere. It reaches a repository through the approved revision and that repository's rules PR, both the owner's.
 
 ## Review path
 - Diff base for reviews: `origin/main` after `git fetch`.
@@ -56,7 +63,7 @@ Keep the maintainer's repositories healthy with little work from them.
 - merge-guard: `.agent-kit.toml` (shell lines the maintainer's merge tool would run)
 
 ## Standing exceptions
-- Automatic succession for epic #17, M1-R (2026-12-28). Scope: the orchestrator of epic #17 under the `fleet` skill, in cleaners' T3 thread 29899673-e1b0-4d7e-9c99-8a92ce245459, and its successors, only while they follow the epic's approved contract and its approved amendments. Once its measured context passes 550k tokens, the stop line in its fleet state, with nothing in flight and every merge it may already make under this project's rules carried out, it may open one successor with `t3_thread_launch` in this project, model and modes inherited, whose first message is exactly `Resume the fleet state at <path>. You are the successor of <id>.`; after 5 successions on the task it asks the owner. It grants nothing else: no merge, no push to `main`, no removal of a branch or worktree, no paid capacity, no pilot; `## Merge` and `## Protected` stay as they are. It ends when #17 closes. Granted by @pavani06 on 2026-12-28 in that thread ("eu quero que voce habilite o sucessor automatico, assim como fazemos no kit. coloque 550k token para cada sucessao, pode rodar").
+- Fleet succession. Scope: the orchestrator of a task the agent-kit `fleet` skill runs in this repo, running in T3. Once its context use, measured or estimated as the `fleet` skill's Succession section says, passes the stop line in its fleet state, or three quarters of it when the number is a prose estimate, with nothing in flight and every merge it may already make under this project's rules carried out, it may open one successor with `t3_thread_launch` in this project, model and modes inherited, whose first message is exactly `Resume the fleet state at <path>. You are the successor of <id>.`; after 5 successions on one task it asks the owner before the next. It grants nothing else: no merge, no other thread, no deploy, no install, no paid call. Granted by @pavani06 on 2026-12-29 in the owner's Inbox, thread "Estrutura do Cleaners", message `msg_01MAZJ5YJFJA0GYHQTXA1HHVTJ` ("Para o projeto inteiro", answering "A coordenação da missão 2 do Cleaners pode abrir sozinha a conversa seguinte quando a dela encher?").
 
 ## Constraints
 - Python standard library only; a new dependency needs the maintainer's word.
