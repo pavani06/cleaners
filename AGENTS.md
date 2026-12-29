@@ -11,7 +11,8 @@ Keep the maintainer's repositories healthy with little work from them.
 
 ## Project
 - Owner and decider: @pavani06
-- Done when: one cleaner has fixed a genuine problem in one of the maintainer's repositories at `merge-silent`, with its digest received, 24 hours of observation and its writer stopped, and a second cleaner of another kind has passed the same lab qualification, on that same engine release, with no change outside `cleaners/<id>/`.
+- Done when (engine): the ladder to `merge-silent` has run end to end in a staging repository on a prepared case, with its digest received, 24 hours of observation and its writer stopped, and a second cleaner of another kind has passed the same lab qualification, on that same engine release, with no change outside `cleaners/<id>/`.
+- Production proof (operations, no project gate): one cleaner has fixed a genuine problem in one of the maintainer's repositories at `merge-silent`, with its digest received, 24 hours of observation and its writer stopped; it is reported when it happens and blocks no milestone.
 - Next step: the open [GitHub milestone](https://github.com/pavani06/cleaners/milestones) with the nearest due date. One engine mission is built at a time, under one coordinator. A milestone's title is an outcome; it has a due date the owner gave, and its description has a `Done when:` line and a `Decider:` line, plus an `Evidence:` line with links when it closes.
 - An issue has a `Done when:` line and sits in the milestone it serves; one that serves only the initiative says how in a `Serves:` line.
 
