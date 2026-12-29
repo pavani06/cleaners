@@ -1,19 +1,26 @@
 import contextlib
 import io
+import itertools
 import json
+import multiprocessing
 import os
 import pathlib
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import cleaner  # noqa: E402
+import inputs  # noqa: E402
 
 RULES = '[privacy]\nproviders = ["claude"]\nnever_read = {never}\n[cleaners.{name}]\nenabled = true\nlevel = "{level}"\n'
 CARD = 'problem = "x"\n[cases.a]\nexpected = ["README.md"]\nfiles = {"README.md" = "x"}\n' \
@@ -421,8 +428,282 @@ class Run(Base):
         self.assertEqual(self.ledger()[0]["outcome"], "failed")
 
 
+TOKEN, WORDS, SLUG = "inert-token-text", "private words of GitHub", "team/project"
+SECTIONS = ("pulls", "issues", "milestones", "branches")
+NEEDS = [f"github.{section}" for section in SECTIONS]
+
+
+def pull(number, **more):
+    return {"id": f"PR_{number}", "number": number, "isDraft": False, "createdAt": "2026-11-01T10:00:00Z",
+            "updatedAt": "2026-12-28T10:00:00Z", "headRefName": f"task/{number}", "headRefOid": f"{number:040x}",
+            "baseRefName": "main", "mergeable": "MERGEABLE", "reviewDecision": None, "milestone": None, "labels": []} | more
+
+
+def issue(number, **more):
+    return {"id": f"I_{number}", "number": number, "createdAt": "2026-11-02T10:00:00Z", "updatedAt": "2026-12-02T10:00:00Z",
+            "milestone": None, "labels": [], "assignedActors": [], "blockedBy": []} | more
+
+
+def milestone(number, state="OPEN", due=None, open=0, closed=0, **more):
+    return {"number": number, "state": state, "dueOn": due, "createdAt": "2026-10-01T10:00:00Z",
+            "updatedAt": "2026-12-03T10:00:00Z", "closedAt": None if state == "OPEN" else "2026-12-03T10:00:00Z",
+            "open": {"totalCount": open}, "closed": {"totalCount": closed}} | more
+
+
+def branch(name, sha="a" * 40, **more):
+    return {"id": f"REF_{name}", "name": name, "target": {"oid": sha, "committedDate": "2026-12-04T10:00:00Z"},
+            "compare": {"aheadBy": 0, "behindBy": 0}, "branchProtectionRule": None, "refUpdateRule": None,
+            "rules": {"totalCount": 0}, "associatedPullRequests": []} | more
+
+
+def came(number, state, head="b" * 40, **more):
+    return {"number": number, "state": state, "headRefOid": head, "baseRefName": "main",
+            "mergedAt": "2026-12-05T10:00:00Z" if state == "MERGED" else None, "isCrossRepository": False,
+            "headRepository": {"nameWithOwner": SLUG}} | more
+
+
+def named(*names):
+    return [{"name": name} for name in names]
+
+
+class Hub:
+    """A make-believe GitHub with one repository. It stands in for http.client.HTTPSConnection and records every request."""
+
+    def __init__(self):
+        self.pulls = [
+            pull(1, updatedAt="2026-11-16T10:00:00Z", mergeable="UNKNOWN", milestone={"number": 1}, labels=named("a", "b", "c")),
+            pull(2, isDraft=True, reviewDecision="APPROVED"),
+            pull(3, baseRefName="release", reviewDecision="REVIEW_REQUIRED", labels=named("a"))]
+        self.issues = [
+            issue(4, labels=named("x", "y", "z"), assignedActors=[{"login": name} for name in ("ana", "bot", "caio")],
+                  blockedBy=[{"number": 5, "state": "OPEN", "repository": {"nameWithOwner": SLUG}},
+                             {"number": 5, "state": "CLOSED", "repository": {"nameWithOwner": "other/place"}},
+                             {"number": 6, "state": "OPEN", "repository": {"nameWithOwner": SLUG}}]),
+            issue(5, milestone={"number": 1}), issue(6)]
+        self.milestones = [milestone(1, due="2026-12-01T08:00:00Z", open=1), milestone(2, "CLOSED", closed=4),
+                           milestone(3, closed=2)]
+        self.branches = [
+            branch("main"), branch("release", branchProtectionRule={"id": "RULE"}),
+            branch("task/done", "b" * 40, compare={"aheadBy": 9, "behindBy": 3}, associatedPullRequests=[
+                came(9, "CLOSED"), came(10, "CLOSED"), came(12, "MERGED")])]
+        self.again = {"PR_1": "CONFLICTING"}
+        self.default, self.size, self.inner = "main", 2, 2  # the pages here are shorter than the ones asked for
+        self.head = None  # the commit of the default branch, for the report
+        self.sent, self.wrong, self.tries = [], [], 0
+        self.fail, self.tamper, self.before = {}, lambda document, variables, data: None, lambda number: None
+
+    def __call__(self, host, timeout=None):
+        if host != "api.github.com":
+            self.wrong.append(host)
+        self.tries += 1
+        self.before(self.tries)
+        return Connection(self, self.fail.get(self.tries))
+
+    def graphql(self):
+        return [call for call in self.sent if call[1] == "/graphql"]
+
+    def documents(self):
+        return [json.loads(call[2])["query"] for call in self.graphql()]
+
+    def variables(self, document):
+        return [json.loads(body)["variables"] for _, _, body in self.graphql() if json.loads(body)["query"] == document]
+
+    def page(self, nodes, after, size, document):
+        start = int(after.removeprefix("cursor ")) if after else 0
+        some = [{key: self.page(value, None, self.inner, document) if isinstance(value, list) else value
+                 for key, value in node.items()} for node in nodes[start:start + size]]
+        for key in {key for node in some for key in node if key not in document}:
+            self.wrong.append(f"{key} was not asked for")
+        end = start + len(some)
+        return {"nodes": some, "pageInfo": {"hasNextPage": end < len(nodes), "endCursor": f"cursor {end}" if some else None}}
+
+    def answer(self, document, variables):
+        after = variables.get("after")
+        if document == inputs.AGAIN:
+            return {"nodes": [{"id": id, "mergeable": self.again.get(id, "UNKNOWN")} for id in variables["ids"]]}
+        for (kind, name), more in inputs.MORE.items():
+            if document == more:
+                owner, = (entry for entry in self.pulls + self.issues + self.branches if entry["id"] == variables["id"])
+                self.wrong += [] if owner["id"].startswith({"PullRequest": "PR_", "Issue": "I_", "Ref": "REF_"}[kind]) else [kind]
+                return {"node": {"page": self.page(owner[name], after, self.inner, document)}}
+        if (variables["owner"] + "/" + variables["name"]).lower() != SLUG:
+            self.wrong.append(variables)
+        if document == inputs.START:
+            return {"repository": {"nameWithOwner": SLUG, "defaultBranchRef": {"name": self.default}}}
+        section, = (name for name in SECTIONS if document == getattr(inputs, name.upper()))
+        if section == "branches" and variables["base"] != self.default:
+            self.wrong.append(variables)
+        return {"repository": {"page": self.page(getattr(self, section), after, self.size, document)}}
+
+    def reply(self, method, path, body):
+        """(status, body) of an answer in which nothing goes wrong."""
+        if (method, path) == ("POST", "/graphql"):
+            query = json.loads(body)
+            data = self.answer(query["query"], query["variables"])
+            self.tamper(query["query"], query["variables"], data)
+            return 200, json.dumps({"data": data}).encode()
+        if method == "POST":
+            return 201, b'{"number": 7}'
+        return 200, json.dumps([{"sha": self.head}] if "/commits?" in path else []).encode()
+
+
+class Connection:
+    """One request. fail is (where, what): an error raised there, a status, or a function that changes the good body."""
+
+    def __init__(self, hub, fail):
+        self.hub, self.fail = hub, fail or ("", None)
+        self.reached("connect")
+
+    def reached(self, where):
+        if self.fail[0] == where:
+            raise self.fail[1](f"{WORDS} {TOKEN}")
+
+    def request(self, method, path, body=None, headers=None):
+        self.hub.sent.append((method, path, body))
+        self.sent, self.headers = (method, path, body), headers
+        self.hub.tokens = headers["Authorization"]
+        self.reached("send")
+
+    def getresponse(self):
+        self.reached("answer")
+        try:
+            self.status, self.body = self.hub.reply(*self.sent)
+        except Exception as error:  # the collector would take it for a failed request
+            self.hub.wrong.append(repr(error))
+            raise
+        if self.fail[0] == "status":
+            self.status, self.body = self.fail[1], f"{WORDS} {TOKEN}".encode()
+        elif self.fail[0] == "body":
+            self.body = self.fail[1](self.body)
+        return self
+
+    def read(self):
+        self.reached("read")
+        return self.body
+
+    def close(self):
+        self.reached("close")
+
+
+class Clock:
+    """What inputs.py knows of time. It moves only when told, and jumps at one look when asked."""
+
+    def __init__(self):
+        self.now, self.looks, self.jump, self.waits = 1000.0, 0, None, []
+
+    def monotonic(self):
+        self.looks += 1
+        if self.looks == self.jump:
+            self.now += 301
+        return self.now
+
+    def sleep(self, seconds):
+        self.waits.append(seconds)
+        self.now += seconds
+
+    def gmtime(self):
+        return time.gmtime(1798513200.9 + self.now - 1000)  # 2026-12-29T03:00:00.9Z
+
+    strftime = staticmethod(time.strftime)
+
+
+def beside(errors):
+    return lambda body: json.dumps(json.loads(body) | {"errors": errors}).encode()
+
+
+FAILURES = [(where, error) for where in ("connect", "send", "answer", "read") for error in (OSError, RuntimeError)] \
+    + [("status", status) for status in (301, 401, 403, 404, 500, 502)] \
+    + [("body", lambda _, body=body: body.encode()) for body in (WORDS, "", f'["{WORDS}"]', "null", f'{{"message": "{WORDS}"}}',
+                                                                 '{"data": null}')] \
+    + [("body", beside([{"message": f"{WORDS} {TOKEN}"}])), ("body", beside([])), ("body", beside(None))]
+
+
 class Inputs(Base):
     """Each test is named after its rows in the case table of issue #42."""
+
+    def setUp(self):
+        super().setUp()
+        self.folder = self.folder.resolve()
+        self.targets = 0
+        self.git("remote", "add", "origin", "git@github.com:Team/project.git")
+        self.patch(mock.patch.dict(os.environ, GH_TOKEN=TOKEN, GITHUB_TOKEN=""))
+        self.fresh()
+        self.enable()
+        self.addCleanup(lambda: self.assertEqual(self.hub.wrong, []))
+
+    def patch(self, patch):
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def fresh(self):
+        """A full target on a GitHub nobody has asked yet, a clock at its start and no run so far."""
+        if hasattr(self, "hub"):
+            self.assertEqual(self.hub.wrong, [])
+        self.hub, self.clock = Hub(), Clock()
+        self.patch(mock.patch("http.client.HTTPSConnection", self.hub))
+        self.patch(mock.patch.object(inputs, "time", self.clock))
+        shutil.rmtree(cleaner.RUNS, ignore_errors=True)
+        (self.folder / "started").unlink(missing_ok=True)
+        return self.hub
+
+    def fresh_repo(self):
+        self.targets += 1
+        self.repo = self.folder / f"target{self.targets}"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.git("remote", "add", "origin", "git@github.com:Team/project.git")
+        return self.fresh()
+
+    def look(self, name, needs=None, code="", card=CARD):
+        """A cleaner that says when its detector starts on the target."""
+        started = f"open({str(self.folder / 'started')!r}, 'a').write({name!r} + ' ')\n"
+        self.make(name, PASSES + started + code, ("" if needs is None else f"inputs = {json.dumps(needs)}\n") + card)
+
+    def started(self):
+        file = self.folder / "started"
+        return file.read_text().split() if file.exists() else []
+
+    def commit(self):
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x", "--allow-empty")
+        self.hub.head = self.git("rev-parse", "HEAD").strip()
+
+    def enable(self, *names, level="shadow", never=(), more=""):
+        outputs = "outputs = { issue = 1 }\n" if level == "report" else ""
+        self.add({"README.md": "x", ".cleaners.toml": f'[privacy]\nproviders = ["claude"]\nnever_read = {json.dumps(never)}\n'
+                  + "".join(f'[cleaners.{name}]\nenabled = true\nlevel = "{level}"\n{outputs}' for name in names) + more})
+        self.commit()
+
+    def run_it(self):
+        """(exit code, output, {cleaner: outcome}) of a run of the target."""
+        code, out = self.call("run", self.repo)
+        return code, out, {entry["cleaner"]: entry["outcome"] for entry in self.ledger()}
+
+    def copied(self, name="copy"):
+        """Code of a detector that keeps its file where the test can read it, and that place."""
+        file = self.folder / name
+        file.unlink(missing_ok=True)
+        return f"import shutil; shutil.copy('.cleaners-input/github.json', {str(file)!r})\n", file
+
+    def collect(self, *sections):
+        return cleaner.collect(self.repo, [f"github.{section}" for section in sections or SECTIONS])
+
+    def assertMissing(self, collected, *sections, asked=SECTIONS):
+        """These sections, and no other, have a reason and no value, and a cleaner that needs one ends failed."""
+        snapshot, missing = collected
+        self.assertEqual(sorted(missing), sorted(sections))
+        self.assertEqual(sorted(set(snapshot) & set(SECTIONS)), sorted(set(asked) - set(sections)))
+        self.assertNotIn(WORDS, repr(collected))
+        self.assertNotIn(TOKEN, repr(collected))
+        for section in sections:
+            self.assertTrue(missing[section].strip())
+            if not (cleaner.CLEANERS / f"needs-{section}").exists():
+                self.look(f"needs-{section}", [f"github.{section}"])
+            out = io.StringIO()
+            with mock.patch.multiple(cleaner, run_cases=lambda name: [], version=lambda: "unknown", detect=None), \
+                    contextlib.redirect_stdout(out):
+                entry, _ = cleaner.run_one(f"needs-{section}", self.repo, lambda path: False, {"level": "shadow"}, "", collected)
+            self.assertEqual(entry["outcome"], "failed")
+            self.assertIn(f"github.{section} was not collected: {missing[section]}", out.getvalue())
 
     # Planted cases
 
@@ -501,6 +782,861 @@ class Inputs(Base):
         self.assertIn("fails its own cases (refused)", out)
         self.assertEqual(self.ledger()[0]["outcome"], "failed")
         self.assertFalse(started.exists())
+
+    # The collection: values
+
+    def test_c1_the_full_target_key_by_key(self):
+        snapshot, missing = self.collect()
+        self.assertEqual(missing, {})
+        times = {"created_at": "2026-11-01T10:00:00Z", "updated_at": "2026-12-28T10:00:00Z"}
+        dates = {"created_at": "2026-11-02T10:00:00Z", "updated_at": "2026-12-02T10:00:00Z"}
+        ages = {"created_at": "2026-10-01T10:00:00Z", "updated_at": "2026-12-03T10:00:00Z"}
+        here, main = "github.com/Team/project", {"committed_at": "2026-12-04T10:00:00Z", "ahead": 0, "behind": 0}
+        self.assertEqual(snapshot, {
+            "schema": "cleaners.github/1", "repo": here, "collected_at": "2026-12-29T03:00:00Z", "default_branch": "main",
+            "pulls": [
+                {"number": 1, "draft": False, **times, "updated_at": "2026-11-16T10:00:00Z", "head_ref": "task/1",
+                 "head_sha": f"{1:040x}", "base_ref": "main", "mergeable": "conflicting", "review_decision": "none",
+                 "labels": ["a", "b", "c"], "milestone": 1},
+                {"number": 2, "draft": True, **times, "head_ref": "task/2", "head_sha": f"{2:040x}", "base_ref": "main",
+                 "mergeable": "mergeable", "review_decision": "approved", "labels": [], "milestone": None},
+                {"number": 3, "draft": False, **times, "head_ref": "task/3", "head_sha": f"{3:040x}", "base_ref": "release",
+                 "mergeable": "mergeable", "review_decision": "review_required", "labels": ["a"], "milestone": None}],
+            "issues": [
+                {"number": 4, **dates, "labels": ["x", "y", "z"], "assignees": ["ana", "bot", "caio"], "milestone": None,
+                 "blocked_by": [{"repo": here, "number": 5, "state": "open"},
+                                {"repo": "github.com/other/place", "number": 5, "state": "closed"},
+                                {"repo": here, "number": 6, "state": "open"}]},
+                {"number": 5, **dates, "labels": [], "assignees": [], "milestone": 1, "blocked_by": []},
+                {"number": 6, **dates, "labels": [], "assignees": [], "milestone": None, "blocked_by": []}],
+            "milestones": [
+                {"number": 1, "state": "open", "due_on": "2026-12-01T08:00:00Z", **ages, "closed_at": None, "open_issues": 1,
+                 "closed_issues": 0},
+                {"number": 2, "state": "closed", "due_on": None, **ages, "closed_at": "2026-12-03T10:00:00Z", "open_issues": 0,
+                 "closed_issues": 4},
+                {"number": 3, "state": "open", "due_on": None, **ages, "closed_at": None, "open_issues": 0, "closed_issues": 2}],
+            "branches": [
+                {"name": "main", "sha": "a" * 40, **main, "protected": False, "pulls": []},
+                {"name": "release", "sha": "a" * 40, **main, "protected": True, "pulls": []},
+                {"name": "task/done", "sha": "b" * 40, **main, "ahead": 3, "behind": 9, "protected": False, "pulls": [
+                    {"number": 9, "state": "closed", "head_sha": "b" * 40, "base_ref": "main", "merged_at": None},
+                    {"number": 10, "state": "closed", "head_sha": "b" * 40, "base_ref": "main", "merged_at": None},
+                    {"number": 12, "state": "merged", "head_sha": "b" * 40, "base_ref": "main",
+                     "merged_at": "2026-12-05T10:00:00Z"}]}]})
+
+    def test_c2_the_review_decisions(self):
+        words = [None, "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"]
+        self.hub.pulls = [pull(n, reviewDecision=word) for n, word in enumerate(words, 1)]
+        self.assertEqual([entry["review_decision"] for entry in self.collect("pulls")[0]["pulls"]],
+                         ["none", "approved", "changes_requested", "review_required"])
+
+    def merges(self, *states):
+        self.hub.pulls = [pull(n, mergeable=state) for n, state in enumerate(states, 1)]
+        return [entry["mergeable"] for entry in self.collect("pulls")[0]["pulls"]]
+
+    def test_c3_c4_c5_a_merge_state_still_unknown_is_read_once_more(self):
+        self.hub.again = {"PR_1": "CONFLICTING", "PR_3": "MERGEABLE"}
+        self.hub.tamper = lambda document, variables, data: document == inputs.AGAIN and data["nodes"].reverse()
+        self.assertEqual(self.merges("UNKNOWN", "CONFLICTING", "UNKNOWN"), ["conflicting", "conflicting", "mergeable"])
+        self.assertEqual(self.clock.waits, [10])
+        self.assertEqual(self.hub.variables(inputs.AGAIN), [{"ids": ["PR_1", "PR_3"]}])
+        self.fresh().again = {}
+        self.assertEqual(self.merges("UNKNOWN", "MERGEABLE"), ["unknown", "mergeable"])
+        self.assertEqual((self.clock.waits, len(self.hub.variables(inputs.AGAIN))), ([10], 1))
+        self.fresh()
+        self.assertEqual(self.merges("CONFLICTING", "MERGEABLE"), ["conflicting", "mergeable"])
+        self.assertEqual((self.clock.waits, self.hub.variables(inputs.AGAIN)), ([], []))
+
+    def test_c6_the_second_read_asks_for_50_at_a_time(self):
+        self.hub.again = {f"PR_{n}": "MERGEABLE" for n in range(1, 52)}
+        self.assertEqual(self.merges(*["UNKNOWN"] * 51), ["mergeable"] * 51)
+        self.assertEqual(self.clock.waits, [10])
+        self.assertEqual([len(sent["ids"]) for sent in self.hub.variables(inputs.AGAIN)], [50, 1])
+
+    def test_c23_a_second_read_that_lacks_a_pull_request(self):
+        first = {"id": "PR_1", "mergeable": "MERGEABLE"}
+        for nodes in ([first], [first, first], [first, None], None):
+            with self.subTest(nodes):
+                self.fresh().pulls = [pull(1, mergeable="UNKNOWN"), pull(2, mergeable="UNKNOWN")]
+                self.hub.tamper = lambda document, _, data: document == inputs.AGAIN and data.update(nodes=nodes)
+                self.assertMissing(self.collect(), "pulls")
+
+    def test_c7_c8_the_counters_and_dates_of_a_milestone(self):
+        self.hub.milestones = [milestone(1, open=1, due="2026-12-01T08:00:00Z"), milestone(2), milestone(3, "CLOSED", closed=2),
+                               milestone(4, "CLOSED", due="2026-12-02T08:00:00Z")]
+        rows = self.collect("milestones")[0]["milestones"]
+        self.assertEqual([(row["state"], row["due_on"], row["closed_at"], row["open_issues"], row["closed_issues"]) for row in rows],
+                         [("open", "2026-12-01T08:00:00Z", None, 1, 0), ("open", None, None, 0, 0),
+                          ("closed", None, "2026-12-03T10:00:00Z", 0, 2),
+                          ("closed", "2026-12-02T08:00:00Z", "2026-12-03T10:00:00Z", 0, 0)])
+        # An open pull request in milestone 2 changes nothing, because the only counters asked for are those of issues.
+        self.assertEqual(re.findall(r"(\w+): (\w+)\(states: (\w+), first: 1\) { totalCount }", inputs.MILESTONES),
+                         [("open", "issues", "OPEN"), ("closed", "issues", "CLOSED")])
+        self.assertEqual(len(re.findall(r"count|progress|pullRequests", inputs.MILESTONES, re.I)), 2)
+
+    def test_c9_c10_blockers_and_assignees(self):
+        blockers = [{"number": 5, "state": state, "repository": {"nameWithOwner": name}}
+                    for state, name in (("OPEN", SLUG), ("CLOSED", "other/place"))]
+        self.hub.issues = [issue(1, blockedBy=blockers), issue(2, assignedActors=[{"login": "ana"}]),
+                           issue(3, assignedActors=[{"login": "robot[bot]"}])]
+        snapshot = self.collect("issues")[0]
+        self.assertEqual(snapshot["issues"][0]["blocked_by"], [
+            {"repo": snapshot["repo"], "number": 5, "state": "open"},
+            {"repo": "github.com/other/place", "number": 5, "state": "closed"}])
+        self.assertEqual(snapshot["repo"], "github.com/Team/project")
+        self.assertEqual([entry["assignees"] for entry in snapshot["issues"]], [[], ["ana"], ["robot[bot]"]])
+
+    def test_c11_c12_c13_a_branch_beside_the_default_one(self):
+        self.hub.branches = [
+            branch("a", compare={"aheadBy": 9, "behindBy": 3}), branch("b", compare=None), branch("c"),
+            branch("d", branchProtectionRule={"id": "x"}), branch("e", refUpdateRule={"pattern": "e"}),
+            branch("f", rules={"totalCount": 1})]
+        rows = self.collect("branches")[0]["branches"]
+        self.assertEqual([(row["ahead"], row["behind"]) for row in rows[:3]], [(3, 9), (None, None), (0, 0)])
+        self.assertEqual([row["protected"] for row in rows], [False, False, False, True, True, True])
+
+    def test_c14_rules_github_does_not_show_are_not_zero(self):
+        self.hub.branches[0]["rules"] = None
+        self.assertMissing(self.collect(), "branches")
+
+    def test_c15_c16_the_pull_requests_of_a_branch(self):
+        fork = {"isCrossRepository": True, "headRepository": {"nameWithOwner": "someone/project"}}
+        self.hub.branches = [branch("a", associatedPullRequests=[
+            came(1, "OPEN"), came(2, "MERGED", **fork), came(3, "CLOSED"), came(4, "MERGED"),
+            came(5, "OPEN", isCrossRepository=True, headRepository=None)])]
+        row = {"head_sha": "b" * 40, "base_ref": "main", "merged_at": None}
+        self.assertEqual(self.collect("branches")[0]["branches"][0]["pulls"], [
+            {"number": 1, "state": "open", **row}, {"number": 3, "state": "closed", **row},
+            {"number": 4, "state": "merged", **row, "merged_at": "2026-12-05T10:00:00Z"}])
+        self.fresh().branches[2]["associatedPullRequests"][0]["isCrossRepository"] = True
+        self.assertMissing(self.collect(), "branches")
+
+    def test_c17_names_are_kept_as_given(self):
+        name = "a\u0085b c dé�"
+        self.hub.branches[0]["name"] = self.hub.pulls[0]["baseRefName"] = name
+        self.hub.pulls[0]["labels"] = named(name)
+        code, file = self.copied()
+        self.look("look", NEEDS, code)
+        self.enable("look")
+        self.assertEqual(self.run_it()[2], {"look": "noop"})
+        raw = file.read_bytes()
+        self.assertTrue(raw.isascii())
+        self.assertEqual(len(raw.splitlines()), 1)
+        snapshot = json.loads(raw)
+        self.assertEqual([snapshot["branches"][0]["name"], snapshot["pulls"][0]["base_ref"], *snapshot["pulls"][0]["labels"]],
+                         [name] * 3)
+
+    def test_c18_c21_a_value_out_of_shape_leaves_its_section_out(self):
+        odd = "a\ud800"
+        null = lambda wanted, change: lambda hub: setattr(
+            hub, "tamper", lambda document, _, data: document == wanted and change(data["repository"]["page"]))
+        for section, change in (
+                ("branches", lambda hub: hub.branches[0].update(name=odd)),
+                ("pulls", lambda hub: hub.pulls[0].update(baseRefName=odd)),
+                ("pulls", lambda hub: hub.pulls[0].update(labels=named(odd))),
+                ("issues", lambda hub: hub.issues[0].update(labels=named(odd))),
+                ("pulls", lambda hub: hub.pulls[1].update(mergeable="NEW")),
+                ("pulls", lambda hub: hub.pulls[1].update(reviewDecision="NEW")),
+                ("milestones", lambda hub: hub.milestones[0].update(state="NEW")),
+                ("branches", lambda hub: hub.branches[2]["associatedPullRequests"][0].update(state="NEW")),
+                ("issues", lambda hub: hub.issues[0]["blockedBy"][0].update(state="NEW")),
+                ("pulls", lambda hub: hub.pulls[0].update(number=True)),
+                ("milestones", lambda hub: hub.milestones[0]["open"].update(totalCount=True)),
+                ("branches", lambda hub: hub.branches[0]["rules"].update(totalCount=False)),
+                ("branches", lambda hub: hub.branches[0]["compare"].update(aheadBy="3")),
+                ("pulls", lambda hub: hub.pulls[0].update(isDraft=None)),
+                ("branches", lambda hub: hub.branches[2]["associatedPullRequests"][0].update(isCrossRepository=0)),
+                ("pulls", lambda hub: hub.pulls[0].update(updatedAt="2026-12-28T10:00:00+00:00")),
+                ("issues", lambda hub: hub.issues[0].update(createdAt="2026-12-28")),
+                ("milestones", lambda hub: hub.milestones[0].update(dueOn="")),
+                ("branches", lambda hub: hub.branches[2]["associatedPullRequests"][2].update(mergedAt=None)),
+                ("branches", lambda hub: hub.branches[0].update(name="")),
+                ("pulls", lambda hub: hub.pulls[0].update(headRefOid="")),
+                ("issues", lambda hub: hub.issues[0]["assignedActors"].insert(0, {"login": None})),
+                ("issues", lambda hub: hub.issues[1].update(milestone={})),
+                ("pulls", null(inputs.PULLS, lambda page: page["nodes"].append(None))),
+                ("issues", null(inputs.ISSUES, lambda page: page["nodes"][0]["labels"]["nodes"].append(None))),
+                ("pulls", null(inputs.PULLS, lambda page: page.update(nodes=None))),
+                ("issues", null(inputs.ISSUES, lambda page: page["nodes"][0]["blockedBy"].update(nodes=None))),
+                ("milestones", null(inputs.MILESTONES, lambda page: page.update(nodes={})))):
+            with self.subTest(section, line=change.__code__.co_firstlineno):
+                change(self.fresh())
+                self.assertMissing(self.collect(), section)
+
+    def test_c19_the_clock_of_the_file_is_from_before_the_first_request(self):
+        self.hub.before = lambda number: self.clock.sleep(7)
+        self.assertEqual(self.collect()[0]["collected_at"], "2026-12-29T03:00:00Z")
+
+    def test_c20_the_catalog_reads_the_full_target(self):
+        folder = self.folder / "work"
+        (folder / ".cleaners-input").mkdir(parents=True)
+        (folder / ".cleaners-input/github.json").write_text(json.dumps(self.collect()[0]))
+        with mock.patch.object(cleaner, "CLEANERS", ROOT / "cleaners"):
+            found = {name: cleaner.detect(name, folder, []) for name in
+                     ("orphan-branches", "pr-conflicts", "stale-pr", "milestone-health")}
+        self.assertEqual(found, {
+            "orphan-branches": ["branch task/done: landed in main by pr#12, no commit since"],
+            "pr-conflicts": ["pr#1: conflicts with main"], "stale-pr": ["pr#1: no update since 2026-11-16"],
+            "milestone-health": ["milestone#1: past its due date 2026-12-01 with open issues",
+                                 "milestone#3: every issue closed, milestone still open"]})
+
+    def test_c22_a_section_with_nothing_in_it_is_there(self):
+        self.hub.pulls = self.hub.issues = self.hub.milestones = []
+        snapshot, missing = self.collect("pulls", "issues", "milestones")
+        self.assertEqual((snapshot["pulls"], snapshot["issues"], snapshot["milestones"], missing), ([], [], [], {}))
+
+    # The collection: pages and limits
+
+    def test_p1_every_page_of_a_section_once(self):
+        for count, requests in ((50, 1), (51, 2)):
+            with self.subTest(count):
+                self.fresh().size = 50
+                self.hub.pulls = [pull(n) for n in range(1, count + 1)]
+                self.assertEqual([entry["number"] for entry in self.collect("pulls")[0]["pulls"]], list(range(1, count + 1)))
+                self.assertEqual([sent["after"] for sent in self.hub.variables(inputs.PULLS)], [None, "cursor 50"][:requests])
+
+    def test_p2_a_list_inside_an_entry_is_read_to_its_end(self):
+        blocker = {"number": 5, "state": "OPEN", "repository": {"nameWithOwner": SLUG}}
+        for count, requests in ((100, 0), (101, 1)):
+            for section, kind, field, value, key in (
+                    ("pulls", "PullRequest", "labels", {"name": "x"}, "labels"),
+                    ("issues", "Issue", "labels", {"name": "x"}, "labels"),
+                    ("issues", "Issue", "assignedActors", {"login": "x"}, "assignees"),
+                    ("issues", "Issue", "blockedBy", blocker, "blocked_by"),
+                    ("branches", "Ref", "associatedPullRequests", came(1, "OPEN"), "pulls")):
+                with self.subTest(count=count, section=section, field=field):
+                    self.fresh().inner = 100
+                    entry = {"pulls": pull, "issues": issue, "branches": branch}[section](1, **{field: [value] * count})
+                    if section == "branches":
+                        entry["name"] = "a"
+                    setattr(self.hub, section, [entry])
+                    self.assertEqual(len(self.collect(section)[0][section][0][key]), count)
+                    self.assertEqual(self.hub.variables(inputs.MORE[kind, field]),
+                                     [{"id": entry["id"], "after": "cursor 100"}] * requests)
+                    self.assertEqual(self.hub.tries, 2 + requests)
+
+    def test_p3_a_cursor_that_never_moves(self):
+        def stuck(document, _, data):
+            if document == inputs.ISSUES:
+                data["repository"]["page"]["pageInfo"] = {"hasNextPage": True, "endCursor": "cursor 0"}
+        self.hub.tamper = stuck
+        self.hub.issues = [issue(1)]
+        self.assertMissing(self.collect(), "issues")
+        self.assertEqual(self.hub.documents().count(inputs.ISSUES), 100)
+
+    def test_p4_a_page_that_does_not_say_how_it_goes_on(self):
+        inner = lambda data: data["repository"]["page"]["nodes"][0]["labels"]
+        for place, pick, wanted in (("section", lambda data: data["repository"]["page"], inputs.ISSUES),
+                                    ("list", inner, inputs.ISSUES),
+                                    ("list's next page", lambda data: data["node"]["page"], inputs.MORE["Issue", "labels"])):
+            for info in ("absent", None, {"endCursor": "cursor 2"}, {"hasNextPage": None, "endCursor": "cursor 2"},
+                         {"hasNextPage": True}, {"hasNextPage": True, "endCursor": None}, {"hasNextPage": True, "endCursor": ""}):
+                def change(document, _, data):
+                    if document == wanted:
+                        page = pick(data)
+                        page.pop("pageInfo") if info == "absent" else page.update(pageInfo=info)
+                with self.subTest(place, info=info):
+                    self.fresh().tamper = change
+                    self.assertMissing(self.collect(), "issues")
+
+    def test_p5_an_empty_last_page(self):
+        def change(document, variables, data):
+            if document == inputs.ISSUES:
+                last = {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}
+                first = {"pageInfo": {"hasNextPage": True, "endCursor": "cursor 2"}}
+                data["repository"]["page"].update(last if variables["after"] else first)
+        self.hub.tamper = change
+        self.hub.issues = [issue(1), issue(2)]
+        snapshot, missing = self.collect("issues")
+        self.assertEqual(([entry["number"] for entry in snapshot["issues"]], missing), ([1, 2], {}))
+
+    def section_of(self, number):
+        """The section whose collection sends this request of the full target, or None for START."""
+        documents = {**{getattr(inputs, name.upper()): name for name in SECTIONS}, inputs.AGAIN: "pulls", inputs.START: None}
+        documents |= {more: {"PullRequest": "pulls", "Issue": "issues", "Ref": "branches"}[kind]
+                      for (kind, _), more in inputs.MORE.items()}
+        return documents[self.clean[number - 1]]
+
+    def test_e1_e8_w1_each_failure_of_each_request(self):
+        self.enable("nobody")
+        whole = self.collect()
+        self.assertEqual(whole[1], {})
+        self.clean = self.hub.documents()
+        self.assertGreater(len(self.clean), 12)
+        self.assertEqual({self.section_of(number) for number in range(1, len(self.clean) + 1)}, {None, *SECTIONS})
+        asked = set()
+        for number in range(1, len(self.clean) + 1):
+            for failure in FAILURES:
+                with self.subTest(number=number, failure=failure):
+                    self.fresh().fail = {number: failure}
+                    collected, section = self.collect(), self.section_of(number)
+                    self.assertMissing(collected, *([section] if section else SECTIONS))
+                    if section:
+                        self.assertEqual(collected[0], {key: value for key, value in whole[0].items() if key != section})
+                    else:
+                        self.assertEqual(self.hub.tries, 1)
+                    self.assertEqual({call[:2] for call in self.hub.sent} - {("POST", "/graphql")}, set())
+                    asked |= set(self.hub.documents())
+        self.assertEqual(asked, set(self.clean))
+        constants = {inputs.START, inputs.AGAIN, *inputs.MORE.values(), *(getattr(inputs, name.upper()) for name in SECTIONS)}
+        self.assertEqual(asked, constants)
+        for document in constants:
+            self.assertRegex(document, r"^query\(")
+            self.assertEqual(re.findall(r"\b(?:query|mutation|subscription|fragment)\b", document), ["query"])
+
+    def test_e6_an_error_while_closing_takes_back_no_answer(self):
+        whole = self.collect()
+        self.fresh().fail = {number: ("close", error) for number, error in zip(range(1, 99), [OSError, RuntimeError] * 50)}
+        self.assertEqual(self.collect(), whole)
+        self.assertEqual(whole[1], {})
+
+    def test_e7_a_repository_or_default_branch_that_is_not_there(self):
+        for change in ({"repository": None}, {"repository": {"nameWithOwner": SLUG, "defaultBranchRef": None}}):
+            with self.subTest(change):
+                self.fresh().tamper = lambda _, __, data: data.update(change)
+                self.assertMissing(self.collect(), *SECTIONS)
+                self.assertEqual(self.hub.tries, 1)
+
+    def test_e8_no_text_of_github_and_no_token_in_what_a_run_leaves(self):
+        code, file = self.copied()
+        self.look("issues", ["github.issues"], code)
+        self.look("pulls", ["github.pulls"])
+        self.enable("issues", "pulls", level="report")
+        for failure in FAILURES:
+            with self.subTest(failure):
+                self.fresh().fail = {2: failure}
+                self.commit()
+                code, out, outcomes = self.run_it()
+                self.assertEqual((code, outcomes), (1, {"issues": "noop", "pulls": "failed"}))
+                left = out + file.read_text() + "".join(path.read_text() for path in cleaner.RUNS.iterdir())
+                self.assertNotIn(WORDS, left)
+                self.assertNotIn(TOKEN, left)
+
+    def test_l1_l2_each_section_has_100_requests(self):
+        self.hub.size = 1
+        self.hub.pulls = [pull(n) for n in range(1, 102)]
+        self.hub.issues = [issue(n) for n in range(1, 101)]
+        collected = self.collect("pulls", "issues")
+        self.assertMissing(collected, "pulls", asked=("pulls", "issues"))
+        self.assertIn("limit", collected[1]["pulls"])
+        self.assertEqual(len(collected[0]["issues"]), 100)
+        self.assertEqual([self.hub.documents().count(document) for document in (inputs.PULLS, inputs.ISSUES)], [100, 100])
+        self.assertEqual({call[:2] for call in self.hub.sent}, {("POST", "/graphql")})
+
+    def test_l3_the_time_runs_out_before_or_during_a_request(self):
+        self.collect()
+        self.clean = self.hub.documents()
+        for number in range(1, len(self.clean) + 1):
+            for during in (False, True):
+                with self.subTest(number=number, during=during):
+                    self.fresh()
+                    self.clock.jump = 2 * number + during  # one look at the start, then one before and one after each
+                    collected, section = self.collect(), self.section_of(number)
+                    self.assertMissing(collected, *(SECTIONS[SECTIONS.index(section):] if section else SECTIONS))
+                    self.assertIn("limit", collected[1]["branches"])
+                    self.assertEqual(self.hub.tries, number - 1 + during)
+
+    def test_l4_the_wait_can_use_up_the_time(self):
+        self.hub.pulls = [pull(1, mergeable="UNKNOWN")]
+        self.hub.before = lambda number: number == 2 and self.clock.sleep(295)
+        self.assertMissing(self.collect(), *SECTIONS)
+        self.assertEqual(self.hub.variables(inputs.AGAIN), [])
+        self.fresh().pulls = [pull(1, mergeable="UNKNOWN")]  # near miss
+        self.hub.before = lambda number: number == 2 and self.clock.sleep(289)
+        self.assertEqual(self.collect("pulls")[1], {})
+
+    def test_t4_a_target_that_is_not_on_github(self):
+        self.look("look", ["github.pulls"])
+        self.enable("look")
+        for url in ("https://gitlab.com/team/project", "https://github.com/a/b/c", "https://github.com/a_b!/c", None):
+            with self.subTest(url):
+                self.fresh()
+                self.git("remote", *(("set-url", "origin", url) if url else ("remove", "origin")))
+                self.assertEqual(self.run_it()[2], {"look": "failed"})
+                self.assertMissing(self.collect(), *SECTIONS)
+                self.assertEqual((self.hub.tries, self.started()), (0, []))
+
+    def test_w2_only_a_query_is_sent(self):
+        for document in ("mutation($id: ID!) { x }", "{ viewer { login } }", " query($id: ID!) { x }", ""):
+            with self.subTest(document), self.assertRaises(Exception):
+                inputs.read(document, {}, TOKEN)
+        self.assertEqual(self.hub.tries, 0)
+
+    def test_w3_a_name_never_becomes_part_of_a_document(self):
+        text = '"}) { mutation'
+        self.hub.answer = lambda document, variables: {}
+        for document, variables in ((inputs.START, {"owner": text, "name": "project"}),
+                                    (inputs.PULLS, {"owner": "team", "name": "project", "after": text}),
+                                    (inputs.BRANCHES, {"owner": "team", "name": "project", "after": None, "base": text})):
+            inputs.read(document, variables, TOKEN)
+            self.assertEqual(json.loads(self.hub.sent[-1][2]), {"query": document, "variables": variables})
+
+    # Runs
+
+    PLANTED = "import json, sys\n" \
+              "if '.cleaners-input/github.json' not in sys.stdin.read().splitlines():\n    sys.exit('not listed')\n" \
+              "for entry in json.load(open('.cleaners-input/github.json'))['pulls']: print(entry)"
+
+    def test_a1_a_planted_case_holds_the_file(self):
+        file = lambda pulls: f"""files = {{".cleaners-input/github.json" = '{{"pulls": {pulls}}}'}}\n"""
+        code, out = self.planted(self.PLANTED, 'problem = "x"\ninputs = ["github.pulls"]\n[cases.a]\nexpected = ["7"]\n'
+                                 + file([7]) + "[cases.b]\nexpected = []\n" + file([]))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.hub.tries, 0)
+
+    def test_a2_a_card_without_inputs_runs_as_before(self):
+        self.look("absent", None, "import os; print(os.path.lexists('.cleaners-input'))")
+        self.look("empty", [], "import os; print(os.path.lexists('.cleaners-input'))")
+        self.enable("absent", "empty")
+        with mock.patch.dict(sys.modules):
+            del sys.modules["inputs"]
+            code, _, outcomes = self.run_it()
+            self.assertNotIn("inputs", sys.modules)
+        self.assertEqual((code, outcomes), (0, {"absent": "reported", "empty": "reported"}))
+        self.assertEqual([note.read_text() for note in cleaner.RUNS.glob("*.txt")], ["False\n"] * 2)
+        self.assertEqual(self.hub.tries, 0)
+
+    def test_a4_a_run_with_an_unknown_input_fails(self):
+        for number, bad in enumerate((["github.checks"], "github.pulls", [1], [["github.pulls"]], ["github.pull"], ["pulls"],
+                                      ["GitHub.pulls"])):
+            with self.subTest(bad):
+                self.fresh()
+                self.look(f"bad-{number}", bad)
+                self.enable(f"bad-{number}")
+                code, out, outcomes = self.run_it()
+                self.assertEqual((code, outcomes), (1, {f"bad-{number}": "failed"}))
+                self.assertIn("github.milestones", out)
+                self.assertEqual((self.hub.tries, self.started()), (0, []))
+
+    def test_a6_a_name_given_twice_counts_once(self):
+        code, file = self.copied()
+        self.look("look", ["github.pulls", "github.pulls"], code)
+        self.enable("look")
+        self.assertEqual(self.run_it()[2], {"look": "noop"})
+        self.assertEqual(self.hub.documents().count(inputs.PULLS), 2)
+        self.assertEqual(json.loads(file.read_text())["pulls"], self.collect("pulls")[0]["pulls"])
+
+    def test_a7_a_run_that_collected_nothing_fails(self):
+        self.look("look", ["github.pulls"])
+        self.enable("look")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            entry, _ = cleaner.run_one("look", self.repo, lambda path: False, {"level": "shadow"}, "")
+        self.assertEqual(entry["outcome"], "failed")
+        self.assertIn("this run collects no inputs", out.getvalue())
+        self.assertEqual((self.hub.tries, self.started()), (0, []))
+
+    def test_a8_an_error_without_a_text_is_a_failure(self):
+        self.look("look", ["github.pulls"])
+
+        def failing(owner, name, wanted, number):
+            """The given call of owner.name about a wanted path raises an error that says nothing."""
+            real, calls = getattr(owner, name), itertools.count(1)
+
+            def call(path, *args, **more):
+                if wanted(str(path)) and next(calls) == number:
+                    raised.append(path)
+                    raise OSError()
+                return real(path, *args, **more)
+            return mock.patch.object(owner, name, call)
+
+        card, any_file = lambda path: path.endswith("cleaner.toml"), lambda path: not path.endswith("cleaner.toml")
+        places = [("shadow", cleaner.shutil, "copyfile", any_file, 1), ("report", pathlib.Path, "write_bytes", any_file, 1)]
+        places += [(level, pathlib.Path, "read_text", card, number) for level in ("shadow", "report") for number in (1, 2, 3)]
+        for level, *place in places:
+            with self.subTest(level=level, place=place[1], number=place[-1]):
+                raised = []
+                self.fresh()
+                self.enable("look", level=level)
+                with failing(*place):
+                    code, out, outcomes = self.run_it()
+                self.assertEqual(len(raised), 1)
+                self.assertEqual((code, outcomes), (1, {"look": "failed"}))
+                self.assertRegex(out, r"look: FAILED, \S")
+                self.assertEqual(self.started(), [])
+                self.assertEqual({call[:2] for call in self.hub.sent} - {("POST", "/graphql")}, set())
+
+    def test_e9_the_collector_itself_cannot_be_loaded(self):
+        self.look("needs", ["github.pulls"])
+        self.look("plain")
+        self.enable("needs", "plain")
+        with mock.patch.dict(sys.modules, inputs=None):
+            code, out, outcomes = self.run_it()
+        self.assertEqual((code, outcomes), (1, {"needs": "failed", "plain": "noop"}))
+        self.assertIn("github.pulls was not collected", out)
+        self.assertEqual((self.hub.tries, self.started()), (0, ["plain"]))
+
+    def test_t1_t2_the_token(self):
+        self.look("needs", ["github.pulls"])
+        self.look("plain")
+        self.enable("needs", "plain")
+        for first, second in ((None, None), ("", ""), ("a\nb", ""), ("", "a\nb"), ("a b", "")):
+            with self.subTest(first=first, second=second):
+                self.fresh()
+                with mock.patch.dict(os.environ):
+                    for name, value in (("GH_TOKEN", first), ("GITHUB_TOKEN", second)):
+                        os.environ.pop(name)
+                        if value is not None:
+                            os.environ[name] = value
+                    code, out, outcomes = self.run_it()
+                self.assertEqual((code, outcomes), (1, {"needs": "failed", "plain": "noop"}))
+                self.assertIn("set GH_TOKEN or GITHUB_TOKEN", out)
+                self.assertEqual((self.hub.tries, self.started()), (0, ["plain"]))
+        for first, second, sent in (("one", "two", "one"), ("", "two", "two")):
+            with self.subTest(sent), mock.patch.dict(os.environ, GH_TOKEN=first, GITHUB_TOKEN=second):
+                self.fresh()
+                self.assertEqual(self.run_it()[2], {"needs": "noop", "plain": "noop"})
+                self.assertEqual(self.hub.tokens, f"Bearer {sent}")
+
+    def test_t3_the_detector_gets_no_token(self):
+        self.look("look", ["github.pulls"], "import pathlib\nprint(dict(os.environ))\n"
+                  "for p in pathlib.Path('.').rglob('*'):\n    if p.is_file(): print(p, p.read_text())")
+        self.enable("look")
+        seen, real = [], subprocess.run
+
+        def spy(command, **more):
+            if str(command[-1]).endswith("detect.py"):
+                seen.append(more["env"])
+            return real(command, **more)
+        with mock.patch.dict(os.environ, ANOTHER="private-value"), mock.patch.object(cleaner.subprocess, "run", spy):
+            self.assertEqual(self.run_it()[2], {"look": "reported"})
+        self.assertEqual(seen, [{"PATH": os.environ["PATH"], "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}] * 3)
+        note, = cleaner.RUNS.glob("*.txt")
+        self.assertIn("cleaners.github/1", note.read_text())
+        for private in (TOKEN, "ANOTHER", "private-value"):
+            self.assertNotIn(private, note.read_text())
+
+    def three(self):
+        """R1's cleaners, and where each leaves its file."""
+        files = {}
+        for name, needs in (("first", ["github.pulls"]), ("second", ["github.pulls", "github.branches"])):
+            code, files[name] = self.copied(name)
+            self.look(name, needs, code)
+        self.look("third", None, "print(os.path.lexists('.cleaners-input'))")
+        self.enable("first", "second", "third")
+        return files
+
+    def test_r1_one_collection_and_a_file_for_each(self):
+        files = self.three()
+        self.assertEqual(self.run_it()[2], {"first": "noop", "second": "noop", "third": "reported"})
+        self.assertEqual([len(self.hub.variables(document)) for document in
+                          (inputs.START, inputs.PULLS, inputs.BRANCHES, inputs.ISSUES, inputs.MILESTONES)], [1, 2, 2, 0, 0])
+        top = {"schema", "repo", "collected_at", "default_branch"}
+        self.assertEqual(json.loads(files["first"].read_text()).keys(), top | {"pulls"})
+        self.assertEqual(json.loads(files["second"].read_text()).keys(), top | {"pulls", "branches"})
+        self.assertEqual([note.read_text() for note in cleaner.RUNS.glob("*.txt")], ["False\n"])
+
+    def test_r2_a_section_that_is_missing_fails_only_who_needs_it(self):
+        self.three()
+        self.hub.branches[0]["rules"] = None
+        code, out, outcomes = self.run_it()
+        self.assertEqual((code, outcomes), (1, {"first": "noop", "second": "failed", "third": "reported"}))
+        self.assertIn("github.branches was not collected", out)
+        self.assertEqual(self.started(), ["first", "third"])
+
+    def test_r3_a_cleaner_that_will_not_run_asks_for_nothing(self):
+        for name in ("off", "high", "mute"):
+            self.look(name, ["github.issues"])
+        self.look("look", ["github.pulls"])
+        more = '[cleaners.off]\nenabled = false\nlevel = "shadow"\n[cleaners.high]\nenabled = true\nlevel = "propose"\n' \
+               '[cleaners.mute]\nenabled = true\nlevel = "report"\n'
+        self.enable("look", more=more)
+        code, _, outcomes = self.run_it()
+        self.assertEqual((code, outcomes), (1, {"look": "noop"}))
+        self.assertEqual(set(self.hub.documents()), {inputs.START, inputs.PULLS, inputs.AGAIN, inputs.MORE["PullRequest", "labels"]})
+        self.fresh()
+        self.enable(more=more)
+        self.assertEqual(self.run_it()[2], {})
+        self.assertEqual(self.hub.tries, 0)
+
+    def test_r4_a_detector_cannot_change_what_the_next_one_reads(self):
+        spoil = "open('.cleaners-input/github.json', 'w').write('{}'); os.unlink('.cleaners-input/github.json')"
+        self.look("first", ["github.pulls"], spoil)
+        code, file = self.copied()
+        self.look("second", ["github.pulls"], code)
+        self.enable("first", "second")
+        self.assertEqual(self.run_it()[2], {"first": "noop", "second": "noop"})
+        self.assertEqual(json.loads(file.read_text())["pulls"], self.collect("pulls")[0]["pulls"])
+
+    def test_r5_a_card_that_cannot_be_read_stops_nobody_else(self):
+        self.look("look", ["github.pulls"])
+        (cleaner.CLEANERS / "folder/cleaner.toml").mkdir(parents=True)
+        self.look("broken")
+        (cleaner.CLEANERS / "broken/cleaner.toml").write_text("= no TOML")
+        self.enable("absent", "folder", "broken", "look")
+        code, _, outcomes = self.run_it()
+        self.assertEqual((code, outcomes), (1, {"absent": "failed", "folder": "failed", "broken": "failed", "look": "noop"}))
+
+    def test_r6_w5_the_file_reaches_a_real_detector_at_both_levels(self):
+        code, file = self.copied()
+        self.look("look", ["github.pulls"], code + "print('found it')")
+        for level in ("shadow", "report"):
+            with self.subTest(level):
+                self.fresh()
+                self.enable("look", level=level)
+                state = lambda: (self.git("status", "--porcelain", "--ignored"),
+                                 sorted(path.name for path in self.repo.iterdir()))
+                before = state()
+                code, out, outcomes = self.run_it()
+                self.assertEqual((code, outcomes), (0, {"look": "reported"}), out)
+                snapshot = json.loads(file.read_text())
+                self.assertEqual((snapshot["schema"], len(snapshot["pulls"])), ("cleaners.github/1", 3))
+                self.assertEqual(state(), before)
+                calls = [call[:2] for call in self.hub.sent]
+                read = calls.count(("POST", "/graphql"))
+                self.assertEqual(calls[:read], [("POST", "/graphql")] * read)
+                self.assertEqual([method for method, _ in calls[read:]], ["GET", "GET", "POST"] if level == "report" else [])
+                self.assertEqual(calls[-1][1], "/repos/Team/project/issues" if level == "report" else "/graphql")
+
+    def test_w6_a_missing_section_sends_no_report(self):
+        self.look("look", ["github.issues"], "print('found it')")
+        self.enable("look", level="report")
+        self.hub.fail = {2: ("status", 500)}
+        self.assertEqual(self.run_it()[2], {"look": "failed"})
+        self.assertEqual([call[:2] for call in self.hub.sent], [("POST", "/graphql")] * 2)
+
+    def test_w4_a_collection_is_not_the_send_of_a_report(self):
+        import delivery
+        self.look("look", ["github.pulls"])
+        self.enable("look", level="report")
+        through = []
+        transport = delivery.recording(lambda *args: through.append(args), through.append)
+        rules = (self.repo / ".cleaners.toml").read_text()
+        rule = tomllib.loads(rules)["cleaners"]["look"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            entry, url = cleaner.run_one("look", self.repo, lambda path: False, rule, rules, self.collect("pulls"), transport)
+        self.assertEqual((entry["outcome"], url, transport.transmission, through), ("noop", None, "not_sent", []))
+        self.assertGreater(self.hub.tries, 1)
+        self.assertEqual(self.started(), ["look"])
+
+    def test_f1_the_file_cannot_be_written(self):
+        self.look("first", ["github.pulls"])
+        self.look("second", ["github.pulls"])
+        self.enable("first", "second")
+        for where in ("mkdir", "open", "write", "half", "close"):
+            for error in (OSError, RuntimeError):
+                hits = []
+
+                def reached(place):
+                    if place == where and not hits:
+                        hits.append(place)
+                        raise error(WORDS)
+
+                class File:
+                    def __init__(self, *args, **more):
+                        self.real = open(*args, **more)
+
+                    def __enter__(self):
+                        return self
+
+                    def write(self, text):
+                        reached("write")
+                        if where == "half" and not hits:
+                            self.real.write(text[:len(text) // 2])
+                        reached("half")
+                        return self.real.write(text)
+
+                    def __exit__(self, *_):
+                        self.real.close()
+                        reached("close")
+
+                def opening(path, *args, **more):
+                    if not str(path).endswith("github.json"):
+                        return open(path, *args, **more)
+                    reached("open")
+                    return File(path, *args, **more)
+
+                def making(path, *args, real=os.mkdir, **more):
+                    if str(path).endswith(".cleaners-input"):
+                        reached("mkdir")
+                    return real(path, *args, **more)
+
+                with self.subTest(where, error=error):
+                    self.fresh()
+                    with mock.patch.object(cleaner, "open", opening, create=True), mock.patch.object(os, "mkdir", making):
+                        code, out, outcomes = self.run_it()
+                    self.assertEqual(hits, [where])
+                    self.assertEqual((code, outcomes), (1, {"first": "failed", "second": "noop"}))
+                    self.assertIn(f"the collected inputs could not be written ({error.__name__})", out)
+                    self.assertNotIn(WORDS, out)
+                    self.assertEqual(self.started(), ["second"])
+
+    def test_f2_the_temporary_folder_cannot_be_removed(self):
+        self.look("look", ["github.pulls"])
+        self.enable("look")
+
+        class Stuck(tempfile.TemporaryDirectory):
+            def __exit__(self, *args):
+                mine = os.path.exists(os.path.join(self.name, ".cleaners-input"))
+                super().__exit__(*args)
+                if mine:
+                    raise OSError("it is still there")
+        with mock.patch.object(tempfile, "TemporaryDirectory", Stuck):
+            code, out, outcomes = self.run_it()
+        self.assertEqual((code, outcomes, self.started()), (1, {"look": "failed"}, ["look"]))
+        self.assertIn("it is still there", out)
+
+    def test_f3_a_killed_run_leaves_no_word(self):
+        self.look("look", ["github.pulls"], "print('found it')")
+        self.enable("look", level="report")
+        self.assertEqual(self.run_it()[2], {"look": "reported"})
+        requests = len(self.hub.documents())
+        temp, status = self.folder / "temp", self.git("status", "--porcelain", "--ignored")
+        temp.mkdir()
+        die = lambda: os.kill(os.getpid(), signal.SIGKILL)
+        for number in [*range(1, requests + 1), "between"]:
+            with self.subTest(number):
+                self.fresh()
+                self.commit()
+                reported = self.folder / "reported"
+                self.hub.before = lambda tried: tried == number and die()
+
+                def child():
+                    detect, reply = cleaner.detect, self.hub.reply
+                    at_target = lambda folder: os.path.exists(os.path.join(folder, ".cleaners-input/github.json"))
+                    cleaner.detect = lambda name, folder, paths: at_target(folder) and die() or detect(name, folder, paths)
+
+                    def noted(method, path, body):
+                        if path != "/graphql":
+                            reported.touch()
+                        return reply(method, path, body)
+                    self.hub.reply = noted
+                    tempfile.tempdir, os.environ["TMPDIR"] = None, str(temp)
+                    self.call("run", self.repo)
+                process = multiprocessing.get_context("fork").Process(target=child)
+                process.start()
+                process.join(30)
+                self.assertEqual(process.exitcode, -signal.SIGKILL)
+                self.assertEqual((self.ledger(), list(cleaner.RUNS.glob("*")), self.started()), ([], [], []))
+                self.assertFalse(reported.exists())
+                self.assertEqual(self.git("status", "--porcelain", "--ignored"), status)
+
+    # The reserved name
+
+    def reserve(self, level, commit, never=()):
+        """The run of a new target whose git holds what commit put there, by a cleaner with inputs and by one without."""
+        self.fresh_repo()
+        self.enable("needs", "plain", level=level, never=never)
+        commit()
+        self.commit()
+        return self.run_it()
+
+    def assertReserved(self, ran):
+        code, out, outcomes = ran
+        self.assertEqual((code, outcomes), (1, {"needs": "failed", "plain": "failed"}), out)
+        self.assertEqual(out.count("FAILED, "), 2)
+        self.assertEqual(out.count("reserved"), 2)
+        self.assertEqual(self.started(), [])
+        self.assertEqual({call[1] for call in self.hub.sent} - {"/graphql"}, set())
+
+    def test_g1_g2_a_target_that_tracks_the_reserved_name(self):
+        self.look("needs", ["github.pulls"])
+        self.look("plain")
+        name = ".cleaners-input"
+
+        def link():
+            (self.repo / name).symlink_to("README.md")
+            self.git("add", "-A")
+
+        def submodule():
+            self.git("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},{name}")
+
+        def gone():
+            self.add({f"{name}/github.json": "{}"})
+            shutil.rmtree(self.repo / name)
+        shapes = [(path, lambda path=path: self.add({path: "{}"}), ()) for path in (
+            f"{name}/github.json", name, ".Cleaners-Input/x", ".CLEANERS-INPUT", f"docs/{name}/x", ".cleanerſ-input")]
+        shapes += [("link", link, ()), ("submodule", submodule, ()), ("gone", gone, ()),
+                   ("hidden", lambda: self.add({f"{name}/x": "{}"}), [name])]
+        self.assertEqual(".cleanerſ-input".casefold(), name)
+        for level in ("shadow", "report"):
+            for shape, commit, never in shapes:
+                with self.subTest(ascii(shape), level=level):
+                    self.assertReserved(self.reserve(level, commit, never))
+
+    def test_g1_an_empty_folder_in_a_commit(self):
+        self.look("needs", ["github.pulls"])
+        self.look("plain")
+
+        def tree(text):
+            done = subprocess.run(["git", "-C", str(self.repo), "mktree"], input=text, capture_output=True, text=True, check=True)
+            return done.stdout.strip()
+
+        def empty():
+            top = tree(self.git("ls-tree", "HEAD") + f"040000 tree {tree('')}\t.cleaners-input\n")
+            commit = self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit-tree", top, "-m", "x").strip()
+            self.git("update-ref", "HEAD", commit)
+            self.commit = lambda: setattr(self.hub, "head", commit)
+        self.addCleanup(lambda: self.__dict__.pop("commit", None))
+        self.assertReserved(self.reserve("report", empty))
+
+    def test_g1_the_names_cannot_be_listed(self):
+        self.look("needs", ["github.pulls"])
+        self.look("plain")
+        real = cleaner.git
+        for error in (OSError, RuntimeError, cleaner.Refused):
+            def git(repo, *args):
+                if "-rtz" in args:
+                    raise error()
+                return real(repo, *args)
+            with self.subTest(error), mock.patch.object(cleaner, "git", git):
+                ran = self.reserve("report", lambda: None)
+                self.assertReserved(ran)
+                self.assertEqual(ran[1].count(f"the reserved name could not be checked ({error.__name__})"), 2)
+
+    def test_g3_g5_names_that_only_look_alike(self):
+        code, file = self.copied()
+        self.look("needs", ["github.pulls"], code)
+        self.look("plain")
+        names = (".cleaners-input.md", "cleaners-input/x", ".cleaners-inputs/x", ".cleaners-input-old", "docs/x.cleaners-input")
+
+        def untracked():
+            (self.repo / ".cleaners-input").mkdir()
+            (self.repo / ".cleaners-input/github.json").write_text("mine")
+            self.commit()
+        for level in ("shadow", "report"):
+            for shape, commit in (("alike", lambda: self.add(dict.fromkeys(names, "x"))), ("untracked", untracked)):
+                with self.subTest(shape, level=level):
+                    code, out, outcomes = self.reserve(level, commit)
+                    self.assertEqual((code, outcomes), (0, {"needs": "noop", "plain": "noop"}), out)
+                    self.assertEqual(self.started(), ["needs", "plain"])
+                    self.assertEqual(json.loads(file.read_text())["schema"], "cleaners.github/1")
+
+    def test_g7_the_file_is_not_listed(self):
+        listed = self.folder / "listed"
+        self.look("needs", ["github.pulls"], f"open({str(listed)!r}, 'w').write(sys.stdin.read())")
+        self.look("plain")
+
+        def more():
+            self.add({"docs/deep/a.md": "x", "b.md": "x"})
+            (self.repo / "link").symlink_to("docs")
+            self.git("add", "-A")
+            self.git("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},module")
+        for level in ("shadow", "report"):
+            with self.subTest(level):
+                self.assertEqual(self.reserve(level, more)[0], 0)
+                self.assertEqual(sorted(listed.read_text().splitlines()),
+                                 [".cleaners.toml", "README.md", "b.md", "docs/deep/a.md", "link", "module"])
+
+    def test_s1_s2_a_scheduled_run_collects_nothing(self):
+        import routine
+        cleaner.RUNS.mkdir()
+        self.look("needs", ["github.pulls"])
+        self.look("plain")
+        at = lambda day: lambda: datetime(2026, 12, day, 18, 0, 30, tzinfo=timezone.utc)
+        self.enable("needs", "plain")
+        rules = self.repo / ".cleaners.toml"
+        rules.write_text(rules.read_text().replace('level = "shadow"\n', 'level = "shadow"\nschedule = "0 18 * * *"\n'))
+        for name, outcome in (("needs", "failed"), ("plain", "noop")):
+            with self.subTest(name):
+                state = self.folder / f"state-{name}"
+                id = routine.enroll(state, self.repo, name, "0 18 * * *", at(27))
+                routine.tick(state, id, at(28))
+                pair, = routine.status(state, at(28))
+                row = {row["slot"]: row for row in pair["slots"]}["2026-12-28T18:00:00+00:00"]
+                self.assertEqual((row["state"], bool(row["hold"]), row["transmission"]), (outcome, False, "not_sent"))
+                self.assertEqual([entry["outcome"] for entry in self.ledger() if entry["cleaner"] == name], [outcome])
+        self.assertEqual((self.hub.tries, self.started()), (0, ["plain"]))
 
 
 class Init(Base):
