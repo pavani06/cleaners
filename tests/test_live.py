@@ -18,6 +18,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import socket
 import sqlite3
 import stat
@@ -517,11 +518,11 @@ class Host(pilot.Base):
             {"transmission": "attempted", "claimed": {name: reply[name] for name in names if name in (reply or {})},
              "writes": writes} if answered else {})
 
-    def queries(self, pages=2):
-        """The collector's, until this many pages of the pull requests."""
+    def queries(self):
+        """The collector's, page by page."""
         target = dict(zip(("owner", "name"), SLUG.split("/")))
         asked = [{"query": inputs.START, "variables": target}, *({"query": inputs.PULLS, "variables": target | {
-            "after": str(page) if page else None}} for page in range(pages))]
+            "after": str(page) if page else None}} for page in range(len(self.pulls)))]
         return [["POST", "/graphql", one, "right", False, self.tells(one)] for one in asked]
 
     def snapshot(self):
@@ -1488,6 +1489,8 @@ class Failing(sweeping.Stage):
         return range(names.index(self.first) if self.first else 0, names.index(self.last) if self.last else len(calls))
 
     def note(self):
+        # Only the first run gets here. Its notes make it slow, and on a busy machine it passed the 20 seconds of a trial.
+        signal.alarm(120)
         within, frame, files = [], sys._getframe(), {module.__file__ for module in self.modules}
         while frame := frame.f_back:
             if frame.f_code.co_filename in files:
