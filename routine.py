@@ -931,7 +931,7 @@ def _attempt(folder, id, repo, name, slot, destination, clocked, facts):
         return {"disposition": "blocked", "transmission": "not_sent", "reason": reason}
 
     try:
-        rows = _attempts(folder, id)
+        rows = _attempts(folder, id, clocked and _once_each)  # the proof refuses a key that is twice, so no run may mend it
     except Refused as error:
         return blocked(str(error))
     root = Path(repo.folder)
