@@ -949,9 +949,9 @@ class Inputs(Base):
         self.assertEqual(raised, [number])
 
     def collect(self, *sections):
-        """A collection. Whatever becomes of it, it prints nothing, each of its requests is a query: answer knows no document but
-        the constants, and the file a detector gets of it holds what this returns."""
-        out = io.StringIO()
+        """A collection. Whatever becomes of it, it prints nothing and leaves no file in runs/, each of its requests is a query:
+        answer knows no document but the constants, and the file a detector gets of it holds what this returns."""
+        out, before = io.StringIO(), sorted(cleaner.RUNS.rglob("*"))
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             collected = cleaner.collect(self.repo, [f"github.{section}" for section in sections or SECTIONS], {})
             if there := [f"github.{section}" for section in SECTIONS if section in collected[0]]:
@@ -960,6 +960,7 @@ class Inputs(Base):
                     file = pathlib.Path(folder, ".cleaners-input/github.json").read_text()
                 self.assertEqual(json.loads(file), collected[0])
         self.assertEqual(out.getvalue(), "")
+        self.assertEqual(sorted(cleaner.RUNS.rglob("*")), before)
         self.assertEqual({call[:2] for call in self.hub.sent} - {("POST", "/graphql")}, set())
         return collected
 
