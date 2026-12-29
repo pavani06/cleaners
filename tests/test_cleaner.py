@@ -872,6 +872,8 @@ class Inputs(Base):
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 ended = run()
+            except AssertionError:  # run's own check, whose words say what was wrong
+                raise
             except Exception as error:
                 ended = type(error)
         printed = re.sub(re.escape(str(cleaner.RUNS)) + r"/\S+\.txt", lambda path: "NOTE" if os.path.isfile(path[0]) else path[0],
