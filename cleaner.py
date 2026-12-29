@@ -527,7 +527,7 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
             else:
                 paths = tracked(repo)
                 copy_readable(repo, paths, hidden, folder, handle=path is not None)
-            guard = "the reserved name could not be checked ({})"
+            guard = "the reserved name could not be checked (%(kind)s)"
             if has_reserved(committed_names(repo, revision) if level == "report" else paths):
                 guard = f"the target tracks something named {INPUT_FOLDER}, a name reserved for the collected inputs"
                 raise Refused(guard)
@@ -536,16 +536,26 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
                 hand_over(folder, repo, needs, collected)
             found = detect(name, folder, paths)
     except Exception as error:
+        # Every call here can fail as well, so there are few, and none stands outside a `try`.
         if needs is None:  # one more read, only to end this error as this kind of cleaner does
-            with contextlib.suppress(Exception):
+            try:
                 needs = load_card(name)["inputs"]
-        if not (needs or guard or isinstance(error, (Refused, OSError))):
-            raise
-        kind, text = type(error).__name__, str(error)
-        if needs and any(token and token in text for token in map(os.environ.get, ("GH_TOKEN", "GITHUB_TOKEN"))):
-            text = kind
+            except Exception:
+                pass
+        if not (needs or guard):
+            try:
+                raise
+            except (Refused, OSError):  # the ones a cleaner without inputs ends with; any other leaves
+                pass
+        kind, text = error.__class__.__name__, f"{error}"
+        if needs:
+            try:
+                if any(token and token in text for token in map(os.environ.get, ("GH_TOKEN", "GITHUB_TOKEN"))):
+                    text = kind
+            except Exception as unchecked:  # neither text is known to be free of the token
+                text = unchecked.__class__.__name__
         # An error without a text is a failure too.
-        problem = guard.format(kind) if guard else text or (kind if scheduled or needs else "")
+        problem = guard % {"kind": kind} if guard else text or (kind if scheduled or needs else "")
     now, target, commit = datetime.now().astimezone(), repo_name(repo, path), version()
     entry = {"ts": now.isoformat(timespec="seconds"), "cleaner": name, "repo": target, "version": commit, "level": level,
              "outcome": "failed" if problem else "reported" if found else "noop", "cost_usd": 0,
