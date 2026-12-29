@@ -92,6 +92,34 @@ class Guides(unittest.TestCase):
                         self.holds_the_clock_guide(name, near)
         self.assertEqual(*commands)
 
+    def test_both_guides_say_what_makes_a_day_of_the_clock_complete(self):
+        """One phrase for each condition of the proof, for what its long form prints, and for a report that was not sent."""
+        guides = {
+            "README.md": (
+                "one line for each slot of those days, or one for a day that has none", "exactly one slot, the scheduled one",
+                "another install of the same cleaner in the same repository", "started inside that minute",
+                "from the version you give", "against the real GitHub", "had the level `report` and allowed at least one issue",
+                "ended as `noop`, `created` or `reused` by itself", "had to settle never completes a day",
+                "The number of issues it asked GitHub to open is known", "none for `noop` and `reused`",
+                "at least one and no more than the rules allow", "Every record of it is there, once, and none contradicts another",
+                "A pair given twice has no complete day", "cannot be read, has something twice or has a run with no slot",
+                "`a state of this home could not be read`", "or that its report was not sent"),
+            "README.pt-BR.md": (
+                "uma linha para cada horário desses dias, ou uma para o dia que não tem nenhum", "exatamente um horário, o marcado",
+                "outra instalação do mesmo cleaner no mesmo repositório", "começou dentro desse minuto",
+                "com a versão que você informa", "no GitHub de verdade", "tinham o nível `report` e permitiam pelo menos uma issue",
+                "terminou sozinha como `noop`, `created` ou `reused`", "precisou resolver nunca completa um dia",
+                "O número de issues que ela pediu ao GitHub para abrir é conhecido", "nenhuma em `noop` e `reused`",
+                "pelo menos uma e no máximo as que as regras permitem",
+                "Todos os registros dela estão lá, uma vez cada, e nenhum contradiz outro",
+                "Uma dupla informada duas vezes não tem dia completo", "não pode ser lido, tem algo em dobro ou tem uma rodada sem horário",
+                "`a state of this home could not be read`", "ou que o relatório dela não foi enviado")}
+        for name, says in guides.items():
+            text = (ROOT / name).read_text(encoding="utf-8")
+            inspect = text.split(f"\n### {CLOCK[name][1][2]}\n")[1].split("\n### ")[0]
+            with self.subTest(name):
+                self.assertEqual([phrase for phrase in says if phrase not in inspect], [])
+
     def test_the_lab_page_lists_the_clock_s_tool_and_what_is_proved_about_inputs(self):
         def lacks(text):
             runner, = re.findall(r"^- runner tests · .*$", text, re.M)
