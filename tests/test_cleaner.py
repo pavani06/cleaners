@@ -572,7 +572,8 @@ class Connection:
             self.hub.wrong.append(repr(error))
             raise
         if self.fail[0] == "status":
-            self.status, self.body = self.fail[1], f"{WORDS} {TOKEN}".encode()
+            # The data is there as well, so only the status tells.
+            self.status, self.body = self.fail[1], json.dumps(json.loads(self.body) | {"message": f"{WORDS} {TOKEN}"}).encode()
         elif self.fail[0] == "body":
             self.body = self.fail[1](self.body)
         return self
