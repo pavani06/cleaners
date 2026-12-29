@@ -3087,6 +3087,10 @@ class Commands(Rows):
                 look = self.works(host, host.add())
                 self.assertEqual(look["out"], ["<look 1>"])
                 self.same(host.plainly(look), end)
+            # A new schedule is a new enrollment, also when the rules have it and the pin is theirs.
+            host.push({".cleaners.toml": (host.remote / ".cleaners.toml").read_text(encoding="utf-8").replace(
+                host.daily("19:00"), host.daily("20:00"))})
+            self.refuses(host, host.add(schedule=host.daily("20:00")), "another schedule")
 
     @staticmethod
     def uncertain(host):
