@@ -99,12 +99,14 @@ expected = ["app.py: shutil is imported and never used"]
 [cases.after_accents.files]
 "app.py" = "a = 'éééééééé'; import shutil\nb = 'éééééééé'; import os; os.getcwd()\n"
 
-# Near misses: an import kept on purpose, by each mark and by each spelling that says "exported".
+# Near misses: an import kept on purpose, by each mark, in any letter case, and by each spelling that says "exported".
 [cases.kept_on_purpose]
 expected = []
 [cases.kept_on_purpose.files]
 "bare.py" = "import a  # noqa\n"
 "code.py" = "import b  # noqa: F401\n"
+"capitals.py" = "import i  # NOQA\n"
+"mixed.py" = "import j  # NoQA: F401\n"
 "pylint.py" = "import c  # pylint: disable=unused-import\n"
 "last_line.py" = "from d import (\n    e,\n)  # noqa: F401\n"
 "alias.py" = "import f as f\n"
