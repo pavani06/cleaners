@@ -150,7 +150,7 @@ Duas cópias de um repositório, cada uma com seu id, podem relatar o mesmo acha
 
 ## Rodar por agendamento
 
-O relógio roda um cleaner sozinho, no minuto que você escolher, sem nenhum agente no meio. Ele é um timer do systemd, a parte do Linux que inicia programas, e chama direto o código deste projeto. Antes de cada rodada, ele atualiza uma cópia só dele com a versão mais nova do repositório no GitHub. As pastas em que você trabalha não são tocadas. O que o cleaner acha vai para uma issue de verdade no GitHub, conforme as regras de [Publicar achados no GitHub](#publicar-achados-no-github).
+O relógio roda um cleaner sozinho, no minuto que você escolher, sem nenhum agente no meio. Ele é um timer do systemd, a parte do Linux que inicia programas, e chama direto o código deste projeto. Antes de cada rodada, ele atualiza uma cópia só dele com a versão mais nova do repositório no GitHub. As pastas em que você trabalha não são tocadas. Em `report`, o que o cleaner acha vai para uma issue de verdade no GitHub, no repositório que você indicar abaixo, conforme as regras de [Publicar achados no GitHub](#publicar-achados-no-github). Em `shadow`, fica nas anotações.
 
 Um cleaner em um repositório é uma **dupla**. Cada dupla tem seu id e seu timer. Nada é instalado até você dar os comandos abaixo, e eles precisam de Linux com systemd.
 
@@ -172,8 +172,8 @@ Uma recusa é uma linha que diz o motivo. Depois de qualquer outro erro, leia o 
 O que saber antes de começar:
 
 - **O computador precisa estar acordado no minuto marcado,** com a sua sessão aberta: o systemd para os seus timers quando você sai da sessão, a não ser que o `loginctl enable-linger` esteja ligado para o seu usuário. Um minuto que passou fica como `missed` e nunca é refeito.
-- **Quatro coisas param as rodadas de uma dupla,** e o `status` mostra o motivo. O `pause` para a dupla até o `resume`. Se o arquivo de regras tiver qualquer byte diferente do que você aprovou, param todas as duplas daquele repositório, até você aprovar o novo (passo 4 de Instalar, uma vez para cada dupla) ou até os bytes aprovados voltarem. Se uma rodada for interrompida, ou não souber se o relatório dela existe, a dupla para até você resolver (passo 2 de Desfazer). Se alguém mudar a pasta do programa ou fizer um commit na cópia do relógio, as rodadas param até essa pasta voltar a ser como era.
-- **As rodadas do relógio são isoladas.** O detector enxerga a cópia, os cleaners, o Python e os programas do sistema. Só escreve na cópia e fica sem rede, sem token e sem os seus arquivos. Isso vale só para as rodadas do relógio, não para uma rodada manual, um ensaio ou o `cleaner.py test`.
+- **O que para as rodadas de uma dupla até alguém agir.** O `status` mostra qual foi o caso. O `pause` para a dupla até o `resume`. Se o arquivo de regras tiver qualquer byte diferente do que você aprovou, param todas as duplas daquele repositório, até você aprovar o novo (passo 4 de Instalar, uma vez para cada dupla) ou até os bytes aprovados voltarem. Se uma rodada for interrompida, ou não souber se o relatório dela existe, a dupla para até você resolver (passo 2 de Desfazer). Se alguém mudar a pasta do programa, fizer um commit na cópia do relógio ou puser outra pasta no lugar dela, as rodadas param até essa pasta voltar a ser como era. Se o registro das rodadas da dupla não puder ser lido, ou tiver algo em dobro, elas param até você desfazer a dupla e instalar de novo.
+- **As rodadas do relógio são isoladas.** O detector enxerga a cópia, os cleaners e os scripts deste projeto, o Python e os programas do sistema. Só escreve na cópia e fica sem rede, sem token e sem os seus outros arquivos. Isso vale só para o relógio, não para uma rodada manual, um ensaio ou o `cleaner.py test`.
 - **Não mova nem copie a pasta `<home>` depois de instalar.** Os registros dela guardam caminhos completos, então um comando dado no lugar novo pode mexer no antigo.
 
 ### Instalar
@@ -194,19 +194,19 @@ O que saber antes de começar:
    python3 routine.py clock engine <home> <source> <revision>
    ```
 
-3. Guarde o token do GitHub. Ele só precisa de acesso aos repositórios inscritos, com leitura de Contents e leitura e escrita de Issues. O comando fica esperando: cole o token, aperte Enter e depois Ctrl+D. Quando dá certo, ele não mostra nada. O token fica em `<home>/token`, que só o seu usuário consegue ler. Para trocá-lo, dê o comando de novo:
+3. Guarde o token do GitHub. Ele só precisa de acesso aos repositórios inscritos, com leitura de Contents e leitura e escrita de Issues. Um cleaner que declara `inputs` também precisa de leitura do que ele declara. O comando fica esperando: cole o token, aperte Enter e depois Ctrl+D. Quando dá certo, ele não mostra nada. O token fica em `<home>/token`, que só o seu usuário consegue ler. Para trocá-lo, dê o comando de novo:
 
    ```sh
    python3 <home>/engine/<revision>/routine.py clock token <home>
    ```
 
-4. Instale a dupla. Primeiro descubra o hash: dê o comando abaixo com `0` no lugar de `<rules-hash>`. Ele recusa, como deve ser, e diz `the rules file is not the approved one: at commit ... its hash is ...`. Abra o `.cleaners.toml` desse commit no GitHub. Se você aprova o que está escrito lá, esse hash é o valor. Agora dê o comando com ele:
+4. Instale a dupla. Primeiro descubra o hash: dê o comando abaixo com `0` no lugar de `<rules-hash>`. Ele recusa, como deve ser, e diz `the rules file is not the approved one: at commit ... its hash is ...`. Abra o `.cleaners.toml` desse commit no GitHub. Se você aprova o que está escrito lá, esse hash é o valor. Agora dê o comando com ele. O nome do cleaner e o horário que aparecem nele são os das regras do passo 1. Para outro cleaner ou outro horário, os dois mudam: aqui e nas regras.
 
    ```sh
    python3 <home>/engine/<revision>/routine.py clock add <home> <units> <owner/repo> docs-refs "0 18 * * *" <rules-hash>
    ```
 
-   Ele mostra o id da dupla. Guarde. Antes de instalar, o comando testa o cleaner no isolamento e recusa se o computador não permitir isolar. Repetido com os mesmos valores, ele termina uma instalação que foi interrompida. Repetido com um hash novo, ele aprova o novo arquivo de regras e mantém o id.
+   Ele mostra o id da dupla. Guarde. Antes de instalar, o comando testa o cleaner no isolamento e recusa se o computador não permitir isolar. Repetido com os mesmos valores, ele termina uma instalação que foi interrompida. Repetido com o hash de um novo arquivo de regras, o que está na ponta da branch padrão, ele aprova esse arquivo e mantém o id.
 
 5. Ligue o timer. Este é um comando do sistema, e quem dá é você:
 
@@ -216,7 +216,7 @@ O que saber antes de começar:
 
    Depois disso, `systemctl --user list-timers` mostra a próxima rodada da dupla.
 
-Para outra dupla, repita os passos 1, 4 e 5.
+Para outra dupla, repita os passos 1, 4 e 5. O token precisa de acesso ao repositório dela também.
 
 ### Pausar
 
@@ -234,15 +234,15 @@ python3 <home>/engine/<revision>/routine.py resume <home>/state/<revision> <id>
 
 ### Conferir
 
-Para ver todas as duplas, use `status`. Ele mostra cada id com `paused`, `held` e os seus horários (`slots`), cada um com o jeito como terminou e o motivo:
+Para ver todas as duplas desta versão, também as removidas, use `status`. Ele mostra cada id com `paused`, `held` e os seus horários (`slots`), cada um com o jeito como terminou e, quando a rodada deu um, o motivo:
 
 ```sh
 python3 <home>/engine/<revision>/routine.py status <home>/state/<revision>
 ```
 
-Um horário terminou bem quando está como `noop` (nada a relatar), `created` (uma issue foi aberta) ou `reused` (a mesma issue já estava aberta). `local_only` é um achado de um cleaner em `shadow`, guardado nas anotações. `missed`, `blocked` e `failed` querem dizer que a checagem daquele minuto não rodou ou não chegou ao fim. `uncertain` e `interrupted` param a dupla até você resolver. Os achados ficam em `<home>/engine/<revision>/runs/`.
+Um horário terminou bem quando está como `noop` (nada a relatar), `created` (uma consulta posterior ao GitHub achou a issue deste relatório) ou `reused` (a mesma issue já estava aberta). `local_only` é um achado de um cleaner em `shadow`, guardado nas anotações. `missed`, `blocked` e `failed` querem dizer que a checagem daquele minuto não rodou ou não chegou ao fim, ou que o relatório dela não foi enviado. `uncertain` e `interrupted` param a dupla até você resolver. Os achados ficam em `<home>/engine/<revision>/runs/`.
 
-Para uma linha sobre o último dia, use `proof --daily`. Para várias duplas, escreva os ids um depois do outro, no fim:
+Para uma linha sobre o último dia que teve um horário, use `proof --daily`. Para várias duplas, escreva os ids um depois do outro, no fim:
 
 ```sh
 python3 <home>/engine/<revision>/routine.py proof --daily <home> <first-day> <revision> <id>
@@ -254,15 +254,24 @@ A linha é assim:
 2027-01-13: 2 of 3 ended with nothing pending, noop 2, missed 1; 1 of 7 days complete
 ```
 
-Ela conta sete dias seguidos a partir de `<first-day>`. Enquanto os sete não estiverem completos, o comando termina com código de saída 1, mesmo em um dia bom. Quem repassa a linha ignora esse código.
+O primeiro número diz quantas duplas tiveram o dia completo, como explicado abaixo, e as palavras depois dele dizem como terminaram os horários daquele dia. O comando conta sete dias seguidos a partir de `<first-day>`. Enquanto os sete não estiverem completos, ele termina com código de saída 1, mesmo em um dia bom. Quem repassa a linha ignora esse código.
 
-Para a prova inteira, use `proof`. Ele mostra uma linha para cada dupla e dia, e quantos estão completos. Só termina com código de saída 0 quando os sete dias estão completos para todas as duplas:
+Para a prova inteira, use `proof`. Ele mostra uma linha para cada horário desses dias, ou uma para o dia que não tem nenhum, e depois quantos dias estão completos, somando todas as duplas. Só termina com código de saída 0 quando os sete dias estão completos para todas as duplas:
 
 ```sh
 python3 <home>/engine/<revision>/routine.py proof <home> <first-day> <revision> <id>
 ```
 
-Um dia está completo quando sua única rodada começou no minuto marcado, com a versão aprovada e no GitHub de verdade, terminou como `noop`, `created` ou `reused` e não abriu mais issues do que as regras permitem. Depois de um dia incompleto, recomece a contagem com um `<first-day>` posterior.
+O dia de uma dupla está completo quando tudo isto é verdade:
+
+- Ele tem exatamente um horário, o marcado. Um horário de outra instalação do mesmo cleaner no mesmo repositório, com outro id ou outra versão, também conta, mesmo que tenha sido perdido.
+- A rodada começou dentro desse minuto, com a versão que você informa e no GitHub de verdade.
+- As regras tinham o nível `report` e permitiam pelo menos uma issue.
+- Ela terminou sozinha como `noop`, `created` ou `reused`. Um horário que você ou o `clock settle` precisou resolver nunca completa um dia.
+- O número de issues que ela pediu ao GitHub para abrir é conhecido: nenhuma em `noop` e `reused`, e em `created` pelo menos uma e no máximo as que as regras permitem. Quando o envio deu erro, esse número pode ser desconhecido, e `writes` mostra `-`.
+- Todos os registros dela estão lá, uma vez cada, e nenhum contradiz outro.
+
+Uma dupla informada duas vezes não tem dia completo. Também não tem uma dupla cujo registro de rodadas não pode ser lido, tem algo em dobro ou tem uma rodada sem horário. Quando um estado de `<home>` está assim, em qualquer versão, nenhuma dupla tem, e as duas formas acrescentam a linha `a state of this home could not be read`. Depois de um dia incompleto, recomece a contagem com um `<first-day>` posterior.
 
 ### Desfazer
 
@@ -282,13 +291,13 @@ Faça isto para cada dupla. Para trocar o horário ou a versão aprovada, desfa�
    systemctl --user disable --now cleaners-<id>.timer
    ```
 
-4. Remova a dupla. Espere o minuto seguinte ao da última rodada, porque naquele mesmo minuto o comando recusa. Quando dá certo, ele não mostra nada:
+4. Remova a dupla. Espere o minuto seguinte ao da última rodada, porque naquele mesmo minuto, e enquanto uma rodada acontece, o comando recusa. Quando dá certo, ele não mostra nada:
 
    ```sh
    python3 <home>/engine/<revision>/routine.py clock remove <home> <units> <id>
    ```
 
-Os arquivos do timer e a cópia do relógio somem. O histórico, o programa e o token continuam em `<home>`. Quando não sobrar nenhuma dupla, revogue o token no GitHub.
+Os arquivos do timer e a cópia do relógio somem. Se havia outra pasta no lugar dessa cópia, ela fica onde está. O histórico, o programa e o token continuam em `<home>`. Quando não sobrar nenhuma dupla, revogue o token no GitHub.
 
 ## Criar o seu cleaner
 

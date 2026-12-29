@@ -150,7 +150,7 @@ Two copies of one repository, each with its own id, can report the same finding 
 
 ## Run on a schedule
 
-The clock runs a cleaner by itself, at the minute you choose, with no agent in between. It is a timer of systemd, the part of Linux that starts programs, and it calls this project's code directly. Before each run it brings a copy of its own up to the newest version of the repository on GitHub. It never touches the folders you work in. What the cleaner finds goes to a real GitHub issue, by the rules of [Report findings on GitHub](#report-findings-on-github).
+The clock runs a cleaner by itself, at the minute you choose, with no agent in between. It is a timer of systemd, the part of Linux that starts programs, and it calls this project's code directly. Before each run it brings a copy of its own up to the newest version of the repository on GitHub. It never touches the folders you work in. In `report`, what the cleaner finds goes to a real GitHub issue in the repository you name below, by the rules of [Report findings on GitHub](#report-findings-on-github). In `shadow`, it stays in the notes.
 
 One cleaner in one repository is a **pair**. Each pair has its own id and its own timer. Nothing is installed until you give the commands below, and they need Linux with systemd.
 
@@ -172,8 +172,8 @@ A refusal is one line that says why. After any other error, read `status` before
 What to know before you start:
 
 - **The machine must be awake at the minute,** with you signed in: systemd stops your timers when you sign out, unless `loginctl enable-linger` is on for your user. A minute that passed is `missed` and is never replayed.
-- **Four things stop the runs of a pair,** and `status` shows the reason. `pause` stops them until `resume`. A rules file that differs in any byte from the one you approved stops every pair of that repository, until you approve the new one (step 4 of Install, once for each pair) or the approved bytes are back. A run that was cut short, or that does not know whether its report exists, stops them until you settle it (step 2 of Undo). A change in the program's folder, or a commit in the clock's copy, stops them until that folder is as it was.
-- **The clock's runs are caged.** The detector sees the copy, the cleaners, Python and the system's programs. It writes in the copy alone and has no network, no token and none of your files. This holds for the clock's runs alone, not for a run by hand, a rehearsal or `cleaner.py test`.
+- **What stops the runs of a pair until somebody acts.** `status` shows which one it is. `pause` stops them until `resume`. A rules file that differs in any byte from the one you approved stops every pair of that repository, until you approve the new one (step 4 of Install, once for each pair) or the approved bytes are back. A run that was cut short, or that does not know whether its report exists, stops them until you settle it (step 2 of Undo). A change in the program's folder, a commit in the clock's copy or another folder in its place stops them until that folder is as it was. A record of the pair's runs that cannot be read, or that has something twice, stops them until you undo the pair and install it again.
+- **The clock's runs are caged.** The detector sees the copy, this project's cleaners and scripts, Python and the system's programs. It writes in the copy alone and has no network, no token and none of your other files. This holds for the clock alone, not for a run by hand, a rehearsal or `cleaner.py test`.
 - **Do not move or copy `<home>` after an install.** Its records hold full paths, so a command in the new place could act on the old one.
 
 ### Install
@@ -194,19 +194,19 @@ What to know before you start:
    python3 routine.py clock engine <home> <source> <revision>
    ```
 
-3. Store the GitHub token. It needs access to the enrolled repositories only, with Contents read and Issues read/write. The command waits: paste the token, press Enter and then Ctrl+D. It prints nothing when it worked. The token stays in `<home>/token`, which only your user can read. To change it, give the command again:
+3. Store the GitHub token. It needs access to the enrolled repositories only, with Contents read and Issues read/write. A cleaner that names `inputs` also needs read access to what it names. The command waits: paste the token, press Enter and then Ctrl+D. It prints nothing when it worked. The token stays in `<home>/token`, which only your user can read. To change it, give the command again:
 
    ```sh
    python3 <home>/engine/<revision>/routine.py clock token <home>
    ```
 
-4. Install the pair. First look up the hash: give the command below with `0` in place of `<rules-hash>`. It refuses, as it should, and says `the rules file is not the approved one: at commit ... its hash is ...`. Open `.cleaners.toml` at that commit on GitHub. If you approve what it says, that hash is the value. Now give the command with it:
+4. Install the pair. First look up the hash: give the command below with `0` in place of `<rules-hash>`. It refuses, as it should, and says `the rules file is not the approved one: at commit ... its hash is ...`. Open `.cleaners.toml` at that commit on GitHub. If you approve what it says, that hash is the value. Now give the command with it. The cleaner's name and the time in it are the ones of the rules in step 1. For another cleaner or another time, both change: here and in the rules.
 
    ```sh
    python3 <home>/engine/<revision>/routine.py clock add <home> <units> <owner/repo> docs-refs "0 18 * * *" <rules-hash>
    ```
 
-   It prints the id of the pair. Keep it. The command first tries the cleaner in the cage, and refuses on a machine that does not allow one. Given again with the same values, it finishes an install that was cut short. Given again with a new hash, it approves a new rules file and keeps the id.
+   It prints the id of the pair. Keep it. The command first tries the cleaner in the cage, and refuses on a machine that does not allow one. Given again with the same values, it finishes an install that was cut short. Given again with the hash of a new rules file, the one at the tip of the default branch, it approves that file and keeps the id.
 
 5. Turn the timer on. This is a command of the system, and yours to give:
 
@@ -216,7 +216,7 @@ What to know before you start:
 
    `systemctl --user list-timers` then shows the pair's next run.
 
-For another pair, repeat steps 1, 4 and 5.
+For another pair, repeat steps 1, 4 and 5. The token needs access to its repository too.
 
 ### Pause
 
@@ -234,15 +234,15 @@ python3 <home>/engine/<revision>/routine.py resume <home>/state/<revision> <id>
 
 ### Inspect
 
-To see every pair, use `status`. It prints each id with `paused`, `held` and its slots, which are its scheduled minutes, each with how it ended and why:
+To see every pair of this version, removed ones too, use `status`. It prints each id with `paused`, `held` and its slots, which are its scheduled minutes, each with how it ended and, when a run said one, the reason:
 
 ```sh
 python3 <home>/engine/<revision>/routine.py status <home>/state/<revision>
 ```
 
-A good slot is `noop` (nothing to report), `created` (an issue was opened) or `reused` (the same issue was already open). `local_only` is a finding of a cleaner in `shadow`, kept in the notes. `missed`, `blocked` and `failed` mean that this minute's check did not run or did not finish. `uncertain` and `interrupted` stop the pair until you settle them. The findings are in `<home>/engine/<revision>/runs/`.
+A good slot is `noop` (nothing to report), `created` (a later look at GitHub found the issue of this report) or `reused` (the same issue was already open). `local_only` is a finding of a cleaner in `shadow`, kept in the notes. `missed`, `blocked` and `failed` mean that this minute's check did not run or did not finish, or that its report was not sent. `uncertain` and `interrupted` stop the pair until you settle them. The findings are in `<home>/engine/<revision>/runs/`.
 
-For one line about the last day, use `proof --daily`. For several pairs, write their ids one after another at the end:
+For one line about the last day that had a slot, use `proof --daily`. For several pairs, write their ids one after another at the end:
 
 ```sh
 python3 <home>/engine/<revision>/routine.py proof --daily <home> <first-day> <revision> <id>
@@ -254,15 +254,24 @@ The line looks like this:
 2027-01-13: 2 of 3 ended with nothing pending, noop 2, missed 1; 1 of 7 days complete
 ```
 
-It counts seven days in a row from `<first-day>`. Until all seven are complete the command ends with exit code 1, also on a good day, so whoever passes the line on ignores that code.
+The first number is how many pairs had a complete day, as told below, and the words after it say how the slots of that day ended. The command counts seven days in a row from `<first-day>`. Until all seven are complete the command ends with exit code 1, also on a good day, so whoever passes the line on ignores that code.
 
-For the whole proof, use `proof`. It prints one line for each pair and day, and how many are complete. It ends with exit code 0 only when all seven days are complete for every pair:
+For the whole proof, use `proof`. It prints one line for each slot of those days, or one for a day that has none, and then how many days are complete, all pairs together. It ends with exit code 0 only when all seven days are complete for every pair:
 
 ```sh
 python3 <home>/engine/<revision>/routine.py proof <home> <first-day> <revision> <id>
 ```
 
-A day is complete when its one run started in its minute, from the approved version and against the real GitHub, ended as `noop`, `created` or `reused`, and opened no more issues than the rules allow. After a day that is not complete, count again from a later `<first-day>`.
+The day of a pair is complete when all of this is true:
+
+- It has exactly one slot, the scheduled one. A slot of another install of the same cleaner in the same repository, with another id or version, counts too, also when it was missed.
+- The run started inside that minute, from the version you give and against the real GitHub.
+- The rules had the level `report` and allowed at least one issue.
+- It ended as `noop`, `created` or `reused` by itself. A slot that you or `clock settle` had to settle never completes a day.
+- The number of issues it asked GitHub to open is known: none for `noop` and `reused`, and for `created` at least one and no more than the rules allow. When the send met an error, that number can be unknown, and `writes` shows `-`.
+- Every record of it is there, once, and none contradicts another.
+
+A pair given twice has no complete day. Neither has a pair whose record of runs cannot be read, has something twice or has a run with no slot. When a state of `<home>` is like that, in any version, no pair has one, and both forms add the line `a state of this home could not be read`. After a day that is not complete, count again from a later `<first-day>`.
 
 ### Undo
 
@@ -282,13 +291,13 @@ Do this for each pair. To change the schedule or the approved version, undo the 
    systemctl --user disable --now cleaners-<id>.timer
    ```
 
-4. Remove the pair. Wait for the minute after its last run, because in that same minute the command refuses. It prints nothing when it worked:
+4. Remove the pair. Wait for the minute after its last run, because in that same minute, and while a run goes on, the command refuses. It prints nothing when it worked:
 
    ```sh
    python3 <home>/engine/<revision>/routine.py clock remove <home> <units> <id>
    ```
 
-The timer's files and the clock's copy are gone. The history, the program and the token stay in `<home>`. When no pair is left, revoke the token on GitHub.
+The timer's files and the clock's copy are gone. If another folder was in the place of that copy, it stays there. The history, the program and the token stay in `<home>`. When no pair is left, revoke the token on GitHub.
 
 ## Make your own cleaner
 
