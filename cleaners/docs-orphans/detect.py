@@ -1,8 +1,8 @@
 """Print each tracked Markdown file that no chain of links reaches from AGENTS.md, CLAUDE.md or a SKILL.md.
 
 A link or a name in backticks counts wherever it stands, inside a code example too: the detector may miss a page that
-only an example links, rather than print one that a [text](target) link reaches. Refuses when it cannot know: there is no such file to
-start from, or this copy lacks a page, which may link the others.
+only an example links, rather than print one that a [text](target) link reaches. Refuses when it cannot know: there is
+no such file to start from, or this copy lacks a page, which may link the others.
 """
 import re
 import sys
