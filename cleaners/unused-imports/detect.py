@@ -15,17 +15,17 @@ from posixpath import basename
 from unicodedata import normalize
 
 
-def spellings(text):
+def views(text):
     """text as written, as Python spells names (NFKC), and so word by word, where a sign as in os™ adds no letters."""
     by_word = re.sub(r"\w+", lambda word: normalize("NFKC", word[0]), text)
     return text, normalize("NFKC", text), normalize("NFC", by_word)  # NFC: an accent joins the word before it
 
 
-def mentions(name, texts):
-    """How often name stands as a whole word in each of the spellings of a text."""
-    # not \b, which finds no edge after a name that ends in a combining sign
-    return [len(re.findall(rf"(?<!\w){re.escape(word)}(?!\w)", text)) if word in text else 0  # `in` first: it is fast
-            for word, text in zip(spellings(name), texts)]
+def stands(names, text_views, own_views=("", "", "")):
+    """True when a spelling of a name is a whole word in a view of a text, more often than in the same view of own."""
+    words = {name: re.compile(rf"(?<!\w){re.escape(name)}(?!\w)") for name in names}  # \b misses combining signs
+    return any(name in view and len(word.findall(view)) > len(word.findall(own))  # `in` first: it is fast
+               for name, word in words.items() for view, own in zip(text_views, own_views))
 
 
 paths = sorted({path for path in sys.stdin.read().splitlines() if path.endswith(".py")})
@@ -43,7 +43,7 @@ for path in paths:
     except (SyntaxError, ValueError, LookupError, RecursionError, MemoryError):
         unreadable += 1
         continue
-    texts[path] = spellings(text)
+    texts[path] = views(text)
     imports[path] = [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))]
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module:
@@ -63,16 +63,17 @@ for path in paths:
             continue
         if isinstance(node, ast.ImportFrom) and node.module == "__future__" and not node.level:
             continue
-        statement = spellings(ast.get_source_segment(text, node))
+        statement = views(ast.get_source_segment(text, node))
         for alias in node.names:
             name = alias.asname or alias.name.split(".")[0]
             if name == "*" or alias.asname == alias.name:
                 continue
-            if any(found > own for found, own in zip(mentions(name, texts[path]), mentions(name, statement))):
-                continue
+            parts = re.split(r"[\s.\\]+", ast.get_source_segment(text, alias))  # as written: `a.b as c`, `a.b` or `b`
+            spellings = {name, parts[-1 if alias.asname else 0]}
+            dotted = {f"{stem}.{spelling}" for stem in (module, parsed) for spelling in spellings}
             taken = (takers[parsed, name] | takers[parsed, "*"]) - {path}
-            others = (texts[other] for other in paths if other != path)
-            if not taken and not any(any(mentions(f"{module}.{name}", other)) for other in others):
+            if not (stands(spellings, texts[path], statement) or taken
+                    or any(stands(dotted, texts[other]) for other in paths if other != path)):
                 unused.add(name)
     for name in sorted(unused):
         print(f"{path}: {name} is imported and never used")
