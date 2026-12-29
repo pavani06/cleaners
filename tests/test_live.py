@@ -10,6 +10,7 @@ import base64
 import contextlib
 import copy
 import ctypes
+import fcntl
 import hashlib
 import http.client
 import io
@@ -478,7 +479,7 @@ class Host(pilot.Base):
                           and not (here == self.state and name.startswith("tmp"))]
             for name in names:
                 file = here / name
-                read = here == self.state and not name.endswith(".lock") or here.name == "runs"
+                read = here.parent == self.home / "state" and not name.endswith(".lock") or here.name == "runs"
                 name = re.sub(r"^\d{8}T\d{12}-", "", name) if here.name == "runs" else name
                 found[str(here / name)] = [oct(stat.S_IMODE(file.stat().st_mode)),
                                            None if read else file.read_text(encoding="utf-8")]
@@ -1456,6 +1457,583 @@ class Collected(Rows):
                 self.one(lambda host: None, lambda host, before: host.ends(before, *(
                     ("failed", "failed", None, False, host.detected()[:-1]) if lists else ("blocked", "blocked", None, False, [])
                 )), broken=False, name="asks", rehearsal=True, lists=lists)
+
+
+class Proof(Rows):
+    """P: the proof, on real runs of three pairs over seven days, 2026-12-02 to 08. Pair 1 has nothing to report. The first
+    report of pair 2 is known by its text, because the reply was lost, and that of pair 3 by its reply. Both find it again on
+    each later day. Pair 3 runs last, so a case that needs another end of its last day makes that run anew.
+
+    What a case changes by hand is what a run cannot leave, or what `clock add` and `clock remove` of step 5 will."""
+    KEEPS = "id", "name", "at", "copy", "still", "clean", "broken", "finding", "cases", "planted", "title", "body"
+    LAST = "2026-12-08: 3 of 3 ended with nothing pending, noop 1, reused 2; {} of 7 days complete"
+    NONE = "slot - ended - started - revision - destination - writes -: not complete, -"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.host = host = Host(broken=False, name="asks", at="17:00")
+        cls.addClassCleanup(host.close)
+        cls.rules = (host.remote / ".cleaners.toml").read_text(encoding="utf-8") + "".join(
+            f'[cleaners.{name}]\nenabled = true\nlevel = "report"\nschedule = "{host.daily(at)}"\noutputs = {{ issue = 1 }}\n'
+            for name, at in (("look", "17:30"), ("docs-refs", "18:00")))
+        host.push({".cleaners.toml": cls.rules, "a.md": "bad\n", "README.md": pilot.BROKEN})
+        host.pin()
+        cls.pairs = [cls.about()]
+        for name, at in (("look", "17:30"), ("docs-refs", "18:00")):
+            host.pair(name, at)
+            cls.pairs.append(cls.about())
+        cls.ids = [pair["id"] for pair in cls.pairs]
+        host.words |= {id: f"<id {place}>" for place, id in enumerate(cls.ids, 1)}
+        cls.another = "b" * 40  # another revision
+        host.words[cls.another] = "<another>"
+        host.reply = lambda made: None
+        cls.go(2, 2, "created")
+        host.reply = lambda made: made
+        for day in range(2, 8):
+            cls.go(1, day, "noop")
+            if day > 2:
+                cls.go(2, day, "reused")
+        two = cls.keep()
+        for place, state in ((1, "noop"), (2, "reused")):
+            cls.go(place, 8, state)
+        cls.others = cls.keep()  # pair 3 has not run
+        cls.back(two)
+        for day in range(2, 8):
+            cls.go(3, day, "created" if day == 2 else "reused")
+        cls.six = cls.keep()
+        for place, state in ((1, "noop"), (2, "reused")):
+            cls.go(place, 8, state)
+        cls.almost = cls.keep()  # pair 3 has not run on the last day
+        cls.go(3, 8, "reused")
+        cls.whole = cls.keep()
+
+    @classmethod
+    def about(cls):
+        return {name: vars(cls.host)[name] for name in cls.KEEPS}
+
+    @classmethod
+    def go(cls, place, day, state, clock=None, *faults):
+        """One run of this pair, which must end like this."""
+        vars(cls.host).update(cls.pairs[place - 1])
+        look = cls.host.left(cls.host.run(day, clock, *faults))
+        ended = look["slots"].get(cls.host.slot(), {}).get("state")
+        assert ended == state, (place, day, ended, look["out"], look["err"])
+
+    @classmethod
+    def keep(cls):
+        """Every state folder and the destination, as they are."""
+        return cls.tree(), cls.host.hub.file.read_bytes()
+
+    @classmethod
+    def tree(cls):
+        """Every file and folder under the states: its mode, and its bytes or where it leads."""
+        found = {}
+        for file in sorted((cls.host.home / "state").rglob("*")):
+            mode = file.lstat().st_mode
+            found[file] = mode, (os.readlink(file) if file.is_symlink() else None if file.is_dir() or not mode & 0o400
+                                 else file.read_bytes())
+        return found
+
+    @classmethod
+    def back(cls, kept):
+        files, hub = kept
+        states = cls.host.home / "state"
+        shutil.rmtree(states)
+        states.mkdir()
+        for file, (mode, data) in files.items():
+            if stat.S_ISLNK(mode):
+                file.symlink_to(data)
+                continue
+            if stat.S_ISDIR(mode):
+                file.mkdir()
+            else:
+                file.write_bytes(data or b"")
+            file.chmod(stat.S_IMODE(mode))
+        tips = cls.host.hub.read()["tips"]
+        cls.host.hub.file.write_bytes(hub)
+        cls.host.hub.change(tips=tips)  # what was pushed since then is still there
+
+    def setUp(self):
+        self.back(self.whole)
+        vars(self.host).update(self.pairs[2])
+
+    # What the proof should say
+
+    def told(self, place, day, state=None, at=None, began=..., writes=None, whole=None, revision="<version>", where="live"):
+        """The line of one slot. Without more it is the one of P1."""
+        state = state or ("noop" if place == 1 else "created" if day == 2 else "reused")
+        at = at or ("17:00", "17:30", "18:00")[place - 1]
+        began = f"{at}:30Z" if began is ... else began
+        writes = writes or ("1 of 1" if state == "created" else "0 of 1")
+        whole = state in ("noop", "created", "reused") if whole is None else whole
+        return (f"pair {place} 2026-12-{day:02} slot {at}Z ended {state} started {began} revision {revision} {where} "
+                f"writes {writes}: {'complete' if whole else f'not complete, {state}'}")
+
+    def missed(self, place, day, at=None):
+        """A slot that no run took."""
+        return self.told(place, day, "missed", at, "-", "-", revision="-", where="destination -")
+
+    def none(self, place, day):
+        return f"pair {place} 2026-12-{day:02} {self.NONE}"
+
+    def lines(self, changed=(), whole=None, places=3):
+        """All of the long form: P1's, but for the days in changed, each with its line or lines. whole=False is no day complete."""
+        changed, lines, complete = dict(changed), [], 0
+        for place in range(1, places + 1):
+            for day in range(2, 9):
+                now = changed.get((place, day)) or self.told(place, day, whole=whole)
+                now = [now] if isinstance(now, str) else now
+                complete += now[0].endswith(": complete")
+                lines += now
+        return [*lines, f"{complete} of {7 * places} complete"]
+
+    def proves(self, code, lines, daily, ids=None, day=8, time="19:30:30", revision=None, seen=True, change=lambda: None):
+        """Both forms end like this on the state as it is now, which is read-only for them and stays as it was. seen=False is
+        for a state that the look cannot read. change is done in the process of the proof."""
+        given = "2026-12-02", revision or self.host.version, *(ids or self.ids)
+        kept = self.keep()
+        for file, (mode, _) in kept[0].items():
+            if not file.is_symlink():
+                file.chmod(stat.S_IMODE(mode) & 0o555)
+        try:
+            before = self.tree(), seen and self.host.look()
+            for flag, said in ((), lines), (("--daily",), daily):
+                def act():
+                    change()
+                    routine._utc = moments(time, day=day)
+                    return routine.main(["routine.py", "proof", *flag, str(self.host.home), *given])
+                if seen:
+                    self.same(self.host.left(act), before[1] | {"exit": ["returned", code], "out": said})
+                else:
+                    end = sweeping.apart(lambda: self.host.apart(act), self.host.out)
+                    out, err = (self.host.plain((self.host.book / name).read_text(encoding="utf-8"))
+                                for name in ("stdout", "stderr"))
+                    self.assertEqual((list(end[:2]), out.splitlines(), err), (["returned", code], said, ""))
+                self.assertTrue(self.tree() == before[0], "the state changed")
+        finally:
+            for file in kept[0]:
+                if not file.is_symlink() and file.is_dir():
+                    file.chmod(0o700)
+            self.back(kept)
+
+    def last(self, days=6, **states):
+        """The daily line when the last day of pair 3 ended in another way."""
+        ends = {"noop": 1, "reused": 1} | states
+        words = ", ".join(f"{word} {ends[word]}" for word in ("noop", "local_only", "created", "reused", "blocked", "failed",
+                                                              "uncertain", "missed", "due", "interrupted") if word in ends)
+        return [f"2026-12-08: 2 of 3 ended with nothing pending, {words}; {days} of 7 days complete"]
+
+    # What a case changes by hand
+
+    def sql(self, *statements, state=None):
+        """Each with :id and :day2 for pair 3 and its first slot."""
+        with contextlib.closing(sqlite3.connect((state or self.host.state) / "routine.db")) as db, db:
+            for statement in statements:
+                db.execute(statement, {"id": self.ids[2], "day2": self.at(2), "day3": self.at(3), "one": self.ids[0],
+                                       "noop": "2026-12-02T17:00:00+00:00", "another": self.another})
+
+    @staticmethod
+    def at(day, time="18:00"):
+        return f"2026-12-{day:02}T{time}:00+00:00"
+
+    def attempts(self, change):
+        """change gets the rows of pair 3 and may return other text for the file."""
+        file = self.host.state / f"{self.ids[2]}.attempts"
+        rows = json.loads(file.read_text(encoding="utf-8"))
+        file.write_text(change(rows) or json.dumps(rows), encoding="utf-8")
+
+    def elsewhere(self):
+        """A state folder of another revision, without a file."""
+        folder = self.host.home / "state" / self.another
+        folder.mkdir(0o700)
+        return folder
+
+    def test_p1_the_proof_of_seven_good_days(self):
+        for day, time in ((8, "18:00:59"), (8, "19:30:30"), (12, "10:00:00")):
+            with self.subTest(day=day, time=time):
+                self.proves(0, self.lines(), [self.LAST.format(7)], day=day, time=time)
+
+    def test_p2_the_proof_with_one_slot_that_ended_otherwise(self):
+        host = self.host
+
+        def missed():
+            self.go(3, 8, "missed", moments("19:00:30", day=8))
+
+        def late():
+            self.go(3, 8, "missed", moments("18:00:30", "18:00:59", "18:01:00", day=8))
+
+        def blocked():
+            host.token(None)
+            self.go(3, 8, "blocked")
+            host.token(pilot.TOKEN)
+
+        def failed():
+            link = host.book / f"github.com/{SLUG}.git"
+            link.rename(host.book / "away")
+            self.go(3, 8, "failed")
+            (host.book / "away").rename(link)
+
+        def uncertain():
+            host.there()
+            host.makes = False
+            self.go(3, 8, "uncertain")
+            host.makes = True
+
+        def confirmed():
+            uncertain()
+            host.there(host.issue())
+            self.assertEqual(host.left(host.settle())["slots"][host.slot()]["resolution"], "created")
+
+        def in_the_check():
+            self.go(3, 8, "started", None, (KILL, "cleaner.run_one", "detect"))
+
+        def resolved():
+            in_the_check()
+            self.assertEqual(host.left(host.resolve("failed"))["slots"][host.slot()]["resolution"], "failed")
+
+        def after_the_intent():
+            host.there()
+            self.go(3, 8, "started", None, (KILL, "delivery.transport", "github", host.saved))
+
+        def local_only():
+            host.push({".cleaners.toml": self.rules.removesuffix('outputs = { issue = 1 }\n').replace(
+                f'"report"\nschedule = "{host.daily("18:00")}"', f'"shadow"\nschedule = "{host.daily("18:00")}"')})
+            host.pin()
+            self.go(3, 8, "local_only")
+            host.push({".cleaners.toml": self.rules})
+        for change, end in (
+                (lambda: None, self.missed(3, 8)), (missed, self.missed(3, 8)),
+                (late, self.told(3, 8, "missed", began="-", writes="0 of -")), (blocked, self.told(3, 8, "blocked")),
+                (failed, self.told(3, 8, "failed", writes="0 of -")),
+                (uncertain, self.told(3, 8, "uncertain", writes="1 of 1")),
+                (confirmed, self.told(3, 8, "uncertain", writes="1 of 1")),
+                (in_the_check, self.told(3, 8, "interrupted")), (resolved, self.told(3, 8, "interrupted")),
+                (after_the_intent, self.told(3, 8, "interrupted", writes="- of 1")),
+                (local_only, self.told(3, 8, "local_only", writes="0 of 0"))):
+            with self.subTest(change.__name__):
+                self.back(self.almost)
+                change()
+                self.proves(1, self.lines({(3, 8): end}), self.last(**{end.rpartition(" ")[2]: 1}))
+
+    def test_p3_the_proof_before_the_seventh_day_is_due(self):
+        self.back(self.six)
+        self.proves(1, self.lines({(place, 8): self.none(place, 8) for place in (1, 2, 3)}),
+                    ["2026-12-07: 3 of 3 ended with nothing pending, noop 1, reused 2; 6 of 7 days complete"], time="16:59:59")
+
+    def test_p4_the_proof_with_a_state_that_cannot_be_read(self):
+        def garbage(file):
+            file.write_bytes(b"no database")
+
+        def empty(file):
+            file.write_bytes(b"")
+
+        def cut(file):
+            file.write_bytes(file.read_bytes()[:-4096])
+
+        def closed(file):
+            file.chmod(0)
+
+        def link(file):
+            file.rename(file.with_name("moved"))
+            file.symlink_to("moved")
+
+        def orphan(file):
+            self.sql("DELETE FROM pairs", state=file.parent)
+
+        def no_time(file):
+            self.sql("UPDATE slots SET slot = 'secret' WHERE slot = :day2", state=file.parent)
+        for damage in (garbage, empty, cut, closed, link, orphan, no_time):
+            for own in (True, False):
+                with self.subTest(damage.__name__, own=own):
+                    self.back(self.whole)
+                    folder = self.host.state
+                    if not own:
+                        folder = self.elsewhere()
+                        shutil.copyfile(self.host.state / "routine.db", folder / "routine.db")
+                    damage(folder / "routine.db")
+                    if own:
+                        self.proves(1, [*self.lines({(place, day): self.none(place, day) for place in (1, 2, 3)
+                                                     for day in range(2, 9)}), routine.UNREAD],
+                                    ["-: 0 of 3 ended with nothing pending; 0 of 7 days complete", routine.UNREAD], seen=False)
+                    else:
+                        self.proves(1, *self.unread())
+
+        def once(*args):  # one missing-file error is no proof that the file is not there
+            routine._file = real
+            raise FileNotFoundError
+        real = routine._file
+        self.back(self.whole)
+        folder = self.elsewhere()
+        shutil.copyfile(self.host.state / "routine.db", folder / "routine.db")
+        self.sql("DELETE FROM clocks", state=folder)
+        with self.subTest("near miss: a state of rehearsals alone"):
+            self.proves(0, self.lines(), [self.LAST.format(7)])
+        with self.subTest("one missing-file error"):
+            # The states are read in the order of their names.
+            own = self.host.version < self.another
+            said = ([*self.lines({(place, day): self.none(place, day) for place in (1, 2, 3) for day in range(2, 9)}),
+                     routine.UNREAD], ["-: 0 of 3 ended with nothing pending; 0 of 7 days complete", routine.UNREAD]
+                    ) if own else self.unread()
+            self.proves(1, *said, change=lambda: setattr(routine, "_file", once))
+        with self.subTest("a writer has it"):
+            handle = os.open(folder, os.O_RDONLY)
+            self.addCleanup(os.close, handle)
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            self.proves(1, *self.unread(), change=lambda: setattr(routine, "WAIT", 0.1))
+        with self.subTest("near miss: a folder without a state"):
+            self.back(self.whole)
+            self.elsewhere()
+            self.proves(0, self.lines(), [self.LAST.format(7)])
+
+    def unread(self):
+        """Both forms when a state of another revision cannot be read."""
+        return ([*self.lines(whole=False), routine.UNREAD],
+                ["2026-12-08: 0 of 3 ended with nothing pending, noop 1, reused 2; 0 of 7 days complete", routine.UNREAD])
+
+    def third(self, days=range(2, 9)):
+        """These days of pair 3 are not complete, and look as good as in P1."""
+        return self.lines({(3, day): self.told(3, day, whole=False) for day in days})
+
+    def test_p4_the_proof_with_attempts_that_cannot_be_read(self):
+        vars(self.host).update(self.pairs[0])  # so that the look does not read them
+        file = self.host.state / f"{self.ids[2]}.attempts"
+        for change in (lambda: file.write_text("secret", encoding="utf-8"), lambda: file.write_text("[]", encoding="utf-8"),
+                       lambda: file.chmod(0)):
+            with self.subTest():
+                self.back(self.whole)
+                change()
+                self.proves(1, self.third(), self.last(0, reused=2))
+
+    def test_p5_the_proof_with_a_record_missing(self):
+        rows = [f"DELETE FROM {table} WHERE pair = :id AND slot" for table in ("slots", "starts")]
+
+        def no_slot():
+            self.sql(*(f"{row} = :day3" for row in rows))
+            self.attempts(lambda all: all.pop(self.at(3)) and None)
+            return {(3, 3): self.missed(3, 3)}
+
+        def enrolled_later():
+            self.sql(*(f"{row} = :day2" for row in rows), "UPDATE pairs SET enrolled = '2026-12-02T18:00:30+00:00' WHERE id = :id")
+            self.attempts(lambda all: all.pop(self.at(2)) and None)
+            return {(3, 2): self.none(3, 2)}
+
+        def weekdays():
+            weekend = f"IN ('{self.at(5)}', '{self.at(6)}')"
+            self.sql(*(f"{row} {weekend}" for row in rows), "UPDATE pairs SET schedule = '0 18 * * 1-5' WHERE id = :id")
+            self.attempts(lambda all: [all.pop(self.at(day)) for day in (5, 6)] and None)
+            return {(3, day): self.none(3, day) for day in (5, 6)}
+
+        def no_attempt():
+            self.attempts(lambda all: all.pop(self.at(3)) and None)
+            return {(3, 3): self.told(3, 3, whole=False)}
+
+        def no_start():
+            self.sql(f"{rows[1]} = :day3")
+            return {(3, 3): self.told(3, 3, began="-", writes="-", revision="-", where="destination -", whole=False)}
+        for change in (no_slot, enrolled_later, weekdays, no_attempt, no_start):
+            with self.subTest(change.__name__):
+                self.back(self.whole)
+                changed = change()
+                self.proves(1, self.lines(changed), [self.LAST.format(7 - len(changed))])
+
+    def test_p6_the_proof_with_something_twice(self):
+        def twice(ids):
+            both = {(place, day): self.told(3, day, whole=False).replace("pair 3", f"pair {place}")
+                    for place in (3, 4) for day in range(2, 9)}
+            self.proves(1, self.lines(both, places=4),
+                        ["2026-12-08: 2 of 4 ended with nothing pending, noop 1, reused 3; 0 of 7 days complete"], ids)
+        with self.subTest("an id"):
+            twice([*self.ids, self.ids[2]])
+        with self.subTest("a cleaner and repository"):
+            self.sql("INSERT INTO pairs SELECT 'second', repo, folder, cleaner, schedule, '2026-12-08T18:10:00+00:00', 0, NULL"
+                     " FROM pairs WHERE id = :id", "INSERT INTO clocks SELECT 'second', 'Team/ONE', pin FROM clocks WHERE pair = :id")
+            twice([*self.ids, "second"])
+        for key in (f'"{self.at(3)}": {{', '"level": '):
+            def repeat(rows):
+                text = json.dumps(rows)
+                start = text.index(key)
+                end = text.index("}" if key.endswith("{") else ",", start) + 1
+                return text[:start] + text[start:end] + ("," if key.endswith("{") else "") + text[start:]
+            with self.subTest(key):
+                self.back(self.whole)
+                self.attempts(repeat)
+                self.proves(1, self.third(), self.last(0, reused=2))
+
+    def test_p7_the_proof_with_one_field_that_contradicts(self):
+        def starts(day, value):
+            return f"UPDATE starts SET {value} WHERE pair = :id AND slot = :day{day}"
+
+        def slots(day, value):
+            return f"UPDATE slots SET {value} WHERE pair = :id AND slot = :day{day}"
+        cases = [  # (statement, day, what its line has)
+            *((slots(day, value), day, {}) for day in (2, 3) for value in (
+                "hold = 1", "resolution = 'created'", "evidence = 'secret'", "resolution = ''", "evidence = ''",
+                "transmission = 'unknown'", "transmission = NULL")),
+            (slots(2, "transmission = 'not_sent'"), 2, {}), (slots(3, "transmission = 'attempted'"), 3, {}),
+            (slots(2, "state = 'noop'"), 2, {"state": "noop", "writes": "1 of 1"}),
+            (slots(2, "state = 'reused'"), 2, {"state": "reused", "writes": "1 of 1"}),
+            (slots(3, "state = 'created'"), 3, {"state": "created", "writes": "0 of 1"}),
+            (slots(3, "state = 'secret'"), 3, {"state": "-"}),
+            *((starts(3, f"began = '{time}'"), 3, {"began": began}) for time, began in (
+                ("2026-12-03T17:59:59+00:00", "17:59:59Z"), ("2026-12-03T18:01:00+00:00", "18:01:00Z"),
+                ("2026-12-04T18:00:30+00:00", "18:00:30Z"), ("2026-12-03T18:00:30", "-"), ("secret", "-"))),
+            (starts(3, "began = NULL"), 3, {"began": "-"}),
+            (starts(3, "revision = :another"), 3, {"revision": "<another>"}),
+            (starts(3, "revision = NULL"), 3, {"revision": "-"}),
+            (starts(3, "revision = revision || '-dirty'"), 3, {"revision": "-"}),
+            (starts(3, "destination = 'simulated'"), 3, {"where": "simulated"}),
+            (starts(3, "destination = NULL"), 3, {"where": "destination -"}),
+            (starts(3, "destination = 'secret'"), 3, {"where": "destination -"}),
+            *((starts(3, f"allowed = {value}"), 3, {"writes": f"0 of {told}"})
+              for value, told in ((0, 0), ("NULL", "-"), ("'secret'", "-"))),
+            *((starts(2, f"allowed = {value}"), 2, {"writes": f"1 of {told}"})
+              for value, told in ((0, 0), ("NULL", "-"), ("'secret'", "-"))),
+            *((starts(2, f"writes = {value}"), 2, {"writes": f"{told} of 1"})
+              for value, told in ((0, 0), (2, 2), ("NULL", "-"), ("'secret'", "-"))),
+            *((starts(3, f"writes = {value}"), 3, {"writes": f"{told} of 1"}) for value, told in ((1, 1), ("NULL", "-"))),
+            *((starts(2, f"known_by = {value}"), 2, {}) for value in ("NULL", "'person'", "''")),
+            *((starts(3, f"known_by = {value}"), 3, {}) for value in ("'reply'", "'text'", "'person'", "''"))]
+        for statement, day, line in cases:
+            with self.subTest(statement):
+                self.back(self.whole)
+                self.sql(statement)
+                self.proves(1, self.lines({(3, day): self.told(3, day, **line, whole=False)}), [self.LAST.format(6)])
+        with self.subTest("noop with a person"):
+            self.back(self.whole)
+            self.sql("UPDATE starts SET known_by = 'person' WHERE pair = :one AND slot = :noop")
+            self.proves(1, self.lines({(1, 2): self.told(1, 2, whole=False)}), [self.LAST.format(6)])
+        with self.subTest("a slot that the schedule does not have"):
+            self.back(self.whole)
+            self.sql(slots(3, "slot = '2026-12-03T18:01:00+00:00'"))
+            self.proves(1, self.lines({(3, 3): [
+                self.told(3, 3, "missed", writes="- of 1"), self.told(
+                    3, 3, at="18:01", began="-", writes="-", revision="-", where="destination -", whole=False)]}),
+                [self.LAST.format(6)])
+        with self.subTest("a slot from before the enrollment"):
+            self.back(self.whole)
+            self.sql("UPDATE pairs SET enrolled = '2026-12-02T18:00:30+00:00' WHERE id = :id")
+            self.proves(1, self.third([2]), [self.LAST.format(6)])
+        for field, value in (("version", self.another), ("version", f"{self.host.version}-dirty"), ("version", "unknown"),
+                             ("simulated", True), ("repo", "github.com/team/two"), ("repo", "example.com/team/one"),
+                             ("repo", "local/one"), ("level", "shadow"), ("level", "merge-silent")):
+            with self.subTest(field, value=value):
+                self.back(self.whole)
+                self.attempts(lambda rows: rows[self.at(3)].update({field: value}))
+                self.proves(1, self.third([3]), [self.LAST.format(6)])
+        with self.subTest("the repository of the enrollment"):
+            self.back(self.whole)
+            self.sql("UPDATE clocks SET target = 'team/two' WHERE pair = :id")
+            self.proves(1, self.third(), self.last(0, reused=2))
+        with self.subTest("near misses"):
+            self.back(self.whole)
+            self.sql(starts(2, "began = '2026-12-02T18:00:00+00:00', allowed = 2, writes = 2"),
+                     starts(3, "began = '2026-12-03T18:00:59.999999+00:00'"))
+            self.attempts(lambda rows: rows[self.at(3)].update({"repo": "github.com/Team/ONE"}))
+            self.proves(0, self.lines({(3, 2): self.told(3, 2, began="18:00:00Z", writes="2 of 2"),
+                                       (3, 3): self.told(3, 3, began="18:00:59Z")}), [self.LAST.format(7)])
+
+    def test_p8_the_proof_of_a_pair_that_the_revision_does_not_have(self):
+        everywhere = [(place, day) for place in (1, 2, 3) for day in range(2, 9)]
+        with self.subTest("a revision with no state folder"):
+            self.proves(1, self.lines({where: self.none(*where) for where in everywhere}),
+                        ["-: 0 of 3 ended with nothing pending; 0 of 7 days complete"], revision=self.another)
+        third = self.lines({(3, day): self.none(3, day) for day in range(2, 9)})
+        daily = ["2026-12-08: 2 of 3 ended with nothing pending, noop 1, reused 1; 0 of 7 days complete"]
+        with self.subTest("a pair of another revision"):
+            shutil.copyfile(self.host.state / "routine.db", self.elsewhere() / "routine.db")
+            for state, which in ((self.host.state, "="), (self.host.home / "state" / self.another, "!=")):
+                self.sql(*(f"DELETE FROM {table} WHERE {id} {which} :id" for table, id in (
+                    ("pairs", "id"), ("clocks", "pair"), ("slots", "pair"), ("starts", "pair"))), state=state)
+            self.proves(1, third, daily)
+        with self.subTest("a rehearsal pair"):
+            self.back(self.whole)
+            self.sql("DELETE FROM clocks WHERE pair = :id")
+            self.proves(1, third, daily)
+
+    # A second enrollment of pair 3. The steps of `clock add` and `clock remove` on the state, by hand.
+
+    def moved(self, at):
+        """The rules, and the copy, have pair 3 at this time from now on."""
+        self.host.push({".cleaners.toml": self.rules.replace(self.host.daily("18:00"), self.host.daily(at))})
+        self.host.pin()
+        self.host.refresh()
+        self.host.at = at
+        if at != "18:00":
+            self.addCleanup(self.moved, "18:00")
+
+    def added(self, day, time, state=None):
+        """Z1's opposite, A2: the pair with its pin."""
+        host = self.host
+        id = routine.enroll(state or host.state, host.copy, host.name, host.daily(host.at), pilot.at(day, time))
+        with routine._state(state or host.state) as folder, routine._write(folder) as db:
+            db.execute("INSERT INTO clocks VALUES (?, ?, ?)", (id, SLUG, host.hash()))
+        host.words[id] = "<new id>"
+        return id
+
+    def week(self, id):
+        """Seven good days of pair 3 at 19:00, under this id."""
+        host = self.host
+        host.id = id
+        for day in range(2, 9):
+            look = host.left(host.run(day))
+            self.assertEqual(look["slots"][host.slot()]["state"], "created" if day == 2 else "reused")
+        return {(3, day): self.told(3, day, at="19:00") for day in range(2, 9)}
+
+    def test_p9_the_proof_of_a_day_with_a_second_stored_slot(self):
+        for again in (False, True):
+            with self.subTest("clock remove and add" if again else "enroll with a new schedule"):
+                self.back(self.others)
+                vars(self.host).update(self.pairs[2])
+                id = self.ids[2]
+                self.moved("19:00")
+                if again:
+                    routine.retire(self.host.state, id, pilot.at(2, "18:30"))
+                    id = self.added(2, "18:31")
+                else:
+                    routine.enroll(self.host.state, self.host.copy, self.host.name, self.host.daily("19:00"),
+                                   pilot.at(2, "18:30"))
+                lines = self.week(id)
+                self.assertEqual(self.host.look()["slots"][self.at(2)]["state"], "missed")
+                lines[3, 2] = [self.missed(3, 2, "18:00"), self.told(3, 2, at="19:00", whole=False)]
+                self.proves(1, self.lines(lines), [self.LAST.format(6)], [*self.ids[:2], id])
+
+    def test_p10_the_proof_with_another_enrollment_of_the_pair(self):
+        with self.subTest("a new one after the last good slot"):
+            self.moved("19:00")
+            routine.retire(self.host.state, self.ids[2], pilot.at(8, "18:30"))
+            self.added(8, "18:31")
+            self.proves(1, self.lines({(3, 8): [self.told(3, 8, whole=False), self.missed(3, 8, "19:00")]}),
+                        self.last(reused=2, missed=1))
+        self.moved("18:00")
+        self.back(self.others)
+        vars(self.host).update(self.pairs[2])
+        old = self.host.home / "state" / self.another
+        first = self.added(1, "23:30", old)
+        before = self.keep()[0]
+        self.moved("19:00")
+        self.sql("DELETE FROM pairs WHERE id = :id", "DELETE FROM clocks WHERE pair = :id")  # the state had pairs 1 and 2
+        id = self.added(2, "18:45")
+        lines = self.week(id)
+        for retired, whole in (("18:30", False), ("17:30", True)):
+            with self.subTest("a missed one under a retired revision", retired=retired):
+                (old / "routine.db").write_bytes(before[old / "routine.db"][1])
+                routine.retire(old, first, pilot.at(2, retired))
+                if not whole:
+                    lines[3, 2] = [self.missed(3, 2, "18:00"), self.told(3, 2, at="19:00", whole=False)]
+                else:
+                    lines[3, 2] = self.told(3, 2, at="19:00")
+                self.proves(int(not whole), self.lines(lines), [self.LAST.format(6 + whole)], [*self.ids[:2], id])
+
+    def test_the_proof_on_wrong_usage(self):
+        home, revision, id = str(self.host.home), self.host.version, self.ids[0]
+        before = self.host.look()
+        for given in ((), (home, "2026-12-02", revision), ("--daily", home, "2026-12-02", revision),
+                      ("--daily", "2026-12-02", revision, id), (home, "20261202", revision, id),
+                      (home, "2026-12-32", revision, id), (home, "2026-12-02", revision[:12], id),
+                      (home, "2026-12-02", f"../{revision}", id)):
+            with self.subTest(given[1:]):
+                look = self.host.left(lambda: routine.main(["routine.py", "proof", *given]))
+                self.same(look, before | {"exit": ["returned", 2], "err": routine.USAGE.splitlines()})
 
 
 # The sweeps: a failure at each call of a run, or of `clock settle`, through test_sweep's helper
