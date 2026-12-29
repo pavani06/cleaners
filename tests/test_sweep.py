@@ -992,7 +992,7 @@ def unlistable(lab):
 
 checks("K0", YES)
 checks("K1", BLOCKED, lambda lab: (lab.state / f"{lab.id}.attempts").write_text("[]", encoding="utf-8"))
-checks("K2", BLOCKED, rules_change(enabled="false", more=MORE), rules_change("fix-pr", more=MORE),
+checks("K2", BLOCKED, rules_change(enabled="false", more=MORE), rules_change("propose", more="outputs = { issue = 1 }\n"),
        rules_change(more="outputs = { issue = 0 }\n"), faults=[fault("change_rules", "routine._attempt", "_attempts")])
 checks("K3", BLOCKED, runs_in_a_target, linked_ledger)
 checks("K4", BLOCKED, note_taken)
