@@ -66,6 +66,122 @@ expected = [
 "docs/four.md" = "Four."
 "docs/five.md" = "Five."
 
+# Each SKILL.md below is a start file with one trap: its page printed is shown as code, its page kept silent is linked.
+# A fence shown inside a block does not close it: in a quote, in a list, four spaces in, or of the other character.
+[cases.fence_shown_in_a_block]
+expected = [
+  "indented/example.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "list/example.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "other/example.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "quote/example.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.fence_shown_in_a_block.files]
+"quote/SKILL.md" = '''
+~~~md
+> ~~~
+[example](example.md)
+~~~
+[real](real.md)'''
+"quote/example.md" = "Shown."
+"quote/real.md" = "Linked."
+"list/SKILL.md" = '''
+~~~md
+- ~~~
+[example](example.md)
+~~~
+[real](real.md)'''
+"list/example.md" = "Shown."
+"list/real.md" = "Linked."
+"indented/SKILL.md" = '''
+~~~md
+    ~~~
+[example](example.md)
+~~~
+[real](real.md)'''
+"indented/example.md" = "Shown."
+"indented/real.md" = "Linked."
+"other/SKILL.md" = '''
+~~~md
+```
+[example](example.md)
+~~~
+[real](real.md)'''
+"other/example.md" = "Shown."
+"other/real.md" = "Linked."
+
+# A block ends with the quote or the list item that holds it, and one left open runs to the end of the page.
+[cases.fence_ends_with_its_container]
+expected = [
+  "item/example.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "nested/example.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "open/example.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "quote/example.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.fence_ends_with_its_container.files]
+"quote/SKILL.md" = '''
+> ~~~
+> [example](example.md)
+
+[real](real.md)'''
+"quote/example.md" = "Shown."
+"quote/real.md" = "Linked."
+"item/SKILL.md" = '''
+1. ~~~
+
+   [example](example.md)
+2. [real](real.md)'''
+"item/example.md" = "Shown."
+"item/real.md" = "Linked."
+"nested/SKILL.md" = '''
+- text
+  > ~~~
+  > [example](example.md)
+
+  [real](real.md)'''
+"nested/example.md" = "Shown."
+"nested/real.md" = "Linked."
+"open/SKILL.md" = '''
+[real](real.md)
+~~~
+[example](example.md)'''
+"open/example.md" = "Shown."
+"open/real.md" = "Linked."
+
+# Backticks close at the next run of the same length, in the same paragraph; a run without one is plain text.
+[cases.code_spans]
+expected = [
+  "link/example.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "name/example.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "wrapped/example.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.code_spans.files]
+"link/SKILL.md" = "Show ``[`x`](example.md)`` here. A link: [`x`](real.md)."
+"link/example.md" = "Shown."
+"link/real.md" = "Linked."
+"name/SKILL.md" = "Show ``use `example.md` here``. Read `` real.md `` now."
+"name/example.md" = "Shown."
+"name/real.md" = "Named."
+"wrapped/SKILL.md" = '''
+Show `link
+[x](example.md)` here. Read `
+real.md
+`.'''
+"wrapped/example.md" = "Shown."
+"wrapped/real.md" = "Named."
+"alone/SKILL.md" = '''
+A lone ` here, then ``` and [real](real.md).
+
+The next paragraph has its own ` too.'''
+"alone/real.md" = "Linked."
+
+# A link does not cross a code span. Near miss: a span inside the link's text.
+[cases.link_across_code]
+expected = ["example.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.link_across_code.files]
+"AGENTS.md" = "[x]`demo`(example.md) and `[x`](example.md), then [`x`](real.md)."
+"example.md" = "Not linked."
+"real.md" = "Linked."
+
 # A code span that names a folder reaches nothing. Near miss: docs/linked/, the same folder shape behind a link.
 [cases.folder_in_backticks]
 expected = ["docs/pages/one.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
