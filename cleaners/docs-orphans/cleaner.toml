@@ -1,0 +1,160 @@
+# What this cleaner looks for, in one sentence.
+problem = "A tracked Markdown file that no chain of links reaches from AGENTS.md, CLAUDE.md or a SKILL.md."
+
+# Linking out does not make a page reached. Near miss: docs/setup.md, reached through another page.
+[cases.orphan]
+expected = ["docs/old-plan.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.orphan.files]
+"AGENTS.md" = "Docs start at [the guide](README.md)."
+"README.md" = "See [setup](docs/setup.md)."
+"docs/setup.md" = "Setup."
+"docs/old-plan.md" = "Nobody links here. It links out: [setup](setup.md)."
+
+# Near miss: docs/c.md and docs/d.md also link each other, but a start file links one of them.
+[cases.orphan_pair]
+expected = [
+  "docs/a.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "docs/b.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.orphan_pair.files]
+"AGENTS.md" = "See [c](docs/c.md)."
+"docs/a.md" = "[b](b.md)"
+"docs/b.md" = "[a](a.md)"
+"docs/c.md" = "[d](d.md)"
+"docs/d.md" = "[c](c.md)"
+
+# A fenced block is not prose. Near misses: the links after each block, which a lost closing fence would hide.
+[cases.fenced]
+expected = [
+  "docs/backticks.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "docs/listed.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "docs/long.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "docs/tildes.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.fenced.files]
+"AGENTS.md" = """
+```md
+[a page](docs/backticks.md) `docs/backticks.md`
+```
+[after backticks](docs/one.md)
+
+~~~
+[a page](docs/tildes.md)
+~~~
+[after tildes](docs/two.md)
+
+````md
+```sh
+[a page](docs/long.md)
+````
+[after a block that shows a fence](docs/three.md)
+
+- ```sh
+  cat `docs/listed.md`
+  ```
+- [after a block in a list](docs/four.md)
+
+```not a block``` [after code that only looks like a fence](docs/five.md)
+"""
+"docs/backticks.md" = "Named in a block only."
+"docs/listed.md" = "Named in a block only."
+"docs/long.md" = "Named in a block only."
+"docs/tildes.md" = "Named in a block only."
+"docs/one.md" = "One."
+"docs/two.md" = "Two."
+"docs/three.md" = "Three."
+"docs/four.md" = "Four."
+"docs/five.md" = "Five."
+
+# A code span that names a folder reaches nothing. Near miss: docs/linked/, the same folder shape behind a link.
+[cases.folder_in_backticks]
+expected = ["docs/pages/one.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.folder_in_backticks.files]
+"AGENTS.md" = "Pages live in `docs/pages/`. Others are in [this folder](docs/linked/)."
+"docs/pages/one.md" = "One."
+"docs/linked/two.md" = "Two."
+
+# A folder link reaches the pages directly in the folder. Near miss: docs/pages/one.md, one level up from the finding.
+[cases.two_levels_down]
+expected = ["docs/pages/deep/x.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.two_levels_down.files]
+"AGENTS.md" = "See [the pages](docs/pages/)."
+"docs/pages/one.md" = "One."
+"docs/pages/deep/x.md" = "X."
+
+# A link shown as code and a web address are no edges, even when the text ends like a page's path.
+# Near miss: docs/real.md, whose link follows them on the same line.
+[cases.not_links]
+expected = [
+  "docs/shown.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "docs/web.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.not_links.files]
+"AGENTS.md" = """
+Write `[a](docs/shown.md)` or ``[a](docs/shown.md)``, and [`code`](docs/real.md) is a link.
+[capitals](HTTPS://example.com/../../docs/web.md) [angle](<https://example.com/../../docs/web.md>) [real](docs/real.md)"""
+"docs/shown.md" = "Shown."
+"docs/web.md" = "Web."
+"docs/real.md" = "Real."
+
+# Only the root AGENTS.md and CLAUDE.md are start files. Near miss: a SKILL.md, a start file at any depth.
+[cases.nested_start_file]
+expected = [
+  "app/AGENTS.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "app/rules.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.nested_start_file.files]
+"app/AGENTS.md" = "[rules](rules.md)"
+"app/rules.md" = "Rules."
+"app/skills/demo/SKILL.md" = "A skill."
+
+# Near misses of the card: a page named in backticks from the root, a page reached through a folder link, and a page
+# only a skill names, from the skill's own folder. Also a page in double backticks, and the root as the linked folder.
+[cases.reached_other_ways]
+expected = []
+[cases.reached_other_ways.files]
+"AGENTS.md" = "Rules in `docs/rules.md` and ``docs/more.md``. Pages in [docs](docs/pages/)."
+"docs/rules.md" = "Rules. Back to [the root](../)."
+"docs/more.md" = "More."
+"docs/pages/one.md" = "One."
+"README.md" = "Reached by the link to the root folder."
+"skills/demo/SKILL.md" = "Read `reference.md`."
+"skills/demo/reference.md" = "Reference."
+
+# Near miss: the page is three links away from the start file.
+[cases.chain]
+expected = []
+[cases.chain.files]
+"AGENTS.md" = "[a](docs/a.md)"
+"docs/a.md" = "[b](more/b.md)"
+"docs/more/b.md" = "[c](../../c.md)"
+"c.md" = "C."
+
+# Near misses: one page per link form, each of which a plain reader of targets would take for another path.
+[cases.link_forms]
+expected = []
+[cases.link_forms.files]
+"AGENTS.md" = "Start at [the forms](docs/forms.md)."
+"docs/forms.md" = """
+[title](title.md "The title") [angle](<angle page.md>) [encoded](encoded%20page.md) [query](query.md?plain=1)
+[root](/docs/root.md) [anchor](anchor.md#top) ![image form](image.md)"""
+"docs/title.md" = "Title."
+"docs/angle page.md" = "Angle."
+"docs/encoded page.md" = "Encoded."
+"docs/query.md" = "Query."
+"docs/root.md" = "Root."
+"docs/anchor.md" = "Anchor."
+"docs/image.md" = "Image."
+
+# Near miss: no AGENTS.md, but CLAUDE.md is a start file too.
+[cases.claude_only]
+expected = []
+[cases.claude_only.files]
+"CLAUDE.md" = "[guide](docs/guide.md)"
+"docs/guide.md" = "Guide."
+
+[cases.clean]
+expected = []
+[cases.clean.files]
+"AGENTS.md" = "Docs start at [the guide](README.md)."
+"README.md" = "Guide."
