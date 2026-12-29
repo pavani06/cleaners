@@ -1336,6 +1336,7 @@ class Inputs(Base):
                         self.assertEqual(collected[0], {key: value for key, value in whole[0].items() if key != section})
                     else:
                         self.assertEqual(self.hub.tries, 1)
+                        self.assertEqual(self.requests(), [] if failure[0] == "connect" else ["START"])
                     asked |= set(self.hub.documents())
         self.assertEqual(asked, set(self.clean))
         constants = {inputs.START, inputs.AGAIN, *inputs.MORE.values(), *(getattr(inputs, name.upper()) for name in SECTIONS)}
@@ -1356,6 +1357,7 @@ class Inputs(Base):
                 self.fresh().tamper = lambda _, __, data: data.update(change)
                 self.assertMissing(self.collect(), *SECTIONS)
                 self.assertEqual(self.hub.tries, 1)
+                self.assertEqual(self.requests(), ["START"])
 
     def test_e8_no_text_of_github_and_no_token_in_what_a_run_leaves(self):
         code, file = self.copied()
@@ -1393,6 +1395,7 @@ class Inputs(Base):
                     self.assertMissing(collected, *(SECTIONS[SECTIONS.index(section):] if section else SECTIONS))
                     self.assertIn("limit", collected[1]["branches"])
                     self.assertEqual(self.hub.tries, number - 1 + during)
+                    self.assertEqual(self.hub.documents(), self.clean[:number - 1 + during])
 
     def test_l4_the_wait_can_use_up_the_time(self):
         self.hub.pulls = [pull(1, mergeable="UNKNOWN")]
