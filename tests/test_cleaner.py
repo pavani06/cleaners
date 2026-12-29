@@ -958,6 +958,10 @@ class Inputs(Base):
         self.assertEqual({call[:2] for call in self.hub.sent} - {("POST", "/graphql")}, set())
         return collected
 
+    def requests(self):
+        """Every request so far, in order and in words."""
+        return [asked(*call) for call in self.hub.sent]
+
     def assertMissing(self, collected, *sections, asked=SECTIONS):
         """These sections, and no other, have a reason and no value, the others are whole, and a cleaner that needs one of these
         ends failed."""
@@ -980,13 +984,12 @@ class Inputs(Base):
 
     # Planted cases
 
-    def planted(self, detector, card):
-        """What `test` says of a cleaner with this card."""
-        folder = cleaner.CLEANERS / "look"
-        if folder.exists():
-            shutil.rmtree(folder)
+    def assertTested(self, detector, card, *printed, told=()):
+        """`test` of a cleaner with this card prints these lines and no other, exits as they say, and leaves nothing."""
+        shutil.rmtree(cleaner.CLEANERS / "look", ignore_errors=True)
         self.make("look", detector, card)
-        return self.call("test", "look")
+        self.assertLeft(ended=int(bool(told) or "FAILED" in str(printed)), printed=printed, told=told,
+                        run=lambda: cleaner.main(["cleaner.py", "test", "look"]))
 
     REFUSES = 'problem = "x"\n[cases.refused]\nrefuses = true\nfiles = {"no.txt" = "x"}\n' + CARD.split("\n", 1)[1]
 
@@ -994,44 +997,40 @@ class Inputs(Base):
         for bad in ('["github.checks"]', '"github.pulls"', "[1]", '[["github.pulls"]]', '["github.pull"]', '["pulls"]',
                     '["GitHub.pulls"]', '["github.pulls", "github.checks"]'):
             with self.subTest(bad):
-                code, out = self.planted(PASSES, f"inputs = {bad}\n{CARD}")
-                self.assertEqual(code, 1)
-                for name in ("github.pulls", "github.issues", "github.milestones", "github.branches"):
-                    self.assertIn(name, out)
+                self.assertTested(PASSES, f"inputs = {bad}\n{CARD}", told=[
+                    "cleaner.toml: `inputs` is a list that takes only github.pulls, github.issues, github.milestones, "
+                    "github.branches"])
 
     def test_b1_b2_b4_a_refusal_case_passes_only_with_a_refusal(self):
-        for ending, verdict in (
-                ("sys.exit('no data')", "ok"),
-                ("print('a line')", "FAILED"), ("print('a line'); sys.exit('no data')", "FAILED"), ("", "FAILED"),
-                ("raise ValueError('no data')", "FAILED"), ("sys.exit(1)", "FAILED"), ("sys.exit('two\\nlines')", "FAILED"),
-                ("import time; time.sleep(60)", "FAILED")):
+        checked, place = "the detector could not check: ", cleaner.CLEANERS / "look/detect.py"
+        for ending, found in (
+                ("sys.exit('no data')", None),
+                ("print('a line')", "['a line']"), ("print('a line'); sys.exit('no data')", checked + "no data"), ("", "[]"),
+                ("raise ValueError('no data')", f"{checked}Traceback (most recent call last):\n"
+                 f'  File "{place}", line 3, in <module>\n    raise ValueError(\'no data\')\nValueError: no data'),
+                ("sys.exit(1)", checked), ("sys.exit('two\\nlines')", checked + "two\nlines"),
+                ("import time; time.sleep(60)", "the detector took more than 300 seconds")):
             detector = f"import os, sys\nif os.path.exists('no.txt'):\n    {ending or 'pass'}\n" \
                        "elif os.path.exists('README.md'): print('README.md')\n"
             # Only the sleeper gets a short time: on a busy machine another detector may need more to start.
             hasty = lambda command, *, timeout, real=subprocess.run, **more: real(
                 command, timeout=1 if "sleep" in ending and more["input"] == "no.txt" else timeout, **more)
+            verdict = ["look / refused: ok"] if found is None else \
+                ["look / refused: FAILED", "  expected: a refusal", *f"  found:    {found}".splitlines()]
             with self.subTest(ending), mock.patch.object(subprocess, "run", hasty):
-                code, out = self.planted(detector, self.REFUSES)
-                self.assertIn(f"look / refused: {verdict}", out)
-                self.assertIn("look / a: ok", out)
-                self.assertIn("look / b: ok", out)
-                self.assertEqual(code, 0 if verdict == "ok" else 1)
+                self.assertTested(detector, self.REFUSES, *verdict, "look / a: ok", "look / b: ok")
 
     def test_b6_a_refusal_where_lines_are_due_fails_that_case_alone(self):
-        code, out = self.planted("import os, sys\nif os.path.exists('README.md'): sys.exit('no idea')", CARD)
-        self.assertEqual(code, 1)
-        self.assertIn("look / a: FAILED", out)
-        self.assertIn("no idea", out)
-        self.assertIn("look / b: ok", out)
+        self.assertTested("import os, sys\nif os.path.exists('README.md'): sys.exit('no idea')", CARD, "look / a: FAILED",
+                          "  expected: ['README.md']", "  found:    the detector could not check: no idea", "look / b: ok")
 
     def test_b7_a_refusal_in_one_cleaner_does_not_stop_the_next(self):
         self.make("first", "raise SystemExit('no idea')")
         self.make("second", PASSES)
-        code, out = self.call("test")
-        self.assertEqual(code, 1)
-        self.assertIn("first / a: FAILED", out)
-        self.assertIn("second / a: ok", out)
-        self.assertIn("second / b: ok", out)
+        found = "  found:    the detector could not check: no idea"
+        self.assertLeft(ended=1, run=lambda: cleaner.main(["cleaner.py", "test"]), printed=[
+            "first / a: FAILED", "  expected: ['README.md']", found, "first / b: FAILED", "  expected: []", found,
+            "second / a: ok", "second / b: ok"])
 
     def test_b8_a_case_has_expected_lines_or_a_refusal(self):
         good = 'expected = ["README.md"]\n'
@@ -1039,14 +1038,13 @@ class Inputs(Base):
         for bad in ("refuses = false\n", 'refuses = "yes"\n', "refuses = 1\n", good + "refuses = true\n",
                     good + "refuses = false\n", ""):
             with self.subTest(bad):
-                code, out = self.planted(PASSES, CARD.replace(good, bad))
-                self.assertEqual(code, 1)
-                self.assertIn("case a needs", out)
+                self.assertTested(PASSES, CARD.replace(good, bad), told=[
+                    "cleaner.toml: case a needs `expected`, a list of lines of text, or `refuses = true`, and `files`, a table "
+                    "from each file's path inside the case to its text"])
 
     def test_b9_a_refusal_case_is_not_the_case_without_a_problem(self):
-        code, out = self.planted(PASSES, self.REFUSES.split("[cases.b]")[0])
-        self.assertEqual(code, 1)
-        self.assertIn("a case without one", out)
+        self.assertTested(PASSES, self.REFUSES.split("[cases.b]")[0],
+                          told=["cleaner.toml: needs a case with a problem and a case without one"])
 
     def test_b10_a_cleaner_that_fails_its_refusal_case_does_not_run(self):
         self.look("look", card=self.REFUSES)
@@ -1082,19 +1080,20 @@ class Inputs(Base):
         self.hub.tamper = lambda document, variables, data: document == inputs.AGAIN and data["nodes"].reverse()
         self.assertEqual(self.merges("UNKNOWN", "CONFLICTING", "UNKNOWN"), ["conflicting", "conflicting", "mergeable"])
         self.assertEqual(self.clock.waits, [10])
-        self.assertEqual(self.hub.variables(inputs.AGAIN), [{"ids": ["PR_1", "PR_3"]}])
+        self.assertEqual(self.requests(), ["START", "PULLS", "PULLS cursor 2", "AGAIN PR_1 PR_3"])
         self.fresh().again = {}
         self.assertEqual(self.merges("UNKNOWN", "MERGEABLE"), ["unknown", "mergeable"])
-        self.assertEqual((self.clock.waits, len(self.hub.variables(inputs.AGAIN))), ([10], 1))
+        self.assertEqual((self.clock.waits, self.requests()), ([10], ["START", "PULLS", "AGAIN PR_1"]))
         self.fresh()
         self.assertEqual(self.merges("CONFLICTING", "MERGEABLE"), ["conflicting", "mergeable"])
-        self.assertEqual((self.clock.waits, self.hub.variables(inputs.AGAIN)), ([], []))
+        self.assertEqual((self.clock.waits, self.requests()), ([], ["START", "PULLS"]))
 
     def test_c6_the_second_read_asks_for_50_at_a_time(self):
-        self.hub.again = {f"PR_{n}": "MERGEABLE" for n in range(1, 52)}
+        self.hub.size, ids = 50, [f"PR_{n}" for n in range(1, 52)]
+        self.hub.again = dict.fromkeys(ids, "MERGEABLE")
         self.assertEqual(self.merges(*["UNKNOWN"] * 51), ["mergeable"] * 51)
         self.assertEqual(self.clock.waits, [10])
-        self.assertEqual([len(sent["ids"]) for sent in self.hub.variables(inputs.AGAIN)], [50, 1])
+        self.assertEqual(self.requests(), ["START", "PULLS", "PULLS cursor 50", " ".join(["AGAIN", *ids[:50]]), "AGAIN PR_51"])
 
     def test_c23_a_second_read_that_lacks_a_pull_request(self):
         first = {"id": "PR_1", "mergeable": "MERGEABLE"}
@@ -1241,7 +1240,7 @@ class Inputs(Base):
                 self.fresh().size = 50
                 self.hub.pulls = [pull(n) for n in range(1, count + 1)]
                 self.assertEqual([entry["number"] for entry in self.collect("pulls")[0]["pulls"]], list(range(1, count + 1)))
-                self.assertEqual([sent["after"] for sent in self.hub.variables(inputs.PULLS)], [None, "cursor 50"][:requests])
+                self.assertEqual(self.requests(), ["START", "PULLS", "PULLS cursor 50"][:1 + requests])
 
     def test_p2_a_list_inside_an_entry_is_read_to_its_end(self):
         blocker = lambda n: {"number": n, "state": "OPEN", "repository": {"nameWithOwner": SLUG}}
@@ -1435,9 +1434,8 @@ class Inputs(Base):
 
     def test_a1_a_planted_case_holds_the_file(self):
         file = lambda pulls: f"""files = {{".cleaners-input/github.json" = '{{"pulls": {pulls}}}'}}\n"""
-        code, out = self.planted(self.PLANTED, 'problem = "x"\ninputs = ["github.pulls"]\n[cases.a]\nexpected = ["7"]\n'
-                                 + file([7]) + "[cases.b]\nexpected = []\n" + file([]))
-        self.assertEqual(code, 0, out)
+        self.assertTested(self.PLANTED, 'problem = "x"\ninputs = ["github.pulls"]\n[cases.a]\nexpected = ["7"]\n'
+                          + file([7]) + "[cases.b]\nexpected = []\n" + file([]), "look / a: ok", "look / b: ok")
         self.assertEqual(self.hub.tries, 0)
 
     def test_a2_a_card_without_inputs_runs_as_before(self):
