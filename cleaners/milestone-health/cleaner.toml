@@ -1,0 +1,154 @@
+# What this cleaner looks for, in one sentence.
+problem = "An open milestone whose due date has ended in every time zone with issues still open, or whose issues, at least one, are all closed with no open pull request left in it."
+inputs = ["github.milestones", "github.pulls"]
+
+# With a finding.
+
+# The threshold itself: 12:00:00 UTC of the day after the due date. The hour in `due_on` (08:00) must not move it.
+[cases.past_due]
+expected = ["milestone#2: past its due date 2026-01-07 with open issues"]
+[cases.past_due.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-08T12:00:00Z", "default_branch": "main",
+ "milestones": [{"number": 2, "state": "open", "due_on": "2026-01-07T08:00:00Z", "open_issues": 3, "closed_issues": 4}],
+ "pulls": []}
+'''
+
+# An open pull request silences the second rule only.
+[cases.past_due_with_pull]
+expected = ["milestone#2: past its due date 2026-01-07 with open issues"]
+[cases.past_due_with_pull.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-02-01T09:00:00Z", "default_branch": "main",
+ "milestones": [{"number": 2, "state": "open", "due_on": "2026-01-07T00:00:00Z", "open_issues": 1, "closed_issues": 4}],
+ "pulls": [{"number": 16, "draft": false, "milestone": 2}]}
+'''
+
+[cases.all_closed]
+expected = ["milestone#5: every issue closed, milestone still open"]
+[cases.all_closed.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-08T12:00:00Z", "default_branch": "main",
+ "milestones": [{"number": 5, "state": "open", "due_on": null, "open_issues": 0, "closed_issues": 6}],
+ "pulls": []}
+'''
+
+# A due date that has passed adds no second line, and does not hide this one.
+[cases.all_closed_after_due_date]
+expected = ["milestone#5: every issue closed, milestone still open"]
+[cases.all_closed_after_due_date.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-02-01T09:00:00Z", "default_branch": "main",
+ "milestones": [{"number": 5, "state": "open", "due_on": "2026-01-07T00:00:00Z", "open_issues": 0, "closed_issues": 6}],
+ "pulls": []}
+'''
+
+# The relative that only looks alike: open pull requests, but in another milestone and in none.
+[cases.all_closed_pulls_elsewhere]
+expected = ["milestone#5: every issue closed, milestone still open"]
+[cases.all_closed_pulls_elsewhere.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-08T12:00:00Z", "default_branch": "main",
+ "milestones": [
+  {"number": 5, "state": "open", "due_on": null, "open_issues": 0, "closed_issues": 6},
+  {"number": 8, "state": "open", "due_on": null, "open_issues": 2, "closed_issues": 0}],
+ "pulls": [{"number": 16, "draft": false, "milestone": 8}, {"number": 17, "draft": false, "milestone": null}]}
+'''
+
+# Near misses: each looks like the problem and must print nothing.
+
+# Trap: the edge of the threshold. One second earlier the due day has not ended in the last time zone (UTC-12).
+[cases.near_one_second_before]
+expected = []
+[cases.near_one_second_before.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-08T11:59:59Z", "default_branch": "main",
+ "milestones": [{"number": 2, "state": "open", "due_on": "2026-01-07T00:00:00Z", "open_issues": 3, "closed_issues": 4}],
+ "pulls": []}
+'''
+
+# Trap: the due day itself, after the instant written in `due_on`.
+[cases.near_due_day]
+expected = []
+[cases.near_due_day.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-07T18:00:00Z", "default_branch": "main",
+ "milestones": [{"number": 2, "state": "open", "due_on": "2026-01-07T08:00:00Z", "open_issues": 3, "closed_issues": 4}],
+ "pulls": []}
+'''
+
+# Trap: no due date, a milestone kept open on purpose.
+[cases.near_no_due_date]
+expected = []
+[cases.near_no_due_date.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-08T12:00:00Z", "default_branch": "main",
+ "milestones": [{"number": 4, "state": "open", "due_on": null, "open_issues": 7, "closed_issues": 2}],
+ "pulls": []}
+'''
+
+# Trap: a closed milestone that fits either rule in all but its state.
+[cases.near_closed_milestone]
+expected = []
+[cases.near_closed_milestone.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-08T12:00:00Z", "default_branch": "main",
+ "milestones": [
+  {"number": 6, "state": "closed", "due_on": "2025-12-01T00:00:00Z", "open_issues": 1, "closed_issues": 9},
+  {"number": 9, "state": "closed", "due_on": null, "open_issues": 0, "closed_issues": 3}],
+ "pulls": []}
+'''
+
+# Trap: no open issue because there is no issue yet, with no due date, with one ahead and with one that has passed.
+[cases.near_no_issue_yet]
+expected = []
+[cases.near_no_issue_yet.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-08T12:00:00Z", "default_branch": "main",
+ "milestones": [
+  {"number": 7, "state": "open", "due_on": null, "open_issues": 0, "closed_issues": 0},
+  {"number": 10, "state": "open", "due_on": "2026-03-01T00:00:00Z", "open_issues": 0, "closed_issues": 0},
+  {"number": 11, "state": "open", "due_on": "2025-12-01T00:00:00Z", "open_issues": 0, "closed_issues": 0}],
+ "pulls": []}
+'''
+
+# Trap: every issue closed, but an open pull request is still in the milestone, also when its due date has passed.
+[cases.near_open_pull]
+expected = []
+[cases.near_open_pull.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-08T12:00:00Z", "default_branch": "main",
+ "milestones": [
+  {"number": 5, "state": "open", "due_on": null, "open_issues": 0, "closed_issues": 6},
+  {"number": 12, "state": "open", "due_on": "2025-12-01T00:00:00Z", "open_issues": 0, "closed_issues": 2}],
+ "pulls": [{"number": 16, "draft": false, "milestone": 5}, {"number": 18, "draft": false, "milestone": 12}]}
+'''
+
+# Trap: the same with a draft, which is open work too.
+[cases.near_draft_pull]
+expected = []
+[cases.near_draft_pull.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-08T12:00:00Z", "default_branch": "main",
+ "milestones": [{"number": 5, "state": "open", "due_on": null, "open_issues": 0, "closed_issues": 6}],
+ "pulls": [{"number": 16, "draft": true, "milestone": 5}]}
+'''
+
+# Clean.
+
+[cases.clean_no_milestones]
+expected = []
+[cases.clean_no_milestones.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-08T12:00:00Z", "default_branch": "main",
+ "milestones": [], "pulls": []}
+'''
+
+[cases.clean_healthy]
+expected = []
+[cases.clean_healthy.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-08T12:00:00Z", "default_branch": "main",
+ "milestones": [{"number": 3, "state": "open", "due_on": "2026-03-01T00:00:00Z", "open_issues": 2, "closed_issues": 5}],
+ "pulls": [{"number": 16, "draft": false, "milestone": 3}]}
+'''
