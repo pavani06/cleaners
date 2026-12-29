@@ -763,7 +763,7 @@ class Inputs(Base):
     def setUp(self):
         super().setUp()
         self.folder = self.folder.resolve()
-        self.targets, self.noted, self.found, self.real_run = 0, 0, None, subprocess.run
+        self.targets, self.noted, self.found, self.started, self.real_run = 0, 0, None, [], subprocess.run
         self.patch(mock.patch.object(subprocess, "run", self.running))
         self.git("remote", "add", "origin", "git@github.com:Team/project.git")
         self.patch(mock.patch.dict(os.environ, GH_TOKEN=TOKEN, GITHUB_TOKEN=""))
@@ -824,11 +824,13 @@ class Inputs(Base):
     def running(self, command, *args, **more):
         """subprocess.run, but a detector that starts on the target is noted, with its file, whole, or None without one.
 
+        started has every detector, on a planted case too, with its stdin.
         When the test has set found, each detector's answer is given here, and no process starts for it.
         """
         if not str(command[-1]).endswith("detect.py") or "cwd" not in more:
             return self.real_run(command, *args, **more)
         folder, answer = pathlib.Path(more["cwd"]), self.found
+        self.started.append([pathlib.Path(command[-1]).parent.name, more["input"]])
         if (folder / ".cleaners.toml").exists():
             file = folder / ".cleaners-input/github.json"
             self.note("detector", pathlib.Path(command[-1]).parent.name, json.loads(file.read_text()) if file.exists() else None)
@@ -1037,6 +1039,7 @@ class Inputs(Base):
         self.assertLeft(ended=1, run=lambda: cleaner.main(["cleaner.py", "test"]), printed=[
             "first / a: FAILED", "  expected: ['README.md']", found, "first / b: FAILED", "  expected: []", found,
             "second / a: ok", "second / b: ok"])
+        self.assertEqual(self.started, [["first", "README.md"], ["first", "b.txt"], ["second", "README.md"], ["second", "b.txt"]])
 
     def test_b8_a_case_has_expected_lines_or_a_refusal(self):
         good = 'expected = ["README.md"]\n'
@@ -2392,7 +2395,7 @@ class Inputs(Base):
             leaves = isinstance(error(), RuntimeError)
             with self.failing(error, pathlib.Path, "read_text", lambda path, **_: path == self.repo / ".cleaners.toml"):
                 self.assertLeft(ended=RuntimeError if leaves else 1, told=[] if leaves else [str(error())])
-            self.assertEqual(self.hub.tries, 0)
+            self.assertEqual((self.hub.tries, self.started), (0, []))
 
     def test_s3_one_error_at_each_call_of_a_scheduled_turn(self):
         self.quick(found="")
