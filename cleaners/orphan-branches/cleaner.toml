@@ -59,6 +59,25 @@ expected = ["branch task/done: landed in trunk by pr#12, no commit since"]
    "pulls": [{"number": 11, "state": "merged", "head_sha": "cccc", "base_ref": "main", "merged_at": "2026-01-04T10:00:00Z"}]}]}
 '''
 
+# Git accepts a name with a character that breaks a line (U+0085, U+2028, U+2029). It is printed as its visible escape,
+# so a finding stays one line, and the accents stay. Beside the landed branch, one with such a name that an open pull
+# request builds on: names are compared as they are, not as they are printed.
+[cases.landed_name_breaks_a_line]
+expected = ['branch task/ação\u2028b: landed in trunk\x85x by pr#12, no commit since']
+[cases.landed_name_breaks_a_line.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "trunk\u0085x",
+ "pulls": [{"number": 14, "draft": false, "head_ref": "task/stack-top", "head_sha": "dddd", "base_ref": "task/stack\u2029base"}],
+ "branches": [
+  {"name": "trunk\u0085x", "sha": "aaaa", "ahead": 0, "behind": 0, "protected": false, "pulls": []},
+  {"name": "task/ação\u2028b", "sha": "bbbb", "ahead": 3, "behind": 9, "protected": false,
+   "pulls": [{"number": 12, "state": "merged", "head_sha": "bbbb", "base_ref": "trunk\u0085x", "merged_at": "2026-01-05T10:00:00Z"}]},
+  {"name": "task/stack\u2029base", "sha": "cccc", "ahead": 2, "behind": 3, "protected": false,
+   "pulls": [{"number": 13, "state": "merged", "head_sha": "cccc", "base_ref": "trunk\u0085x", "merged_at": "2026-01-06T10:00:00Z"}]},
+  {"name": "task/stack-top", "sha": "dddd", "ahead": 3, "behind": 3, "protected": false,
+   "pulls": [{"number": 14, "state": "open", "head_sha": "dddd", "base_ref": "task/stack\u2029base", "merged_at": null}]}]}
+'''
+
 # Near misses. Trap: the branch may hold the only copy of some work. In order: a commit after the merge; its only pull
 # request closed unmerged; no pull request yet; created a minute ago, so level with the default branch.
 [cases.still_holds_work]
