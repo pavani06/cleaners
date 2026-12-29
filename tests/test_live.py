@@ -1717,8 +1717,12 @@ class Proof(Rows):
 
     def test_p3_the_proof_before_the_seventh_day_is_due(self):
         self.back(self.six)
-        self.proves(1, self.lines({(place, 8): self.none(place, 8) for place in (1, 2, 3)}),
-                    ["2026-12-07: 3 of 3 ended with nothing pending, noop 1, reused 2; 6 of 7 days complete"], time="16:59:59")
+        daily = ["2026-12-07: 3 of 3 ended with nothing pending, noop 1, reused 2; 6 of 7 days complete"]
+        none = {(place, 8): self.none(place, 8) for place in (1, 2, 3)}
+        self.proves(1, self.lines(none), daily, time="16:59:59")
+        with self.subTest("in the first minute of the day, before its run"):
+            due = self.told(1, 8, "due", began="-", writes="-", revision="-", where="destination -")
+            self.proves(1, self.lines(none | {(1, 8): due}), daily, time="17:00:01")
 
     def test_p4_the_proof_with_a_state_that_cannot_be_read(self):
         def garbage(file):
@@ -1729,6 +1733,11 @@ class Proof(Rows):
 
         def cut(file):
             file.write_bytes(file.read_bytes()[:-4096])
+
+        def unnoticed(file):
+            """Its header counts free pages that are not there, which no query meets."""
+            data = file.read_bytes()
+            file.write_bytes(data[:36] + b"\0\0\0\5" + data[40:])
 
         def closed(file):
             file.chmod(0)
@@ -1742,7 +1751,7 @@ class Proof(Rows):
 
         def no_time(file):
             self.sql("UPDATE slots SET slot = 'secret' WHERE slot = :day2", state=file.parent)
-        for damage in (garbage, empty, cut, closed, link, orphan, no_time):
+        for damage in (garbage, empty, cut, unnoticed, closed, link, orphan, no_time):
             for own in (True, False):
                 with self.subTest(damage.__name__, own=own):
                     self.back(self.whole)
@@ -1913,6 +1922,10 @@ class Proof(Rows):
             self.back(self.whole)
             self.sql("UPDATE pairs SET enrolled = '2026-12-02T18:00:30+00:00' WHERE id = :id")
             self.proves(1, self.third([2]), [self.LAST.format(6)])
+        with self.subTest("a slot from after the retirement"):
+            self.back(self.whole)
+            self.sql("UPDATE pairs SET retired = '2026-12-08T17:59:59+00:00' WHERE id = :id")
+            self.proves(1, self.third([8]), self.last(reused=2))
         for field, value in (("version", self.another), ("version", f"{self.host.version}-dirty"), ("version", "unknown"),
                              ("simulated", True), ("repo", "github.com/team/two"), ("repo", "example.com/team/one"),
                              ("repo", "local/one"), ("level", "shadow"), ("level", "merge-silent")):
@@ -2023,6 +2036,23 @@ class Proof(Rows):
                 else:
                     lines[3, 2] = self.told(3, 2, at="19:00")
                 self.proves(int(not whole), self.lines(lines), [self.LAST.format(6 + whole)], [*self.ids[:2], id])
+
+    def test_the_proof_holds_every_state_and_reads_the_clock_once(self):
+        shutil.copyfile(self.host.state / "routine.db", self.elsewhere() / "routine.db")
+        held = []
+
+        def clock():
+            for folder in (self.host.home / "state").iterdir():
+                handle = os.open(folder, os.O_RDONLY)
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    held.append(folder.name)
+                finally:
+                    os.close(handle)
+            return pilot.at(8, "19:30")()
+        routine.proof(self.host.home, datetime(2026, 12, 2).date(), self.host.version, self.ids, clock)
+        self.assertEqual(sorted(held), sorted([self.host.version, self.another]))
 
     def test_the_proof_on_wrong_usage(self):
         home, revision, id = str(self.host.home), self.host.version, self.ids[0]
