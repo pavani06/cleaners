@@ -500,7 +500,8 @@ class Tick(Stretch):
         got = self.lab.end(told(end))
         after = self.lab.lists()[len(during):]
         # Without the read behind it, a created is a wrong end, whatever the row allows.
-        if got[1] == "created" and [1, 1] not in during or "created" in got[4:] and not any(exact == 1 for _, exact in after):
+        confirmed = any(exact == 1 for _, exact in after)
+        if got[1] == "created" and [1, 1] not in during or "created" in got[4:] and not confirmed:
             got.append("created without a read")
         return got + ([] if self.lab.earlier() else ["no earlier record"])
 
@@ -638,6 +639,11 @@ def free(call, note, how, dead=False):
             or "version" in note["within"] and called != "exists" and how is cleaner.Occupied)  # F5
 
 
+# On the first attempt of all there is no record and no ledger, so a missing-file error at the look for one says what is so:
+# without a failure these very looks raise it. The frozen table does not list them. They must end as without a failure.
+TRULY_ABSENT = {("routine._attempts", "stat"), ("routine._absent", "stat"), ("routine._notes", "_name"),
+                ("routine._name", "getpid"), ("routine._notes", "own_ledger"), ("cleaner.own_ledger", "open")}
+
 UNKNOWN = ["uncertain", "uncertain"]
 ERRORS = {"T1": lambda _: ["blocked", "blocked", False, 0, HOLDS, HOLDS],
           "T4": lambda _: ["uncertain", "uncertain", True, 0, *UNKNOWN],
@@ -687,9 +693,9 @@ class Loops(unittest.TestCase):
         return {call[:2] for call, _ in calls}
 
     def test_t1_to_t14_contradictory(self):
-        self.assertLessEqual({("routine.record", "_save"), ("delivery.transport", "isinstance"), ("cleaner.issue_number", "type"),
-                              ("routine._attempt", "_save"), ("routine._save", "fsync"), ("routine._write", "replace"),
-                              ("routine._settle", "execute")}, self.ticks("contradictory"))
+        self.assertLessEqual({("routine.record", "_save"), ("delivery.transport", "isinstance"),
+                              ("cleaner.issue_number", "type"), ("routine._attempt", "_save"), ("routine._save", "fsync"),
+                              ("routine._write", "replace"), ("routine._settle", "execute")}, self.ticks("contradictory"))
 
     def test_t1_to_t14_partial(self):
         self.ticks("partial")
@@ -760,10 +766,15 @@ class Loops(unittest.TestCase):
         extra = ["no earlier record"] if first else []
         self.assertEqual(whole, said("agreeing") + extra)
 
+        def absent(call, note, how):
+            if not first or how is not FileNotFoundError or call[:2] not in TRULY_ABSENT:
+                return False
+            return call[0] != "routine._name" or note["within"][1] == "_notes"
+
         def allowed(call, note, how):
             if how == KILL:  # Q3
                 ends = [["killed", "interrupted", True, 0, NONE_SAVED, NONE_SAVED]]
-            elif free(call, note, how):  # Q2
+            elif free(call, note, how) or absent(call, note, how):  # Q2
                 ends = [said("agreeing")]
             else:
                 ends = [["blocked", "blocked", False, 0, HOLDS, HOLDS], ["failed", "failed", False, 0, HOLDS, HOLDS],
@@ -1057,7 +1068,8 @@ def edited(**fields):
 def beside(**fields):
     """A third issue, which is ours under another number and identity but for these fields."""
     return issues(lambda mine, other: [other, mine, mine | {
-        "number": 3, "id": 3, "node_id": "I_3", "url": mine["url"][:-1] + "3", "html_url": mine["html_url"][:-1] + "3"} | fields])
+        "number": 3, "id": 3, "node_id": "I_3", "url": mine["url"][:-1] + "3",
+        "html_url": mine["html_url"][:-1] + "3"} | fields])
 
 
 def second_page(change):
@@ -1155,7 +1167,8 @@ def resolve_with_one_missing_file_error_at_the_lock():
         after_the_claims(lab)
         (lab.state / f"{lab.id}.lock").unlink()
     missing = FileNotFoundError, "routine._live", "_opened"
-    return [meanwhile(fail_it, missing), *(resolving(left, ["failed"], faults=[missing]) for left in (after_the_claims, no_lock))]
+    return [meanwhile(fail_it, missing),
+            *(resolving(left, ["failed"], faults=[missing]) for left in (after_the_claims, no_lock))]
 
 
 @row("H7", ["resolved", False, "failed"])
@@ -1217,7 +1230,8 @@ for _id in ROWS:
 GUARDS = {
     "G1": ("delivery.py", 'transport.transmission = None, "attempted"', 'transport.transmission = {}, "attempted"', "N1"),
     "G2": ("delivery.py", "                transport.claimed = {}\n                raise", "                raise", "W6"),
-    "G3": ("delivery.py", 'raise cleaner.Refused(f"could not save the report first, so nothing was sent: {error}") from error',
+    "G3": ("delivery.py",
+           'raise cleaner.Refused(f"could not save the report first, so nothing was sent: {error}") from error',
            "pass", "N3"),
     "G4": ("delivery.py", "if isinstance(answer, dict) else {})", "if isinstance(answer, dict) else None)", "W5"),
     "G5": ("delivery.py", 'return held(transmission, simulated, "the issue may exist, but no later read has confirmed it")',
@@ -1231,16 +1245,19 @@ GUARDS = {
     "G12": ("delivery.py", 'if transmission == "not_sent":\n        return receipt("blocked"',
             'if False:\n        return receipt("blocked"', "L15"),
     "G13": ("delivery.py", "cleaner.check_issue_label(issue, label, address(slug, number))", "pass", "L8"),
-    "G14": ("delivery.py", "if seen.setdefault(number, exact) != exact:", "if seen.setdefault(number, exact) is None:", "L13"),
+    "G14": ("delivery.py", "if seen.setdefault(number, exact) != exact:",
+            "if seen.setdefault(number, exact) is None:", "L13"),
     "G15": ("delivery.py", 'if issue["number"] != match["number"] and any(', "if False and any(", "L10"),
     "G16": ("delivery.py", 'raise cleaner.Undelivered("GitHub\'s list of issues is malformed")', "return entries", "L11"),
     "G17": ("delivery.py", 'raise cleaner.Undelivered("GitHub returned an unreadable issue")', "pass", "L12"),
     "G18": ("delivery.py", 'issue["title"] == expected["title"]', "True", "L5"),
-    "G19": ("routine.py", "with contextlib.suppress(OSError):\n                os.unlink(file, dir_fd=folder)\n", "pass\n", "N11"),
-    "G20": ("routine.py", '_save(folder, file, report | {"transmission": transport.transmission, "claimed": transport.claimed})',
+    "G19": ("routine.py", "with contextlib.suppress(OSError):\n                os.unlink(file, dir_fd=folder)\n",
+            "pass\n", "N11"),
+    "G20": ("routine.py",
+            '_save(folder, file, report | {"transmission": transport.transmission, "claimed": transport.claimed})',
             "pass", "N6"),
-    "G21": ("routine.py", "with contextlib.suppress(Exception):\n                        os.unlink(file, dir_fd=folder)", "pass",
-            "N12"),
+    "G21": ("routine.py", "with contextlib.suppress(Exception):\n                        os.unlink(file, dir_fd=folder)",
+            "pass", "N12"),
     "G22": ("routine.py", 'whole = "claimed" in _saved(folder, file)', "pass", "N5"),
     "G23": ("routine.py", 'receipt["disposition"] == "uncertain" and kept:', 'receipt["disposition"] == "uncertain":', "N4"),
     "G24": ("routine.py", ' or report.get("slot") != slot:', ":", "L16"),

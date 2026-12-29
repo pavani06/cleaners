@@ -391,13 +391,15 @@ def _receipt(answer):
 
 def _live(folder, pair):
     """True while a process is inside this pair's callback. The system drops the lock when that process dies."""
-    try:
-        with _opened(f"{pair['id']}.lock", os.O_RDONLY | os.O_NOFOLLOW, folder) as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except FileNotFoundError:
-        return False
-    except BlockingIOError:
-        return True
+    for _ in ("first look", "second look"):  # one missing-file error is no proof that there is no lock
+        try:
+            with _opened(f"{pair['id']}.lock", os.O_RDONLY | os.O_NOFOLLOW, folder) as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return False
+        except FileNotFoundError:
+            continue
+        except BlockingIOError:
+            return True
     return False
 
 
@@ -706,6 +708,15 @@ def _saved(folder, name):
         return None
 
 
+def _absent(folder, name):
+    """The second look at a name after a missing-file error, because one such error is no proof that nothing is there."""
+    try:
+        os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def _attempts(folder, id):
     """The attempts of this id by slot, none when no file is there. Raises Refused on a file that says anything else."""
     import outcomes
@@ -713,7 +724,9 @@ def _attempts(folder, id):
     try:
         os.stat(name, dir_fd=folder, follow_symlinks=False)
     except FileNotFoundError:
-        return {}
+        if _absent(folder, name):
+            return {}
+        raise
     checks = {field: outcomes.ATTEMPT[field] for field in ("repo", "level", "version", "evidence")}
     checks["simulated"] = checks["evidence"]
     rows = _saved(folder, name)
@@ -780,8 +793,11 @@ def _notes(folder):
     runs = os.open(cleaner.RUNS, HANDLE)
     try:
         _outside(runs, targets)
-        with contextlib.suppress(FileNotFoundError):
+        try:
             os.close(cleaner.own_ledger(f"{_name(runs)}/ledger.jsonl", os.O_PATH))  # looks at it without opening it to write
+        except FileNotFoundError:
+            if not _absent(runs, "ledger.jsonl"):
+                raise
     except BaseException:
         os.close(runs)
         raise
@@ -836,9 +852,9 @@ def _attempt(folder, id, repo, name, slot, destination):
     try:
         entry, url = cleaner.run_one(name, root, hidden, rule, source, transport=transport, path=str(repo), begun=begun,
                                      runs=Path(_name(notes)))
-    except cleaner.Occupied:
-        return blocked("the name of the next note is taken")
-    except Exception:
+    except Exception as error:
+        if isinstance(error, cleaner.Occupied) and transport.transmission == "not_sent":
+            return blocked("the name of the next note is taken")
         entry, url = {"outcome": "failed", "level": rule["level"]}, None
     finally:  # also when this process is told to stop
         if transport.transmission == "attempted":  # first of all, so that no other error comes before the reply is saved
