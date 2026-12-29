@@ -496,16 +496,18 @@ def own_ledger(path, flags):
     return handle
 
 
-def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, path=None, begun=None, runs=None):
+def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, path=None, begun=None, runs=None,
+            commit=None):
     """Run one cleaner in shadow or report and record the run. Returns its ledger entry and the issue's address or None.
 
     collected is what this run's collector remembers: {} before the first turn. Without it a cleaner whose card names inputs
     ends failed, or blocked when its rules do not list each of them.
-    The last four are for a scheduled run. transport stands in for github. path is the target's own path when repo is only
+    The last five are for a scheduled run. transport stands in for github. path is the target's own path when repo is only
     the routine's name for its open folder. begun gets the entry once its metadata is valid and before anything is written
     or sent; when it raises, so does this, and nothing was. runs is the routine's name for the open folder of the notes and
-    the ledger. There a note whose name is taken raises Occupied, and nothing was written or sent. A check that failed, when
-    it is a scheduled one or its cleaner's card names inputs, sends and reuses nothing, also when it has findings.
+    the ledger. There a note whose name is taken raises Occupied, and nothing was written or sent. commit is this program's
+    verified revision, which is then not looked up again. A check that failed, when it is a scheduled one or its cleaner's
+    card names inputs, sends and reuses nothing, also when it has findings.
     """
     scheduled, runs = runs is not None, runs or RUNS
     level = rule["level"]
@@ -563,7 +565,7 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
                 text = unchecked.__class__.__name__
         # An error without a text is a failure too, unless the card could be read and names no input.
         problem = guard % {"kind": kind} if guard else text or (kind if scheduled or needs != [] else "")
-    now, target, commit = datetime.now().astimezone(), repo_name(repo, path), version()
+    now, target, commit = datetime.now().astimezone(), repo_name(repo, path), commit or version()
     entry = {"ts": now.isoformat(timespec="seconds"), "cleaner": name, "repo": target, "version": commit, "level": level,
              "outcome": end if problem else "reported" if found else "noop", "cost_usd": 0,
              "evidence": is_evidence(name, target, commit)}
