@@ -1,9 +1,9 @@
 # Writing a cleaner
 
 A cleaner is one maintenance problem, one card and one detector. It is done on the bench when the ten lines of
-"Done when" hold and a reviewer who did not write it has passed it. Words: the card is `cleaners/<id>/cleaner.toml`;
-the bench is a worktree of your own, outside the main checkout; a near miss is a case that looks like the problem and
-prints nothing; to refuse is to exit non-zero with one line of reason.
+"Done when" hold and a reviewer of another model than its writer's has passed it. Words: the card is
+`cleaners/<id>/cleaner.toml`; the bench is a worktree of your own, outside the main checkout; a near miss is a case
+that looks like the problem and prints nothing; to refuse is to exit non-zero with one line of reason.
 
 ## Done when
 1. The card's `problem` is one sentence that names what is printed. Everything it does not name stays silent.
@@ -52,19 +52,20 @@ section that is present is complete. `collected_at` is when the collection start
 file yet: until it does, a cleaner that reads it runs on its planted cases only, in no repository.
 
 ## Review
-A cleaner is an easy item in the `fleet` skill's sort: one session writes it, and a fresh agent that did not write it
-runs the default review of `review-ladder` against `origin/main`. The frozen criteria are the card and "Done when". A
-rule that prints what it should not is a must-fix. A rarer case the reviewer imagines and the card does not promise is
-a case for the next version, listed in the PR, never a fix round. Two fix rounds at most.
+A cleaner is an easy item in the `fleet` skill's sort: one session writes it, and a fresh agent of another model than
+the writer's runs the default review of `review-ladder` against `origin/main`. The frozen criteria are the card and
+"Done when". A rule that prints what it should not is a must-fix. A rarer case the reviewer imagines and the card does
+not promise is a case for the next version, listed in the PR, never a fix round. Two fix rounds at most.
 
 ## The batch
 A batch is a set of cleaner PRs that merge together. Each PR stays in draft, with `Lands: with catalog batch <n>` in
 its body, after its review too. The batch merges in the window, which is any time when no engine mission PR is open:
-between missions, or at a mission's end, when its coordinator announces the window. A mission's end is the end of its
-build: its last build item merged and verified, before the version of its live gate is approved. The catalog's own
-session merges the batch, one PR after another; a mission's coordinator never does, because a mission's grant covers
-its own items only. Each PR merges on its own checks at its head and a current test merge, so the next one repeats
-its checks on the new base.
+between missions, or at a mission's end, when its coordinator announces the window. An engine mission PR is a pull
+request of an item of an engine mission's contract: no other pull request closes the window. A mission's end is the
+end of its build: its last build item merged and verified, before the version of its live gate is approved. The
+catalog's own session merges the batch, one PR after another; a mission's coordinator never does, because a mission's
+grant covers its own items only. Each PR merges on its own checks and reviews at its head and a current test merge,
+so the next one repeats its checks on the new base.
 
 ## After `main`
 Nothing runs yet. The owner approves a revision that holds the cleaner and merges the target's rules PR at `shadow`.
