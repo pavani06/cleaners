@@ -1,6 +1,8 @@
 """Print each tracked Markdown file that no chain of links reaches from AGENTS.md, CLAUDE.md or a SKILL.md.
 
-Refuses when it cannot know: there is no such file to start from, or this copy lacks a page, which may link the others.
+A link or a name in backticks counts wherever it stands, inside a code example too: the detector may miss a page that
+only an example links, rather than print one that a [text](target) link reaches. Refuses when it cannot know: there is no such file to
+start from, or this copy lacks a page, which may link the others.
 """
 import re
 import sys
@@ -8,51 +10,18 @@ from pathlib import Path
 from posixpath import basename, dirname, join, normpath
 from urllib.parse import unquote
 
-PAIR = re.compile(r"\[(?:\\.|[^\[\]\\])*\](?:\(([^)]*)\))?")  # shortcut: a path is cut at a ")"; count them if needed
+# White space is spelled out because \s also takes a no-break space, which belongs to the target or name that holds it.
+# A target is <...>, or runs to a space or an unmatched ")". It is only looked at, so it never takes in the next link.
+# shortcut: one level of parentheses in a path; count deeper ones if a repo has them.
+LINK = re.compile(r"\]\((?=[ \t\n]*(?:<([^<>\n]*)>|((?:[^ \t\n()]|\([^ \t\n()]*\))*)))")
 SCHEME = re.compile(r"[a-z][a-z0-9+.-]*:", re.I)
-CODE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")  # a run of backticks closes at the next run of its length
-FENCE = re.compile(r" {0,3}(`{3,}(?!.*`)|~{3,})")
-CONTAINER = re.compile(r" {0,3}(?:(>) ?|(?:[-*+]|\d{1,9}[.)])(?: {1,4}(?=\S)| ))")  # a quote or a list item
-INTERRUPTS = re.compile(r" {0,3}(?:>|(?:[-*+]|1[.)]) +\S)")  # what can start in the middle of a paragraph
-ALONE = re.compile(r" {0,3}(?:#{1,6} |\||=+ *$|--+ *$|([-*_])(?: *\1){2,} *$)|\s*$")  # heading, table row, rule, blank
-
-
-def paragraphs(text):
-    """The text outside fenced code blocks, joined by paragraph: what a code span may cross (GFM 4.5, 5 and 6.3)."""
-    found, inside, fence = [[]], [], ""  # inside: what a line starts with to stay in each open quote or list item
-    for line in text.split("\n"):
-        rest, depth = line.expandtabs(4) + " ", 0
-        while depth < len(inside) and (mark := re.match(inside[depth], rest)):
-            rest, depth = rest[mark.end():], depth + 1
-        if fence and depth == len(inside):
-            if re.match(rf" {{0,3}}{fence}{fence[0]}*\s*$", rest):
-                fence = ""
-            continue
-        while (mark := CONTAINER.match(rest)) and not ALONE.match(rest):
-            if found[-1] and depth == len(inside) and not INTERRUPTS.match(rest):
-                break
-            inside[depth:] = [" {0,3}> ?" if mark[1] else rf" {{{mark.end()}}}|\s*$"]
-            rest, depth = rest[mark.end():], depth + 1
-            found.append([])
-        opening = FENCE.match(rest)
-        fence = opening[1] if opening else ""  # an open block whose quote or list item ended has ended too
-        alone = opening or ALONE.match(rest)
-        if alone or not found[-1]:  # any other line continues its paragraph, even without the ">" or the indent
-            del inside[depth:]
-        if alone:
-            found += [["" if opening else rest.strip()], []]
-        else:
-            found[-1].append(rest.strip())
-    return [" ".join(lines) for lines in found]
+QUOTE = re.compile(r"^(?:[ \t]*>)+", re.M)  # the marks of a quote, which can split a target or a name
 
 
 def linked(doc, target):
     """The repo path a link target in doc names, or None for a web address or an anchor of the same page."""
-    # [a](<my file.md>), [a](b.md "Title"), [a](my%20file.md), [a](b.md?x=1) and [a](/from/the/root.md) are all links.
-    link = target.strip()
-    link = link[1:].split(">")[0] if link.startswith("<") else link.split(" ")[0]
-    path = unquote(link.split("#")[0].split("?")[0])
-    if SCHEME.match(link) or not path:
+    path = unquote(target.split("#")[0].split("?")[0])
+    if SCHEME.match(target) or not path:
         return None
     return normpath(path.lstrip("/") or "." if path.startswith("/") else join(dirname(doc), path))
 
@@ -64,17 +33,15 @@ reached = [doc for doc in docs if doc in ("AGENTS.md", "CLAUDE.md") or basename(
 if docs and not reached:
     sys.exit("the repo has no AGENTS.md, CLAUDE.md or SKILL.md to start from, so every page would be printed")
 for page in reached:  # the list grows as the walk goes
-    links, spans = set(), set()
-    for text in paragraphs(Path(page).read_text(encoding="utf-8", errors="replace")):
-        for _, span in CODE.findall(text):
-            span = span[1:-1] if span[0] == span[-1] == " " else span
-            # shortcut: read from both places, a span can reach a page that only shares its name; see check_docs.py.
-            spans |= {normpath(span), normpath(join(dirname(page), span))}
-        text = CODE.sub("\0", text)  # not "", which could join a "]" and a "(" into a link
-        while targets := PAIR.findall(text):  # from the inside out, for [![image](a.png)](b.md)
-            links |= {linked(page, target) for target in targets}
-            text = PAIR.sub("\0", text)
-    # A link to a folder reaches the pages directly in it; a span that names a folder reaches nothing.
-    reached += [doc for doc in docs - set(reached) if {doc, dirname(doc) or "."} & links or doc in spans]
+    text = QUOTE.sub("", Path(page).read_text(encoding="utf-8", errors="replace"))
+    links = {linked(page, angled or plain) for angled, plain in LINK.findall(text)}
+    names = set()
+    for between in re.split("`+", text)[1:-1]:  # what stands between two runs of backticks, in a code span or not
+        between = between.strip(" \t\n")
+        for name in (between, re.sub("[ \t\n]+", " ", between)):  # as it is, for a file with two spaces in its name
+            # shortcut: read from both places, a name can reach a page that only shares it; see check_docs.py.
+            names |= {normpath(name), normpath(join(dirname(page), name))}
+    # A link to a folder reaches the pages directly in it; a name of a folder reaches nothing.
+    reached += [doc for doc in docs - set(reached) if {doc, dirname(doc) or "."} & links or doc in names]
 for doc in sorted(docs - set(reached)):
     print(f"{doc}: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it")
