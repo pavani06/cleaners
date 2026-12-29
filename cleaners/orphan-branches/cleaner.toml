@@ -103,7 +103,8 @@ expected = []
 '''
 
 # Near misses. Trap: somebody keeps the branch on purpose. In order: the default branch, listed with a merged pull
-# request from a branch of its own name in a fork; a protected branch; one that feeds the default branch again and again.
+# request from a branch of its own name in a fork; a protected branch; two that feed the default branch
+# again and again, their pull requests listed oldest first and newest first.
 [cases.kept_on_purpose]
 expected = []
 [cases.kept_on_purpose.files]
@@ -117,7 +118,10 @@ expected = []
    "pulls": [{"number": 2, "state": "merged", "head_sha": "bbbb", "base_ref": "main", "merged_at": "2026-01-05T10:00:00Z"}]},
   {"name": "develop", "sha": "cccc", "ahead": 5, "behind": 0, "protected": false,
    "pulls": [{"number": 3, "state": "merged", "head_sha": "c0c0", "base_ref": "main", "merged_at": "2026-01-04T10:00:00Z"},
-             {"number": 4, "state": "merged", "head_sha": "cccc", "base_ref": "main", "merged_at": "2026-01-08T10:00:00Z"}]}]}
+             {"number": 4, "state": "merged", "head_sha": "cccc", "base_ref": "main", "merged_at": "2026-01-08T10:00:00Z"}]},
+  {"name": "staging", "sha": "dddd", "ahead": 5, "behind": 0, "protected": false,
+   "pulls": [{"number": 6, "state": "merged", "head_sha": "dddd", "base_ref": "main", "merged_at": "2026-01-07T10:00:00Z"},
+             {"number": 5, "state": "merged", "head_sha": "d0d0", "base_ref": "main", "merged_at": "2026-01-03T10:00:00Z"}]}]}
 '''
 
 # Near miss. Trap: merged, but into a branch that is not the default one, so nothing shows the work landed.
