@@ -466,20 +466,26 @@ def named(*names):
     return [{"name": name} for name in names]
 
 
+CONNECTIONS = {"pulls": "pullRequests", "issues": "issues", "milestones": "milestones", "branches": "refs"}
+
+
 class Hub:
-    """A make-believe GitHub with one repository. It stands in for http.client.HTTPSConnection and records every request."""
+    """A make-believe GitHub with one repository. It stands in for http.client.HTTPSConnection and records every request.
+
+    Like GitHub, it goes by the document: a list has the states, the cursor and the size asked for, an entry the fields.
+    """
 
     def __init__(self):
         self.pulls = [
             pull(1, updatedAt="2026-11-16T10:00:00Z", mergeable="UNKNOWN", milestone={"number": 1}, labels=named("a", "b", "c")),
             pull(2, isDraft=True, reviewDecision="APPROVED"),
-            pull(3, baseRefName="release", reviewDecision="REVIEW_REQUIRED", labels=named("a"))]
+            pull(3, baseRefName="release", reviewDecision="REVIEW_REQUIRED", labels=named("a")), pull(12, state="MERGED")]
         self.issues = [
             issue(4, labels=named("x", "y", "z"), assignedActors=[{"login": name} for name in ("ana", "bot", "caio")],
                   blockedBy=[{"number": 5, "state": "OPEN", "repository": {"nameWithOwner": SLUG}},
                              {"number": 5, "state": "CLOSED", "repository": {"nameWithOwner": "other/place"}},
                              {"number": 6, "state": "OPEN", "repository": {"nameWithOwner": SLUG}}]),
-            issue(5, milestone={"number": 1}), issue(6)]
+            issue(5, milestone={"number": 1}), issue(6), issue(8, state="CLOSED")]
         self.milestones = [milestone(1, due="2026-12-01T08:00:00Z", open=1), milestone(2, "CLOSED", closed=4),
                            milestone(3, closed=2)]
         self.branches = [
@@ -508,24 +514,30 @@ class Hub:
     def variables(self, document):
         return [json.loads(body)["variables"] for _, _, body in self.graphql() if json.loads(body)["query"] == document]
 
-    def page(self, nodes, after, size, document):
-        start = int(after.removeprefix("cursor ")) if after else 0
-        some = [{key: self.page(value, None, self.inner, document) if isinstance(value, list) else value
-                 for key, value in node.items()} for node in nodes[start:start + size]]
-        for key in {key for node in some for key in node if key not in document}:
-            self.wrong.append(f"{key} was not asked for")
+    def page(self, nodes, connection, after, size, document):
+        asked = re.search(rf"\b{connection}\(([^()]*)\)", document)[1]
+        if states := re.search(r"\bstates: (\w+|\[[^]]*\])", asked):
+            others = {"OPEN", "CLOSED", "MERGED"} - set(re.findall(r"\w+", states[1]))
+            nodes = [node for node in nodes if node.get("state", "OPEN") not in others]
+        start = int(after.removeprefix("cursor ")) if after and "after: $after" in asked else 0
+        size = min(size, int(re.search(r"\bfirst: (\d+)", asked)[1]))
+        some = [{key: self.page(value, key, None, self.inner, document) if isinstance(value, list) else value
+                 for key, value in node.items() if re.search(rf"\b{key}\b", document)} for node in nodes[start:start + size]]
         end = start + len(some)
         return {"nodes": some, "pageInfo": {"hasNextPage": end < len(nodes), "endCursor": f"cursor {end}" if some else None}}
 
     def answer(self, document, variables):
         after = variables.get("after")
+        head, body = document.split(") {", 1)
+        if not set(re.findall(r"\$(\w+):", head)) == set(re.findall(r"\$(\w+)", body)) == set(variables):
+            self.wrong.append(f"the variables declared, used and sent differ in {document}")
         if document == inputs.AGAIN:
             return {"nodes": [{"id": id, "mergeable": self.again.get(id, "UNKNOWN")} for id in variables["ids"]]}
         for (kind, name), more in inputs.MORE.items():
             if document == more:
                 owner, = (entry for entry in self.pulls + self.issues + self.branches if entry["id"] == variables["id"])
                 self.wrong += [] if owner["id"].startswith({"PullRequest": "PR_", "Issue": "I_", "Ref": "REF_"}[kind]) else [kind]
-                return {"node": {"page": self.page(owner[name], after, self.inner, document)}}
+                return {"node": {"page": self.page(owner[name], name, after, self.inner, document)}}
         if (variables["owner"] + "/" + variables["name"]).lower() != SLUG:
             self.wrong.append(variables)
         if document == inputs.START:
@@ -533,7 +545,7 @@ class Hub:
         section, = (name for name in SECTIONS if document == getattr(inputs, name.upper()))
         if section == "branches" and variables["base"] != self.default:
             self.wrong.append(variables)
-        return {"repository": {"page": self.page(getattr(self, section), after, self.size, document)}}
+        return {"repository": {"page": self.page(getattr(self, section), CONNECTIONS[section], after, self.size, document)}}
 
     def reply(self, method, path, body):
         """(status, body) of an answer in which nothing goes wrong."""
@@ -686,7 +698,10 @@ class Inputs(Base):
         return f"import shutil; shutil.copy('.cleaners-input/github.json', {str(file)!r})\n", file
 
     def collect(self, *sections):
-        return cleaner.collect(self.repo, [f"github.{section}" for section in sections or SECTIONS])
+        """A collection. Whatever becomes of it, each of its requests is a query: answer knows no document but the constants."""
+        collected = cleaner.collect(self.repo, [f"github.{section}" for section in sections or SECTIONS])
+        self.assertEqual({call[:2] for call in self.hub.sent} - {("POST", "/graphql")}, set())
+        return collected
 
     def assertMissing(self, collected, *sections, asked=SECTIONS):
         """These sections, and no other, have a reason and no value, and a cleaner that needs one ends failed."""
@@ -775,14 +790,17 @@ class Inputs(Base):
         self.assertIn("a case without one", out)
 
     def test_b10_a_cleaner_that_fails_its_refusal_case_does_not_run(self):
-        started = self.folder / "started"
-        self.make("look", PASSES + f"open({str(started)!r}, 'w')", self.REFUSES)
-        self.rules()
-        code, out = self.call("run", self.repo)
-        self.assertEqual(code, 1)
-        self.assertIn("fails its own cases (refused)", out)
-        self.assertEqual(self.ledger()[0]["outcome"], "failed")
-        self.assertFalse(started.exists())
+        self.look("look", card=self.REFUSES)
+        for level in ("shadow", "report"):
+            self.fresh()
+            self.enable("look", level=level)
+            with self.subTest(level), mock.patch.object(cleaner, "tracked") as listing, \
+                    mock.patch.object(cleaner, "copy_readable") as folder, mock.patch.object(cleaner, "copy_commit") as commit:
+                code, out, outcomes = self.run_it()
+                self.assertEqual((code, outcomes), (1, {"look": "failed"}))
+                self.assertIn("fails its own cases (refused)", out)
+                self.assertEqual(self.started(), [])
+                self.assertEqual([read.called for read in (listing, folder, commit)], [False] * 3)
 
     # The collection: values
 
@@ -865,12 +883,13 @@ class Inputs(Base):
     def test_c7_c8_the_counters_and_dates_of_a_milestone(self):
         self.hub.milestones = [milestone(1, open=1, due="2026-12-01T08:00:00Z"), milestone(2), milestone(3, "CLOSED", closed=2),
                                milestone(4, "CLOSED", due="2026-12-02T08:00:00Z")]
-        rows = self.collect("milestones")[0]["milestones"]
+        self.hub.pulls = [pull(5, milestone={"number": 1}), pull(6, milestone={"number": 2})]  # they count nowhere
+        rows = self.collect("pulls", "milestones")[0]["milestones"]
         self.assertEqual([(row["state"], row["due_on"], row["closed_at"], row["open_issues"], row["closed_issues"]) for row in rows],
                          [("open", "2026-12-01T08:00:00Z", None, 1, 0), ("open", None, None, 0, 0),
                           ("closed", None, "2026-12-03T10:00:00Z", 0, 2),
                           ("closed", "2026-12-02T08:00:00Z", "2026-12-03T10:00:00Z", 0, 0)])
-        # An open pull request in milestone 2 changes nothing, because the only counters asked for are those of issues.
+        # The only counters asked for are those of issues.
         self.assertEqual(re.findall(r"(\w+): (\w+)\(states: (\w+), first: 1\) { totalCount }", inputs.MILESTONES),
                          [("open", "issues", "OPEN"), ("closed", "issues", "CLOSED")])
         self.assertEqual(len(re.findall(r"count|progress|pullRequests", inputs.MILESTONES, re.I)), 2)
@@ -997,21 +1016,23 @@ class Inputs(Base):
                 self.assertEqual([sent["after"] for sent in self.hub.variables(inputs.PULLS)], [None, "cursor 50"][:requests])
 
     def test_p2_a_list_inside_an_entry_is_read_to_its_end(self):
-        blocker = {"number": 5, "state": "OPEN", "repository": {"nameWithOwner": SLUG}}
+        blocker = lambda n: {"number": n, "state": "OPEN", "repository": {"nameWithOwner": SLUG}}
+        came_in = lambda n: came(n, ("OPEN", "CLOSED", "MERGED")[n % 3])  # number 101, on the next page, is merged
         for count, requests in ((100, 0), (101, 1)):
-            for section, kind, field, value, key in (
-                    ("pulls", "PullRequest", "labels", {"name": "x"}, "labels"),
-                    ("issues", "Issue", "labels", {"name": "x"}, "labels"),
-                    ("issues", "Issue", "assignedActors", {"login": "x"}, "assignees"),
-                    ("issues", "Issue", "blockedBy", blocker, "blocked_by"),
-                    ("branches", "Ref", "associatedPullRequests", came(1, "OPEN"), "pulls")):
+            for section, kind, field, value, key, read in (
+                    ("pulls", "PullRequest", "labels", lambda n: {"name": str(n)}, "labels", int),
+                    ("issues", "Issue", "labels", lambda n: {"name": str(n)}, "labels", int),
+                    ("issues", "Issue", "assignedActors", lambda n: {"login": str(n)}, "assignees", int),
+                    ("issues", "Issue", "blockedBy", blocker, "blocked_by", lambda entry: entry["number"]),
+                    ("branches", "Ref", "associatedPullRequests", came_in, "pulls", lambda entry: entry["number"])):
                 with self.subTest(count=count, section=section, field=field):
                     self.fresh().inner = 100
-                    entry = {"pulls": pull, "issues": issue, "branches": branch}[section](1, **{field: [value] * count})
+                    entry = {"pulls": pull, "issues": issue, "branches": branch}[section](
+                        1, **{field: [value(n) for n in range(1, count + 1)]})
                     if section == "branches":
                         entry["name"] = "a"
                     setattr(self.hub, section, [entry])
-                    self.assertEqual(len(self.collect(section)[0][section][0][key]), count)
+                    self.assertEqual([read(item) for item in self.collect(section)[0][section][0][key]], list(range(1, count + 1)))
                     self.assertEqual(self.hub.variables(inputs.MORE[kind, field]),
                                      [{"id": entry["id"], "after": "cursor 100"}] * requests)
                     self.assertEqual(self.hub.tries, 2 + requests)
@@ -1076,7 +1097,6 @@ class Inputs(Base):
                         self.assertEqual(collected[0], {key: value for key, value in whole[0].items() if key != section})
                     else:
                         self.assertEqual(self.hub.tries, 1)
-                    self.assertEqual({call[:2] for call in self.hub.sent} - {("POST", "/graphql")}, set())
                     asked |= set(self.hub.documents())
         self.assertEqual(asked, set(self.clean))
         constants = {inputs.START, inputs.AGAIN, *inputs.MORE.values(), *(getattr(inputs, name.upper()) for name in SECTIONS)}
@@ -1122,7 +1142,6 @@ class Inputs(Base):
         self.assertIn("limit", collected[1]["pulls"])
         self.assertEqual(len(collected[0]["issues"]), 100)
         self.assertEqual([self.hub.documents().count(document) for document in (inputs.PULLS, inputs.ISSUES)], [100, 100])
-        self.assertEqual({call[:2] for call in self.hub.sent}, {("POST", "/graphql")})
 
     def test_l3_the_time_runs_out_before_or_during_a_request(self):
         self.collect()
@@ -1486,22 +1505,30 @@ class Inputs(Base):
         requests = len(self.hub.documents())
         temp, status = self.folder / "temp", self.git("status", "--porcelain", "--ignored")
         temp.mkdir()
-        die = lambda: os.kill(os.getpid(), signal.SIGKILL)
+
+        def die(where):
+            point.write_text(where)
+            os.kill(os.getpid(), signal.SIGKILL)
         for number in [*range(1, requests + 1), "between"]:
             with self.subTest(number):
                 self.fresh()
                 self.commit()
-                reported = self.folder / "reported"
-                self.hub.before = lambda tried: tried == number and die()
+                reported, point = self.folder / "reported", self.folder / "point"
 
                 def child():
                     detect, reply = cleaner.detect, self.hub.reply
-                    at_target = lambda folder: os.path.exists(os.path.join(folder, ".cleaners-input/github.json"))
-                    cleaner.detect = lambda name, folder, paths: at_target(folder) and die() or detect(name, folder, paths)
+
+                    def dying(name, folder, paths):
+                        if number == "between" and os.path.exists(os.path.join(folder, ".cleaners-input/github.json")):
+                            die("detector")
+                        return detect(name, folder, paths)
+                    cleaner.detect = dying
 
                     def noted(method, path, body):
                         if path != "/graphql":
                             reported.touch()
+                        if len(self.hub.sent) == number:  # GitHub has the request, and the run waits for the answer
+                            die(f"request {number}")
                         return reply(method, path, body)
                     self.hub.reply = noted
                     tempfile.tempdir, os.environ["TMPDIR"] = None, str(temp)
@@ -1509,7 +1536,8 @@ class Inputs(Base):
                 process = multiprocessing.get_context("fork").Process(target=child)
                 process.start()
                 process.join(30)
-                self.assertEqual(process.exitcode, -signal.SIGKILL)
+                self.assertEqual((process.exitcode, point.read_text()),
+                                 (-signal.SIGKILL, "detector" if number == "between" else f"request {number}"))
                 self.assertEqual((self.ledger(), list(cleaner.RUNS.glob("*")), self.started()), ([], [], []))
                 self.assertFalse(reported.exists())
                 self.assertEqual(self.git("status", "--porcelain", "--ignored"), status)
@@ -1524,11 +1552,11 @@ class Inputs(Base):
         self.commit()
         return self.run_it()
 
-    def assertReserved(self, ran):
+    def assertReserved(self, ran, reason="something named .cleaners-input,"):
         code, out, outcomes = ran
         self.assertEqual((code, outcomes), (1, {"needs": "failed", "plain": "failed"}), out)
         self.assertEqual(out.count("FAILED, "), 2)
-        self.assertEqual(out.count("reserved"), 2)
+        self.assertEqual(out.count(reason), 2)
         self.assertEqual(self.started(), [])
         self.assertEqual({call[1] for call in self.hub.sent} - {"/graphql"}, set())
 
@@ -1584,8 +1612,7 @@ class Inputs(Base):
                 return real(repo, *args)
             with self.subTest(error), mock.patch.object(cleaner, "git", git):
                 ran = self.reserve("report", lambda: None)
-                self.assertReserved(ran)
-                self.assertEqual(ran[1].count(f"the reserved name could not be checked ({error.__name__})"), 2)
+                self.assertReserved(ran, f"the reserved name could not be checked ({error.__name__})")
 
     def test_g3_g5_names_that_only_look_alike(self):
         code, file = self.copied()
