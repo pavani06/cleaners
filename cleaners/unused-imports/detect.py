@@ -15,9 +15,15 @@ from posixpath import basename
 from unicodedata import normalize
 
 
-def mentions(name, text):
-    """How often name stands in text as a whole word, in the spelling Python gives to names (NFKC)."""
-    return len(re.findall(rf"\b{re.escape(name)}\b", normalize("NFKC", text)))
+def spellings(text):
+    """text as written, as Python spells names (NFKC), and so word by word, where a sign as in os™ adds no letters."""
+    by_word = re.sub(r"\w+", lambda word: normalize("NFKC", word[0]), text)
+    return text, normalize("NFKC", text), normalize("NFC", by_word)  # NFC: an accent joins the word before it
+
+
+def mentions(name, texts):
+    """How often name stands as a whole word in each of the spellings of a text."""
+    return [len(re.findall(rf"\b{re.escape(word)}\b", text)) for word, text in zip(spellings(name), texts)]
 
 
 paths = sorted({path for path in sys.stdin.read().splitlines() if path.endswith(".py")})
@@ -30,11 +36,12 @@ takers = defaultdict(set)  # (last part of a module, name) -> the files that imp
 for path in paths:
     try:
         with tokenize.open(path) as file:  # decodes as the file declares
-            texts[path] = file.read()
-        tree = ast.parse(texts[path])
+            text = file.read()
+        tree = ast.parse(text)
     except (SyntaxError, ValueError, LookupError, RecursionError, MemoryError):
         unreadable += 1
         continue
+    texts[path] = spellings(text)
     imports[path] = [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))]
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module:
@@ -46,18 +53,24 @@ if unreadable:
 for path in paths:
     if basename(path) in ("__init__.py", "conftest.py"):  # they import for others to use
         continue
-    text, module, unused = texts[path], basename(path).removesuffix(".py"), set()
+    text, module, unused = texts[path][0], basename(path).removesuffix(".py"), set()
+    parsed = normalize("NFKC", module)  # as the parser spells it in another file's import
     for node in imports[path]:
         own_lines = "\n".join(text.split("\n")[node.lineno - 1:node.end_lineno]).lower()
-        if "noqa" in own_lines or "unused-import" in own_lines or getattr(node, "module", "") == "__future__":
+        if "noqa" in own_lines or "unused-import" in own_lines:
             continue
-        statement = ast.get_source_segment(text, node)
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__" and not node.level:
+            continue
+        statement = spellings(ast.get_source_segment(text, node))
         for alias in node.names:
             name = alias.asname or alias.name.split(".")[0]
-            if name == "*" or alias.asname == alias.name or mentions(name, text) > mentions(name, statement):
+            if name == "*" or alias.asname == alias.name:
                 continue
-            taken = (takers[module, name] | takers[module, "*"]) - {path}
-            if not taken and not any(mentions(f"{module}.{name}", texts[other]) for other in paths if other != path):
+            if any(found > own for found, own in zip(mentions(name, texts[path]), mentions(name, statement))):
+                continue
+            taken = (takers[parsed, name] | takers[parsed, "*"]) - {path}
+            others = (texts[other] for other in paths if other != path)
+            if not taken and not any(any(mentions(f"{module}.{name}", other)) for other in others):
                 unused.add(name)
     for name in sorted(unused):
         print(f"{path}: {name} is imported and never used")
