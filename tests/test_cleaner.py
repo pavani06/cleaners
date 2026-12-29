@@ -747,7 +747,7 @@ class Inputs(Base):
 
     def collect(self, *sections):
         """A collection. Whatever becomes of it, each of its requests is a query: answer knows no document but the constants."""
-        collected = cleaner.collect(self.repo, [f"github.{section}" for section in sections or SECTIONS])
+        collected = cleaner.collect(self.repo, [f"github.{section}" for section in sections or SECTIONS], {})
         self.assertEqual({call[:2] for call in self.hub.sent} - {("POST", "/graphql")}, set())
         return collected
 
@@ -765,7 +765,8 @@ class Inputs(Base):
             out = io.StringIO()
             with mock.patch.multiple(cleaner, run_cases=lambda name: [], version=lambda: "unknown", detect=None), \
                     contextlib.redirect_stdout(out):
-                entry, _ = cleaner.run_one(f"needs-{section}", self.repo, lambda path: False, {"level": "shadow"}, "", collected)
+                entry, _ = cleaner.run_one(f"needs-{section}", self.repo, lambda path: False, {"level": "shadow"}, "",
+                                           {"snapshot": snapshot, "missing": missing})
             self.assertEqual(entry["outcome"], "failed")
             self.assertIn(f"github.{section} was not collected: {missing[section]}", out.getvalue())
 
@@ -849,6 +850,7 @@ class Inputs(Base):
                 self.assertIn("fails its own cases (refused)", out)
                 self.assertEqual(self.started(), [])
                 self.assertEqual([read.called for read in (listing, folder, commit)], [False] * 3)
+                self.assertEqual(self.hub.tries, 0)
 
     # The collection: values
 
@@ -1172,7 +1174,7 @@ class Inputs(Base):
         code, file = self.copied()
         self.look("issues", ["github.issues"], code)
         self.look("pulls", ["github.pulls"])
-        self.enable("issues", "pulls", level="report")
+        self.enable("pulls", "issues", level="report")
         for failure in FAILURES:
             with self.subTest(failure):
                 self.fresh().fail = {2: failure}
@@ -1313,8 +1315,8 @@ class Inputs(Base):
         mine = lambda name: name == "look"
         card = lambda path: path.parent.name == "look" and path.name == "cleaner.toml"
         on_target = lambda *words: lambda repo, *args: repo == self.repo and args[:len(words)] == words
-        both = [(pathlib.Path, "read_text", card, number) for number in (1, 2, 3)]
-        both += [(cleaner, "load_card", mine, number) for number in (1, 2, 3)]
+        both = [(pathlib.Path, "read_text", card, number) for number in (1, 2)]
+        both += [(cleaner, "load_card", mine, number) for number in (1, 2)]
         both += [(cleaner, name) for name in ("run_cases", "load_cases", "has_reserved", "hand_over")]
         # The first two are of the planted cases, the third is of the target.
         both += [(owner, name, lambda *args: True, number) for number in (1, 2, 3)
@@ -1365,19 +1367,24 @@ class Inputs(Base):
         with mock.patch.dict(sys.modules, inputs=None):
             code, out, outcomes = self.run_it()
         self.assertEqual((code, outcomes), (1, {"needs": "failed", "plain": "noop"}))
-        self.assertIn("github.pulls was not collected", out)
+        self.assertRegex(out, r"needs: FAILED, \S")
         self.assertEqual((self.hub.tries, self.started()), (0, ["plain"]))
+        self.look("other", ["github.pulls"])
+        self.enable("needs", "other", "plain")
         for error in (OSError, RuntimeError):
-            failed = f"github.pulls was not collected: the collection failed ({error.__name__})"
-            for *place, reason in ((cleaner, "collect", failed), (inputs, "collect", failed), (cleaner, "repo_name", failed),
-                                   (cleaner, "refusal", "this run collects no inputs")):
-                with self.subTest(error=error, place=place[1]):
+            fixed = f"the inputs could not be collected or written ({error.__name__})"
+            # The token is not read before cleaner.collect is called, and from there on no error's text is shown.
+            for owner, name, text, reason in ((cleaner, "hand_over", "some words", "some words"), (cleaner, "collect", TOKEN, fixed),
+                                              (inputs, "collect", TOKEN, fixed), (cleaner, "repo_name", TOKEN, fixed)):
+                with self.subTest(error=error, place=(owner.__name__, name)):
                     self.fresh()
-                    with self.failing(error, *place):
+                    with self.failing(lambda: error(text), owner, name):
                         code, out, outcomes = self.run_it()
-                    self.assertEqual((code, outcomes), (1, {"needs": "failed", "plain": "noop"}))
-                    self.assertIn(f"needs: FAILED, {reason}", out)
-                    self.assertEqual((self.hub.tries, self.started()), (0, ["plain"]))
+                    self.assertEqual((code, outcomes), (1, {"needs": "failed", "other": "noop", "plain": "noop"}))
+                    self.assertIn(f"needs: FAILED, {reason}\n", out)
+                    kept = [file.read_text() for file in cleaner.RUNS.iterdir()]
+                    self.assertNotIn(TOKEN, "".join([out, *kept]))
+                    self.assertEqual((self.hub.documents().count(inputs.START), self.started()), (1, ["other", "plain"]))
 
     def test_t1_t2_the_token(self):
         self.look("needs", ["github.pulls"])
@@ -1478,21 +1485,158 @@ class Inputs(Base):
         (cleaner.CLEANERS / "folder/cleaner.toml").mkdir(parents=True)
         self.look("broken")
         (cleaner.CLEANERS / "broken/cleaner.toml").write_text("= no TOML")
-        self.look("deep", card=f"x = {'[' * 1500}{']' * 1500}\n{CARD}")  # the parser gives up on it, with no error of TOML
-        self.enable("absent", "folder", "broken", "deep", "look")
+        self.enable("absent", "folder", "broken", "look")
         code, out, outcomes = self.run_it()
-        self.assertEqual((code, outcomes), (1, dict.fromkeys(("absent", "folder", "broken", "deep"), "failed") | {"look": "noop"}))
-        self.assertEqual(len(re.findall(r": FAILED, \S", out)), 4)
+        self.assertEqual((code, outcomes), (1, dict.fromkeys(("absent", "folder", "broken"), "failed") | {"look": "noop"}))
+        self.assertEqual(len(re.findall(r": FAILED, \S", out)), 3)
         self.look("plain")
         self.enable("plain", "look")
-        for error in (OSError, RuntimeError):  # a card that names no input, at the second and the third of its reads
-            for number in (2, 3):
-                with self.subTest(error=error, number=number):
+        card = lambda path, **_: path.parent.name == "plain"
+        for number in (1, 2):
+            for level in ("shadow", "report"):
+                with self.subTest(number=number, level=level):
                     self.fresh()
-                    with self.failing(error, pathlib.Path, "read_text", lambda path, **_: path.parent.name == "plain", number):
+                    self.enable("plain", "look", level=level)
+                    with self.failing(lambda: OSError("disk unavailable"), pathlib.Path, "read_text", card, number):
                         code, out, outcomes = self.run_it()
                     self.assertEqual((code, outcomes), (1, {"plain": "failed", "look": "noop"}))
-                    self.assertIn(f"plain: FAILED, {error.__name__}", out)
+                    self.assertIn("plain: FAILED, disk unavailable", out)
+                    self.assertEqual((self.started(), {call[1] for call in self.hub.sent}), (["look"], {"/graphql"}))
+                    self.fresh()
+                    with self.failing(OSError, pathlib.Path, "read_text", card, number):
+                        self.assertEqual(self.run_it()[::2], (0, {"plain": "noop", "look": "noop"}))
+                    self.assertEqual(self.started(), ["look"])
+                    self.fresh()
+                    with self.failing(RuntimeError, pathlib.Path, "read_text", card, number), self.assertRaises(RuntimeError):
+                        self.run_it()
+                    self.assertEqual((self.ledger(), self.hub.tries), ([], 0))
+                    self.fresh()
+
+    def test_r9_a_card_the_parser_gives_up_on_ends_the_command_as_before(self):
+        self.look("first", ["github.pulls"])
+        self.look("deep", card=f"x = {'[' * 1500}{']' * 1500}\n{CARD}")
+        self.look("last", code="print('found it')")
+        for level in ("shadow", "report"):
+            with self.subTest(level):
+                self.fresh()
+                self.enable("first", "deep", "last", level=level)
+                with self.assertRaises(RecursionError):
+                    self.run_it()
+                self.assertEqual(([entry["cleaner"] for entry in self.ledger()], self.started()), (["first"], ["first"]))
+                self.assertEqual({call[1] for call in self.hub.sent}, {"/graphql"})
+
+    def test_n4_an_error_that_says_a_file_is_not_there(self):
+        """At the look for a tracked file such an error is the answer that the file is gone, as before."""
+        code = "print('found it') if os.path.exists('gone.txt') else None"
+        self.add({"gone.txt": "x"})
+        for name, needs in (("needs", ["github.pulls"]), ("plain", None)):
+            self.look(name, needs, "import os\n" + code)
+            self.fresh()
+            self.enable(name)
+            self.assertEqual(self.run_it()[::2], (0, {name: "reported"}))
+            gone = lambda path: path == self.repo / "gone.txt"
+            for error, end in ((FileNotFoundError, (0, {name: "noop"})), (NotADirectoryError, (0, {name: "noop"})),
+                               (lambda: PermissionError("closed"), (1, {name: "failed"}))):
+                with self.subTest(name, error=error):
+                    self.fresh()
+                    with self.failing(error, pathlib.Path, "lstat", gone):
+                        self.assertEqual(self.run_it()[::2], end)
+            self.fresh()
+            card = lambda path, **_: path.name == "cleaner.toml"
+            for number in (1, 2):
+                with self.subTest(name, card=number), self.failing(FileNotFoundError, pathlib.Path, "read_text", card, number):
+                    code_, out, outcomes = self.run_it()
+                    self.assertEqual((code_, outcomes), (1, {name: "failed"}))
+                    self.assertIn("cleaner.toml does not exist", out)
+                self.fresh()
+            (self.repo / "gone.txt").unlink()  # near miss: it is really gone
+            self.assertEqual(self.run_it()[::2], (0, {name: "noop"}))
+            (self.repo / "gone.txt").write_text("x")
+
+    def test_l5_at_most_four_turns_ask(self):
+        """One error at any call that inputs.collect makes, from the first turn on, in five turns whose requests take 299 s."""
+        names = ("first", "second", "third", "fourth", "fifth")
+        for name, need in zip(names, ("pulls", "pulls", "issues", "milestones", "branches")):
+            self.look(name, [f"github.{need}"])
+        self.enable(*names)
+        turns, starts, calls, turn = {}, {}, [], [""]
+        real = cleaner.run_one
+
+        def named(name, *rest):
+            turn[0] = name
+            return real(name, *rest)
+
+        def ask(number):
+            starts.setdefault(turn[0], self.clock.now)
+            turns.setdefault(turn[0], []).append(self.clock.now - starts[turn[0]])
+            self.clock.sleep(299)
+
+        def go(fail_at):
+            turns.clear(), starts.clear(), calls.clear()
+            self.fresh().before = ask
+            self.hub.pulls = self.hub.issues = self.hub.milestones = self.hub.branches = []
+
+            def reach(frame, event, function):
+                if event == "c_call" and frame.f_code is inputs.collect.__code__ or event == "call" and frame.f_back \
+                        and frame.f_back.f_code is inputs.collect.__code__:
+                    calls.append(function.__name__ if event == "c_call" else frame.f_code.co_name)
+                    if len(calls) - 1 == fail_at:
+                        raise RuntimeError("injected")
+            sys.setprofile(reach)
+            try:
+                return self.run_it()
+            finally:
+                sys.setprofile(None)
+        with mock.patch.object(cleaner, "run_one", named):
+            go(None)
+            whole = list(calls)
+            self.assertEqual((whole.count("attempt"), len(turns)), (5, 4))
+            for number, call in enumerate(whole):
+                with self.subTest(call, number=number):
+                    self.assertEqual(go(number)[0], 1)
+                    self.assertEqual(calls[number], call)
+                    self.assertLessEqual(len(turns), 4)
+                    self.assertTrue(all(start <= 300 for turn_ in turns.values() for start in turn_))
+                    self.assertEqual(len(self.hub.documents()), len(set(self.hub.documents())))
+
+    def test_r7_r8_l5_one_memory_for_the_run(self):
+        """What a turn asked for, good or failed, is not asked for again, and no clock runs while a detector works."""
+        for name, needs in (("a", ["github.pulls"]), ("b", ["github.pulls", "github.issues"]), ("c", ["github.issues"]),
+                            ("d", ["github.pulls"])):
+            self.look(name, needs)
+        self.look("plain")
+        self.enable("a", "b", "plain", "c", "d")
+        self.assertEqual(self.run_it()[2], dict.fromkeys(("a", "b", "plain", "c", "d"), "noop"))
+        clean = [(call[2]) for call in self.hub.sent]
+        self.assertEqual(len(clean), len(set(clean)))
+        self.fresh().fail = {2: ("status", 500)}  # pulls, in the turn of a
+        code, _, outcomes = self.run_it()
+        self.assertEqual((code, outcomes), (1, {"a": "failed", "b": "failed", "plain": "noop", "c": "noop", "d": "failed"}))
+        self.assertEqual([self.hub.documents().count(d) for d in (inputs.START, inputs.PULLS)], [1, 1])
+        self.fresh().fail = {1: ("status", 500)}  # START
+        self.assertEqual(self.run_it()[2], {"a": "failed", "b": "failed", "plain": "noop", "c": "failed", "d": "failed"})
+        self.assertEqual(self.hub.tries, 1)
+        self.fresh()
+        real = cleaner.detect
+
+        def slow(name, folder, paths):
+            self.clock.now += 299
+            return real(name, folder, paths)
+        with mock.patch.object(cleaner, "detect", slow):
+            self.assertEqual(self.run_it()[2], dict.fromkeys(("a", "b", "plain", "c", "d"), "noop"))
+        self.fresh()
+        self.hub.before = lambda number: number == 2 and self.clock.sleep(301)
+        self.assertEqual(self.run_it()[2], {"a": "failed", "b": "failed", "plain": "noop", "c": "noop", "d": "failed"})
+
+    def test_a9_a_planted_refusal_keeps_its_reason_in_a_run(self):
+        Base.make(self, "plain", "import sys; sys.exit('no idea')")
+        self.enable("plain")
+        code, out, outcomes = self.run_it()
+        self.assertEqual((code, outcomes), (1, {"plain": "failed"}))
+        self.assertIn("plain: FAILED, the detector could not check: no idea\n", out)
+        Base.make(self, "wrong", "print('other')")
+        self.enable("wrong")
+        self.assertIn("wrong: FAILED, it fails its own cases (a, b)", self.run_it()[1])
 
     def test_r6_w5_the_file_reaches_a_real_detector_at_both_levels(self):
         code, file = self.copied()
@@ -1531,7 +1675,7 @@ class Inputs(Base):
         rules = (self.repo / ".cleaners.toml").read_text()
         rule = tomllib.loads(rules)["cleaners"]["look"]
         with contextlib.redirect_stdout(io.StringIO()):
-            entry, url = cleaner.run_one("look", self.repo, lambda path: False, rule, rules, self.collect("pulls"), transport)
+            entry, url = cleaner.run_one("look", self.repo, lambda path: False, rule, rules, {}, transport)
         self.assertEqual((entry["outcome"], url, transport.transmission, through), ("noop", None, "not_sent", []))
         self.assertGreater(self.hub.tries, 1)
         self.assertEqual(self.started(), ["look"])
@@ -1584,7 +1728,7 @@ class Inputs(Base):
                         code, out, outcomes = self.run_it()
                     self.assertEqual(hits, [where])
                     self.assertEqual((code, outcomes), (1, {"first": "failed", "second": "noop"}))
-                    self.assertIn(f"the collected inputs could not be written ({error.__name__})", out)
+                    self.assertIn(f"the inputs could not be collected or written ({error.__name__})", out)
                     self.assertNotIn(WORDS, out)
                     self.assertEqual(self.started(), ["second"])
 
@@ -1620,11 +1764,24 @@ class Inputs(Base):
                     self.assertIn(f"needs: FAILED, {str(error) or type(error).__name__}", out)
                     self.assertEqual([note.read_text() for note in cleaner.RUNS.glob("*.txt")], ["found it\n"])
                     self.assertEqual({call[:2] for call in self.hub.sent}, {("POST", "/graphql")})
-        self.enable("plain", level="report")  # near miss: without inputs it sends, as before them
-        self.fresh().head = self.git("rev-parse", "HEAD").strip()
-        with self.stuck(OSError("it is still there")):
-            self.assertEqual(self.run_it()[::2], (1, {"plain": "failed"}))
-        self.assertEqual([call[0] for call in self.hub.sent], ["GET", "GET", "POST"])
+        # Near miss: without inputs it ends as before them, by the kind of the error and by what was found.
+        self.look("clean")
+        for name, lines in (("plain", ["found it\n"]), ("clean", [])):
+            for level in ("shadow", "report"):
+                self.enable(name, level=level)
+                for error in (OSError("it is still there"), OSError(), RuntimeError("it is still there"), RuntimeError()):
+                    with self.subTest(name, level=level, error=error), self.stuck(error):
+                        self.fresh().head = self.git("rev-parse", "HEAD").strip()
+                        if isinstance(error, RuntimeError):
+                            with self.assertRaises(RuntimeError):
+                                self.run_it()
+                            self.assertEqual((self.ledger(), cleaner.RUNS.exists(), self.hub.tries), ([], False, 0))
+                            continue
+                        end = "failed" if str(error) else "reported" if lines else "noop"
+                        self.assertEqual(self.run_it()[::2], (int(end == "failed"), {name: end}))
+                        self.assertEqual([note.read_text() for note in cleaner.RUNS.glob("*.txt")], lines)
+                        self.assertEqual([call[0] for call in self.hub.sent],
+                                         ["GET", "GET", "POST"] if lines and level == "report" else [])
 
     def test_f3_a_killed_run_leaves_no_word(self):
         self.look("look", ["github.pulls"], "print('found it')")
@@ -1669,6 +1826,34 @@ class Inputs(Base):
                 self.assertEqual((self.ledger(), list(cleaner.RUNS.glob("*")), self.started()), ([], [], []))
                 self.assertFalse(reported.exists())
                 self.assertEqual(self.git("status", "--porcelain", "--ignored"), status)
+
+    def test_f3_killed_in_the_second_turn(self):
+        self.look("first", ["github.pulls"], "print('found it')")
+        self.look("second", ["github.issues"], "print('found it')")
+        self.enable("first", "second", level="report")
+        temp = self.folder / "temp"
+        temp.mkdir()
+        point = self.folder / "point"
+
+        def child():
+            reply = self.hub.reply
+
+            def noted(method, path, body):
+                with point.open("a") as file:
+                    file.write(path + "\n")
+                if path == "/graphql" and json.loads(body)["query"] == inputs.ISSUES:
+                    os.kill(os.getpid(), signal.SIGKILL)
+                return reply(method, path, body)
+            self.hub.reply = noted
+            tempfile.tempdir, os.environ["TMPDIR"] = None, str(temp)
+            self.call("run", self.repo)
+        process = multiprocessing.get_context("fork").Process(target=child)
+        process.start()
+        process.join(30)
+        self.assertEqual(process.exitcode, -signal.SIGKILL)
+        self.assertEqual([(e["cleaner"], e["outcome"]) for e in self.ledger()], [("first", "reported")])
+        self.assertEqual(self.started(), ["first"])
+        self.assertEqual(point.read_text().split().count("/repos/Team/project/issues"), 1)
 
     # The reserved name
 
@@ -1746,7 +1931,7 @@ class Inputs(Base):
                         self.assertEqual((code, outcomes), (1, {name: "failed", other: "noop"}))
                         self.assertIn(f"{name}: FAILED, the reserved name could not be checked ({error.__name__})", out)
                         self.assertEqual(self.started(), [other])
-                        self.assertEqual({call[:2] for call in self.hub.sent}, {("POST", "/graphql")})
+                        self.assertEqual({call[:2] for call in self.hub.sent}, set() if name == "needs" else {("POST", "/graphql")})
 
     def test_g3_g5_names_that_only_look_alike(self):
         code, file = self.copied()

@@ -1,7 +1,8 @@
 """Read from GitHub what the cards of the cleaners name in `inputs`, and never write there.
 
 collect returns (snapshot, missing). snapshot is one object in the format cleaners.github/1, with each section that was read
-to its end. missing says, in fixed words and never in GitHub's, why each other section is not there.
+to its end. missing says, in fixed words and never in GitHub's, why a section is not there. A run keeps both from one cleaner
+to the next, so that no section is asked for twice, whatever became of it.
 """
 import http.client
 import json
@@ -9,9 +10,10 @@ import re
 import time
 
 REQUESTS = 100  # for one section
-SECONDS = 300  # for the whole collection
+SECONDS = 300  # for what one cleaner's turn collects
 SILENCE = 30  # seconds GitHub may stay silent
 WAIT = 10  # seconds before the one second look at a merge state GitHub was still computing
+CUT = "its collection was cut short"
 LIMIT = "the limit of requests or of time"
 ODD = "GitHub's answer does not have the expected shape"
 
@@ -129,8 +131,11 @@ def _pages(page, following):
         page = following(_text(page["pageInfo"]["endCursor"]))
 
 
-def collect(repo, sections, token):
-    """repo is named as in the ledger. An ordinary error ends in missing, for its own section only."""
+def collect(repo, sections, token, kept):
+    """repo is named as in the ledger. kept is {} at first and the same object at each call of one run.
+
+    An ordinary error of a request ends in missing, for its own section only, or for every one at the first request.
+    """
     slug = re.fullmatch(r"github\.com/([A-Za-z0-9][A-Za-z0-9_-]{0,38})/((?!\.{1,2}$)[A-Za-z0-9._-]{1,100})", repo)
     if not slug:
         return {}, dict.fromkeys(sections, "the repo's origin is not a github.com repository")
@@ -180,7 +185,7 @@ def collect(repo, sections, token):
         def blocker(entry):
             name = _text(entry["repository"]["nameWithOwner"])
             # GitHub's letter case can differ from the origin's, and a detector compares the two.
-            return {"repo": repo if name == official else f"github.com/{name}", "number": _is(entry["number"], int),
+            return {"repo": repo if name == kept["official"] else f"github.com/{name}", "number": _is(entry["number"], int),
                     "state": _one_of(entry["state"], "OPEN", "CLOSED")}
         return [{"number": _is(entry["number"], int), "created_at": _time(entry["createdAt"]),
                  "updated_at": _time(entry["updatedAt"]),
@@ -202,7 +207,7 @@ def collect(repo, sections, token):
             """Whether the pull request came from this repository's branch, not from another's of the same name."""
             if not _is(pull["isCrossRepository"], bool):
                 return True
-            if pull["headRepository"] is None or _text(pull["headRepository"]["nameWithOwner"]) != official:
+            if pull["headRepository"] is None or _text(pull["headRepository"]["nameWithOwner"]) != kept["official"]:
                 return False
             raise Incomplete("a branch has a pull request into another repository, which the format cannot say")
 
@@ -218,7 +223,7 @@ def collect(repo, sections, token):
                                "head_sha": _text(pull["headRefOid"]), "base_ref": _text(pull["baseRefName"]),
                                "merged_at": _time(pull["mergedAt"]) if pull["state"] == "MERGED" else None}
                               for pull in inner("Ref", "associatedPullRequests", entry) if from_here(pull)]}
-        return [row(entry) for entry in section(BRANCHES, base=default)]
+        return [row(entry) for entry in section(BRANCHES, base=kept["snapshot"]["default_branch"])]
 
     def start():
         found = ask(START, **target)["repository"]
@@ -235,18 +240,29 @@ def collect(repo, sections, token):
         except Exception as error:  # its text may be GitHub's
             return None, f"no usable answer from GitHub ({type(error).__name__})"
 
-    collected_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    begun, reason = attempt(start)
-    if reason:
-        return {}, dict.fromkeys(sections, reason)
-    official, default = begun
-    snapshot = {"schema": "cleaners.github/1", "repo": repo, "collected_at": collected_at, "default_branch": default}
-    missing = {}
-    for name, step in (("pulls", pulls), ("issues", issues), ("milestones", milestones), ("branches", branches)):
-        if name in sections:
-            value, reason = attempt(step)
-            if reason:
-                missing[name] = reason
-            else:
-                snapshot[name] = value
+    steps = {"pulls": pulls, "issues": issues, "milestones": milestones, "branches": branches}
+    done = [*kept.get("snapshot", ()), *kept.get("missing", ())]
+    # Made before START: from its answer to the first section's mark stands no call, so each turn that asks settles a section.
+    wanted = [(name, step) for name, step in steps.items() if name in sections and name not in done]
+    if "snapshot" not in kept:
+        collected_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        # What is asked for is marked first, so that no error can make a later cleaner ask again.
+        kept["missing"], kept["snapshot"] = dict.fromkeys(steps, CUT), {}
+        begun, reason = attempt(start)
+        if reason:
+            kept["missing"], wanted = dict.fromkeys(steps, reason), []
+        else:
+            kept["official"], default = begun
+            kept["missing"] = {}
+            kept["snapshot"] = {"schema": "cleaners.github/1", "repo": repo, "collected_at": collected_at,
+                                "default_branch": default}
+    snapshot, missing = kept["snapshot"], kept["missing"]
+    for name, step in wanted:
+        missing[name] = CUT
+        value, reason = attempt(step)
+        if reason:
+            missing[name] = reason
+        else:
+            snapshot[name] = value
+            del missing[name]
     return snapshot, missing
