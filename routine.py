@@ -303,6 +303,17 @@ def _name(handle):
     return f"/proc/{os.getpid()}/fd/{handle}"
 
 
+def _same(path, folder):
+    """Whether the very folder that was enrolled is at this path, by its identity. Raises when nobody can tell."""
+    if _gone(path):
+        return False
+    there = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        return _identity(there) == folder
+    finally:
+        os.close(there)
+
+
 def _bind(path, folder=None):
     """Open the target at this path, which must be the folder's own name, and the given folder when there is one."""
     try:
@@ -1089,19 +1100,22 @@ def _copy_git(copy, lock, *args, limit=None, env=None):
     return os.fsdecode(printed)
 
 
-def _refresh(copy, target, token, lock):
+def _refresh(copy, target, token, lock, folder=None):
     """Bring the engine's copy to the tip of the default branch of target, an owner/repo. Returns why it must not, or None.
 
-    refs/cleaners/tip is where the last whole refresh left the copy, and refs/cleaners/next what the last fetch got. Any
-    error means that the copy may be behind.
+    refs/cleaners/tip is where the last whole refresh left the copy, and refs/cleaners/next what the last fetch got. folder is
+    the identity of an enrolled copy. Nothing changes before all of them say that it is the engine's. Any error means that
+    the copy may be behind.
     """
-    for left in list(Path(copy, ".git").rglob("*.lock")):  # by a killed git; the pair's lock says that none is running
-        left.unlink()
+    if folder and not _same(copy, folder):
+        return MOVED
     refs = dict(line.split() for line in _copy_git(
         copy, lock, "for-each-ref", "--format=%(refname) %(objectname)", "refs/cleaners/").splitlines())
     tip = refs.get("refs/cleaners/tip")
     if not tip or _copy_git(copy, lock, "rev-parse", "HEAD").strip() not in (tip, refs.get("refs/cleaners/next")):
         return NOT_OURS
+    for left in list(Path(copy, ".git").rglob("*.lock")):  # by a killed git; the pair's lock says that none is running
+        left.unlink()
     _fetch(copy, target, token, lock)
 
 
@@ -1176,7 +1190,7 @@ def clock_run(home, id, clock, destination=None):
             stop = "blocked", NOT_APPROVED
         else:
             try:
-                refusal = _refresh(pair["repo"], clocked["target"], token, lock)
+                refusal = _refresh(pair["repo"], clocked["target"], token, lock, pair["folder"])
                 stop = refusal and ("blocked", refusal)
             except Exception:
                 stop = "failed", STALE
@@ -1284,6 +1298,7 @@ def clock_add(home, units, target, name, schedule, pin, clock):
     os.makedirs(place, exist_ok=True)
     with _alone(place / "lock") as lock:
         os.makedirs(states, exist_ok=True)
+        folder = None  # the identity of the copy, when this pair is enrolled
         for other in sorted(os.listdir(states)):
             for pair in _clock_pairs(states / other):
                 if pair["retired"] or (pair["cleaner"], pair["target"].lower()) != (name, target.lower()):
@@ -1292,18 +1307,19 @@ def clock_add(home, units, target, name, schedule, pin, clock):
                     raise Refused("another revision has this pair; give `clock remove` there first")
                 if pair["schedule"] != schedule:
                     raise Refused("this pair has another schedule; give `clock remove` first")
+                folder = pair["folder"]
         cleaner.CAGED = True
         if any(found != expected for _, expected, found in cleaner.run_cases(name)):
             raise Refused(f"the planted cases of {name} do not pass in a cage on this machine")
         token = _token(home)
         try:
-            if _gone(copy):
+            if not folder and _gone(copy):
                 _clear(part)
                 _copy_git(place, lock, "init", "--quiet", "part")
                 _copy_git(part, lock, "remote", "add", "origin", f"https://github.com/{target}.git")
                 _fetch(part, target, token, lock)
                 os.rename(part, copy)
-            elif refusal := _refresh(copy, target, token, lock):
+            elif refusal := _refresh(copy, target, token, lock, folder):
                 raise Refused(refusal)
         except (cleaner.Refused, subprocess.TimeoutExpired):
             raise Refused(STALE) from None
@@ -1319,9 +1335,9 @@ def clock_add(home, units, target, name, schedule, pin, clock):
         except Refused as error:  # it names the folders, and nothing that the clock prints has a path
             raise Refused(f"{error}".replace(str(copy), target).replace(str(home), "<home>")) from None
         os.makedirs(units, exist_ok=True)
-        with _opened(units, os.O_RDONLY | os.O_DIRECTORY) as folder:
+        with _opened(units, os.O_RDONLY | os.O_DIRECTORY) as opened:
             for kind, text in _units(home, revision, id, schedule).items():
-                _save(folder, f"cleaners-{id}.{kind}", text, str)
+                _save(opened, f"cleaners-{id}.{kind}", text, str)
         return id
 
 
@@ -1336,7 +1352,7 @@ def clock_remove(home, units, id, clock):
     """Retire this id, then remove its units and its copy of the target. Refused as retire is, and while a run goes on.
 
     Given again, also for a retired id, it finishes a removal that was cut. The history stays, and so does a copy that
-    another active id has.
+    another active id has, or another folder in the place of this id's.
     """
     import cleaner
     state = Path(home, "state", cleaner.ROOT.name)
@@ -1357,7 +1373,7 @@ def clock_remove(home, units, id, clock):
             return
         part = copy.with_name("part")
         _clear(part)
-        if not _gone(copy):
+        if _same(copy, found[id]["folder"]):
             os.rename(copy, part)
             _clear(part)
 

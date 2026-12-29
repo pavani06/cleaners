@@ -1390,10 +1390,10 @@ class Minutes(Rows):
             host, _ = self.installed()
             old = (host.remote / rules).read_text(encoding="utf-8")
             host.push({rules: old + "# more\n"})
-            approved, add = host.git(host.remote, "rev-parse", "HEAD"), host.add()
-            before = self.approves(host, host.hash())
+            approved, pin, add = host.git(host.remote, "rev-parse", "HEAD"), host.hash(), host.add()
             host.push({rules: old})
-            before["remote"], before["requests"] = host.look()["remote"], [*before["requests"], host.fetch("<old>")]
+            before = self.approves(host, pin)
+            before["requests"].append(host.fetch("<old>"))
             back = host.git(host.remote, "rev-parse", "HEAD")
             host.git(host.remote, "reset", "-q", "--hard", approved)
 
@@ -1406,17 +1406,17 @@ class Minutes(Rows):
     def test_e2_the_pair_is_removed_before_the_run_has_the_lock(self):
         for again in (False, True):
             with self.subTest(added_again=again):
+                def changes(host, id):
+                    return [host.remove(id, time="18:40"), *([host.add(time="18:41")] if again else [])]
+                alone, id = self.installed()  # another home, where nothing runs meanwhile
+                *_, end = map(alone.left, changes(alone, id))
                 host, id = self.installed()
-                changes = [host.remove(id, time="18:40"), *([host.add(time="18:41")] if again else [])]
-                alone, _ = self.installed()  # another home, where nothing runs meanwhile
-                end = [alone.left(change) for change in (
-                    alone.remove(alone.id, time="18:40"), *([alone.add(time="18:41")] if again else []))][-1]
                 act = host.run()
                 if not again:  # neither command starts a git
                     host.stand_in(f"touch {host.book}/called")
-                look = host.left(self.meanwhile(host, act, *changes))
-                self.assertFalse((host.book / "called").exists(), "a git command")
-                self.same(look, end | {"exit": ["returned", 1], "out": [], "err": ["<id> is retired"]})
+                ended = sweeping.apart(lambda: host.apart(self.meanwhile(host, act, *changes(host, id))), host.out)
+                self.assertFalse((host.book / "called").exists(), "a git command")  # before the look, which has its own
+                self.same(host.look(ended), end | {"exit": ["returned", 1], "out": [], "err": ["<id> is retired"]})
 
     def test_m6_the_program_is_not_at_its_revision(self):
         def another(host):
@@ -2759,8 +2759,8 @@ class Failures(Rows):
                 copies = [note["copy"]]
                 if how == KILL:
                     ends, copies = [cut], copies + [after["copy"]]  # a git that was running went on
-                elif sweeping.free(call, note, how):
-                    ends, copies = [whole], [whole["copy"]]
+                elif sweeping.free(call, note, how) or how is FileNotFoundError and call[:2] == ("routine._absent", "stat"):
+                    ends, copies = [whole], [whole["copy"]]  # the second look at the copy finds it
                 elif "_refresh" in (*within, call[1]):  # W2
                     refreshing += 1
                     ends = [host.early(before, "failed", routine.STALE, fetch="no fetch")]
@@ -3068,7 +3068,8 @@ class Commanding(Failing):
                 "token": routine._token(self.host.home)}
 
     def reset(self):
-        """A folder that is still there stays, because an enrollment knows it by its birth time."""
+        """A folder that is still there stays, because an enrollment knows it by its birth time. A copy that a trial removed is
+        made anew, and the state gets its new identity."""
         def mirror(source, folder):
             folder.mkdir(exist_ok=True)
             for old in [old for old in folder.iterdir() if not (source / old.name).is_dir()]:
@@ -3089,6 +3090,11 @@ class Commanding(Failing):
         for file, data in self.book.items():
             file.unlink(missing_ok=True) if data is None else file.write_bytes(data)
         (self.host.home / "token.new").unlink(missing_ok=True)
+        if self.host.copy.exists():
+            with contextlib.closing(sqlite3.connect(self.host.state / "routine.db")) as db, db, \
+                    routine._opened(self.host.copy, os.O_RDONLY) as copy:
+                db.execute("UPDATE pairs SET folder = ? WHERE repo = ? AND retired IS NULL",
+                           (routine._identity(copy), str(self.host.copy)))
 
     def act(self):
         self.quiet()
