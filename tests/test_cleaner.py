@@ -1588,20 +1588,43 @@ class Inputs(Base):
                     self.assertNotIn(WORDS, out)
                     self.assertEqual(self.started(), ["second"])
 
+    def stuck(self, error):
+        """The temporary folder of the target's copy is removed, and then says it was not."""
+        class Stuck(tempfile.TemporaryDirectory):
+            def __exit__(self, *args):
+                mine = os.path.exists(os.path.join(self.name, ".cleaners.toml"))
+                super().__exit__(*args)
+                if mine:
+                    raise error
+        return mock.patch.object(tempfile, "TemporaryDirectory", Stuck)
+
     def test_f2_the_temporary_folder_cannot_be_removed(self):
         self.look("look", ["github.pulls"])
         self.enable("look")
-
-        class Stuck(tempfile.TemporaryDirectory):
-            def __exit__(self, *args):
-                mine = os.path.exists(os.path.join(self.name, ".cleaners-input"))
-                super().__exit__(*args)
-                if mine:
-                    raise OSError("it is still there")
-        with mock.patch.object(tempfile, "TemporaryDirectory", Stuck):
+        with self.stuck(OSError("it is still there")):
             code, out, outcomes = self.run_it()
         self.assertEqual((code, outcomes, self.started()), (1, {"look": "failed"}, ["look"]))
         self.assertIn("it is still there", out)
+
+    def test_f2_a_check_that_failed_after_its_findings_sends_nothing(self):
+        self.look("needs", ["github.pulls"], "print('found it')")
+        self.look("plain", None, "print('found it')")
+        for level in ("shadow", "report"):
+            self.enable("needs", level=level)
+            for error in (OSError("it is still there"), RuntimeError("it is still there"), OSError(), RuntimeError(),
+                          cleaner.Refused()):
+                with self.subTest(level=level, error=error), self.stuck(error):
+                    self.fresh().head = self.git("rev-parse", "HEAD").strip()
+                    code, out, outcomes = self.run_it()
+                    self.assertEqual((code, outcomes, self.started()), (1, {"needs": "failed"}, ["needs"]))
+                    self.assertIn(f"needs: FAILED, {str(error) or type(error).__name__}", out)
+                    self.assertEqual([note.read_text() for note in cleaner.RUNS.glob("*.txt")], ["found it\n"])
+                    self.assertEqual({call[:2] for call in self.hub.sent}, {("POST", "/graphql")})
+        self.enable("plain", level="report")  # near miss: without inputs it sends, as before them
+        self.fresh().head = self.git("rev-parse", "HEAD").strip()
+        with self.stuck(OSError("it is still there")):
+            self.assertEqual(self.run_it()[::2], (1, {"plain": "failed"}))
+        self.assertEqual([call[0] for call in self.hub.sent], ["GET", "GET", "POST"])
 
     def test_f3_a_killed_run_leaves_no_word(self):
         self.look("look", ["github.pulls"], "print('found it')")

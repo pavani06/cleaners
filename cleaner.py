@@ -505,8 +505,8 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
     The last four are for a scheduled run. transport stands in for github. path is the target's own path when repo is only
     the routine's name for its open folder. begun gets the entry once its metadata is valid and before anything is written
     or sent; when it raises, so does this, and nothing was. runs is the routine's name for the open folder of the notes and
-    the ledger. There a note whose name is taken raises Occupied, and nothing was written or sent. A scheduled check that
-    failed sends and reuses nothing, also when it has findings.
+    the ledger. There a note whose name is taken raises Occupied, and nothing was written or sent. A check that failed, when
+    it is a scheduled one or its cleaner's card names inputs, sends and reuses nothing, also when it has findings.
     """
     scheduled, runs = runs is not None, runs or RUNS
     level = rule["level"]
@@ -562,7 +562,9 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
         print(f"{name}: {'would report' if level == 'shadow' else 'found'} {len(found)}, noted in {notes}")
         for item in found:
             print("  " + item.encode("utf-8", "replace").decode("utf-8"))
-        if level == "report" and not (scheduled and problem):
+        if needs and problem:
+            print(f"{name}: FAILED, {problem}")
+        elif level == "report" and not (scheduled and problem):
             try:
                 url, is_new = open_issue(name, target, found, revision, rule, *([transport] if transport else []))
                 print(f"{name}: {'opened' if is_new else 'already reported in'} {url}")
