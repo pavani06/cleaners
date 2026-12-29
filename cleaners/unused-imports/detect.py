@@ -48,7 +48,7 @@ for path in paths:
         continue
     text, module, unused = texts[path], basename(path).removesuffix(".py"), set()
     for node in imports[path]:
-        own_lines = "\n".join(text.split("\n")[node.lineno - 1:node.end_lineno])
+        own_lines = "\n".join(text.split("\n")[node.lineno - 1:node.end_lineno]).lower()
         if "noqa" in own_lines or "unused-import" in own_lines or getattr(node, "module", "") == "__future__":
             continue
         statement = ast.get_source_segment(text, node)
