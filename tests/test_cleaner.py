@@ -469,10 +469,33 @@ def named(*names):
 CONNECTIONS = {"pulls": "pullRequests", "issues": "issues", "milestones": "milestones", "branches": "refs"}
 
 
+def selected(document):
+    """What a query asks for, as {name in the answer: (field, its arguments, what is asked of it in the same form)}.
+
+    What it asks of one type counts as asked of any. An empty block raises, as GitHub refuses it.
+    """
+    tokens = re.findall(r"\.\.\. on \w+|[{}]|(?:\w+: )?\w+(?:\([^()]*\))?", document.split(")", 1)[1])[::-1]
+
+    def block():
+        tokens.pop()
+        asked = {}
+        while (token := tokens.pop()) != "}":
+            if token.startswith("..."):
+                asked |= block()
+            else:
+                name, field, arguments = re.fullmatch(r"(?:(\w+): )?(\w+)(?:\((.*)\))?", token).groups()
+                asked[name or field] = field, arguments or "", block() if tokens[-1] == "{" else {}
+        if not asked:
+            raise ValueError(f"an empty block in {document}")
+        return asked
+    return block()
+
+
 class Hub:
     """A make-believe GitHub with one repository. It stands in for http.client.HTTPSConnection and records every request.
 
-    Like GitHub, it goes by the document: a list has the states, the cursor and the size asked for, an entry the fields.
+    Like GitHub, it goes by the document: a list has the states, the cursor and the size asked for, and every object of every
+    answer has the fields asked for and no other.
     """
 
     def __init__(self):
@@ -514,30 +537,41 @@ class Hub:
     def variables(self, document):
         return [json.loads(body)["variables"] for _, _, body in self.graphql() if json.loads(body)["query"] == document]
 
-    def page(self, nodes, connection, after, size, document):
-        asked = re.search(rf"\b{connection}\(([^()]*)\)", document)[1]
-        if states := re.search(r"\bstates: (\w+|\[[^]]*\])", asked):
+    def page(self, nodes, arguments, after, size):
+        if states := re.search(r"\bstates: (\w+|\[[^]]*\])", arguments):
             others = {"OPEN", "CLOSED", "MERGED"} - set(re.findall(r"\w+", states[1]))
             nodes = [node for node in nodes if node.get("state", "OPEN") not in others]
-        start = int(after.removeprefix("cursor ")) if after and "after: $after" in asked else 0
-        size = min(size, int(re.search(r"\bfirst: (\d+)", asked)[1]))
-        some = [{key: self.page(value, key, None, self.inner, document) if isinstance(value, list) else value
-                 for key, value in node.items() if re.search(rf"\b{key}\b", document)} for node in nodes[start:start + size]]
-        end = start + len(some)
-        return {"nodes": some, "pageInfo": {"hasNextPage": end < len(nodes), "endCursor": f"cursor {end}" if some else None}}
+        start = int(after.removeprefix("cursor ")) if after and "after: $after" in arguments else 0
+        end = min(len(nodes), start + min(size, int(re.search(r"\bfirst: (\d+)", arguments)[1])))
+        return {"nodes": nodes[start:end],
+                "pageInfo": {"hasNextPage": end < len(nodes), "endCursor": f"cursor {end}" if end > start else None}}
+
+    def shown(self, value, asked, after):
+        """The part of value that this asks for. A list is a connection, except under `nodes`."""
+        field, arguments, inner = asked
+        if field == "nodes":
+            return [self.shown(node, ("", "", inner), after) for node in value]
+        if isinstance(value, list):
+            value = self.page(value, arguments, after, self.size if field in CONNECTIONS.values() else self.inner)
+        if isinstance(value, dict) != bool(inner) and value is not None:
+            raise ValueError(f"GitHub refuses {field} with these fields: {list(inner)}")
+        return {name: self.shown(value[name], one, after) for name, one in inner.items()} if value and inner else value
 
     def answer(self, document, variables):
-        after = variables.get("after")
         head, body = document.split(") {", 1)
         if not set(re.findall(r"\$(\w+):", head)) == set(re.findall(r"\$(\w+)", body)) == set(variables):
             self.wrong.append(f"the variables declared, used and sent differ in {document}")
+        return self.shown(self.whole(document, variables), ("", "", selected(document)), variables.get("after"))
+
+    def whole(self, document, variables):
+        """Everything known of what a document names, before its fields are looked at."""
         if document == inputs.AGAIN:
             return {"nodes": [{"id": id, "mergeable": self.again.get(id, "UNKNOWN")} for id in variables["ids"]]}
         for (kind, name), more in inputs.MORE.items():
             if document == more:
                 owner, = (entry for entry in self.pulls + self.issues + self.branches if entry["id"] == variables["id"])
                 self.wrong += [] if owner["id"].startswith({"PullRequest": "PR_", "Issue": "I_", "Ref": "REF_"}[kind]) else [kind]
-                return {"node": {"page": self.page(owner[name], name, after, self.inner, document)}}
+                return {"node": {"page": owner[name]}}
         if (variables["owner"] + "/" + variables["name"]).lower() != SLUG:
             self.wrong.append(variables)
         if document == inputs.START:
@@ -545,7 +579,7 @@ class Hub:
         section, = (name for name in SECTIONS if document == getattr(inputs, name.upper()))
         if section == "branches" and variables["base"] != self.default:
             self.wrong.append(variables)
-        return {"repository": {"page": self.page(getattr(self, section), CONNECTIONS[section], after, self.size, document)}}
+        return {"repository": {"page": getattr(self, section)}}
 
     def reply(self, method, path, body):
         """(status, body) of an answer in which nothing goes wrong."""
@@ -987,7 +1021,7 @@ class Inputs(Base):
                 ("branches", lambda hub: hub.branches[0].update(name="")),
                 ("pulls", lambda hub: hub.pulls[0].update(headRefOid="")),
                 ("issues", lambda hub: hub.issues[0]["assignedActors"].insert(0, {"login": None})),
-                ("issues", lambda hub: hub.issues[1].update(milestone={})),
+                ("issues", null(inputs.ISSUES, lambda page: page["nodes"][0].update(milestone={}))),
                 ("pulls", null(inputs.PULLS, lambda page: page["nodes"].append(None))),
                 ("issues", null(inputs.ISSUES, lambda page: page["nodes"][0]["labels"]["nodes"].append(None))),
                 ("pulls", null(inputs.PULLS, lambda page: page.update(nodes=None))),
@@ -1032,7 +1066,9 @@ class Inputs(Base):
     def test_p2_a_list_inside_an_entry_is_read_to_its_end(self):
         blocker = lambda n: {"number": n, "state": "OPEN", "repository": {"nameWithOwner": SLUG}}
         came_in = lambda n: came(n, ("OPEN", "CLOSED", "MERGED")[n % 3])  # number 101, on the next page, is merged
-        for count, requests in ((100, 0), (101, 1)):
+        for document in (inputs.BRANCHES, inputs.MORE["Ref", "associatedPullRequests"]):
+            self.assertIn("states: [OPEN, CLOSED, MERGED]", document)
+        for count, requests in ((100, 0), (101, 1), (201, 2)):
             for section, kind, field, value, key, read in (
                     ("pulls", "PullRequest", "labels", lambda n: {"name": str(n)}, "labels", int),
                     ("issues", "Issue", "labels", lambda n: {"name": str(n)}, "labels", int),
@@ -1048,7 +1084,7 @@ class Inputs(Base):
                     setattr(self.hub, section, [entry])
                     self.assertEqual([read(item) for item in self.collect(section)[0][section][0][key]], list(range(1, count + 1)))
                     self.assertEqual(self.hub.variables(inputs.MORE[kind, field]),
-                                     [{"id": entry["id"], "after": "cursor 100"}] * requests)
+                                     [{"id": entry["id"], "after": f"cursor {n}00"} for n in range(1, requests + 1)])
                     self.assertEqual(self.hub.tries, 2 + requests)
 
     def test_p3_a_cursor_that_never_moves(self):
