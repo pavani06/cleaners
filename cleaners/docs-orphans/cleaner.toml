@@ -1,0 +1,265 @@
+# What this cleaner looks for, in one sentence.
+problem = "A tracked Markdown file that no chain of links reaches from AGENTS.md, CLAUDE.md or a SKILL.md."
+
+# Linking out does not make a page reached. Near miss: docs/setup.md, reached through another page.
+[cases.orphan]
+expected = ["docs/old-plan.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.orphan.files]
+"AGENTS.md" = "Docs start at [the guide](README.md)."
+"README.md" = "See [setup](docs/setup.md)."
+"docs/setup.md" = "Setup."
+"docs/old-plan.md" = "Nobody links here. It links out: [setup](setup.md)."
+
+# Near miss: docs/c.md and docs/d.md also link each other, but a start file links one of them.
+[cases.orphan_pair]
+expected = [
+  "docs/a.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "docs/b.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.orphan_pair.files]
+"AGENTS.md" = "See [c](docs/c.md)."
+"docs/a.md" = "[b](b.md)"
+"docs/b.md" = "[a](a.md)"
+"docs/c.md" = "[d](d.md)"
+"docs/d.md" = "[c](c.md)"
+
+# A mention in plain text is neither a link nor a name. Near miss: docs/kept.md, the same mention in backticks.
+[cases.plain_mention]
+expected = ["docs/old.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.plain_mention.files]
+"AGENTS.md" = "The plan was docs/old.md (see docs/old.md). The rules are in `docs/kept.md`."
+"docs/old.md" = "Old."
+"docs/kept.md" = "Kept."
+
+# Code between the "]" and the "(" leaves no "](", so no link. Near miss: real.md, with the code inside the link's text.
+[cases.code_before_the_target]
+expected = ["example.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.code_before_the_target.files]
+"AGENTS.md" = "[x]`demo`(example.md) and [`x`](real.md)."
+"example.md" = "Not linked."
+"real.md" = "Linked."
+
+# A web address that ends like a page's path is no link to the page. Near miss: docs/real.md, right after them.
+[cases.web_address]
+expected = ["docs/web.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.web_address.files]
+"AGENTS.md" = '''
+[capitals](HTTPS://example.com/../../docs/web.md) [angle](<https://example.com/../../docs/web.md>)
+[real](docs/real.md)'''
+"docs/web.md" = "Web."
+"docs/real.md" = "Real."
+
+# A no-break space is part of a target or a name, so it names another file. Near misses: a tab, which is white space.
+[cases.no_break_space]
+expected = [
+  "linked.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "named.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.no_break_space.files]
+"AGENTS.md" = "[a](linked.md\u00A0) and `named.md\u00A0`, then [b](\ttab-linked.md\t) and `\ttab-named.md\t`."
+"linked.md" = "Linked under another name."
+"named.md" = "Named otherwise."
+"tab-linked.md" = "Linked."
+"tab-named.md" = "Named."
+
+# A code span that names a folder reaches nothing. Near miss: docs/linked/, the same folder shape behind a link.
+[cases.folder_in_backticks]
+expected = ["docs/pages/one.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.folder_in_backticks.files]
+"AGENTS.md" = "Pages live in `docs/pages/`. Others are in [this folder](docs/linked/)."
+"docs/pages/one.md" = "One."
+"docs/linked/two.md" = "Two."
+
+# A folder link reaches the pages directly in the folder. Near miss: docs/pages/one.md, one level up from the finding.
+[cases.two_levels_down]
+expected = ["docs/pages/deep/x.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.two_levels_down.files]
+"AGENTS.md" = "See [the pages](docs/pages/)."
+"docs/pages/one.md" = "One."
+"docs/pages/deep/x.md" = "X."
+
+# Only the root AGENTS.md and CLAUDE.md are start files. Near miss: a SKILL.md, a start file at any depth.
+[cases.nested_start_file]
+expected = [
+  "app/AGENTS.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "app/rules.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.nested_start_file.files]
+"app/AGENTS.md" = "[rules](rules.md)"
+"app/rules.md" = "Rules."
+"app/skills/demo/SKILL.md" = "A skill."
+
+# Near misses of the card: a page named in backticks from the root, a page reached through a folder link, and a page
+# only a skill names, from the skill's own folder. Also a page in double backticks, a name with two spaces,
+# and the root as the linked folder.
+[cases.reached_other_ways]
+expected = []
+[cases.reached_other_ways.files]
+"AGENTS.md" = "Rules in `docs/rules.md` and ``docs/more.md``, dates in `docs/two  spaces.md`. Pages in [docs](docs/pages/)."
+"docs/rules.md" = "Rules. Back to [the root](../)."
+"docs/more.md" = "More."
+"docs/two  spaces.md" = "Dates."
+"docs/pages/one.md" = "One."
+"README.md" = "Reached by the link to the root folder."
+"skills/demo/SKILL.md" = "Read `reference.md`."
+"skills/demo/reference.md" = "Reference."
+
+# Near miss: the page is three links away from the start file.
+[cases.chain]
+expected = []
+[cases.chain.files]
+"AGENTS.md" = "[a](docs/a.md)"
+"docs/a.md" = "[b](more/b.md)"
+"docs/more/b.md" = "[c](../../c.md)"
+"c.md" = "C."
+
+# Near misses: one page per link form, each of which a plain reader of targets would take for another path.
+[cases.link_forms]
+expected = []
+[cases.link_forms.files]
+"AGENTS.md" = "Start at [the forms](docs/forms.md)."
+"docs/forms.md" = """
+[title](title.md "The title") [angle](<angle page.md>) [encoded](encoded%20page.md) [query](query.md?plain=1)
+[root](/docs/root.md) [anchor](anchor.md#top) ![image form](image.md) [parentheses](page(1).md) [next line](
+  next.md)"""
+"docs/title.md" = "Title."
+"docs/angle page.md" = "Angle."
+"docs/encoded page.md" = "Encoded."
+"docs/query.md" = "Query."
+"docs/root.md" = "Root."
+"docs/anchor.md" = "Anchor."
+"docs/image.md" = "Image."
+"docs/page(1).md" = "Parentheses."
+"docs/next.md" = "Next line."
+
+# The safe reading: a link or a name counts inside code too. Near misses, one per SKILL.md, for a reader that skips
+# code: a link in a fenced block, a link in a code span, and a name in double backticks with spaces.
+[cases.shown_as_code]
+expected = []
+[cases.shown_as_code.files]
+"block/SKILL.md" = '''
+```md
+[x](page.md)
+```'''
+"block/page.md" = "Shown in a block."
+"span/SKILL.md" = "Write `[x](page.md)`."
+"span/page.md" = "Shown in a span."
+"name/SKILL.md" = "See `` page.md `` now."
+"name/page.md" = "Named."
+
+# Near misses for a reader that loses count of the fences: each SKILL.md opens, shows or closes one in an unusual way.
+[cases.unusual_fences]
+expected = []
+[cases.unusual_fences.files]
+"quote/SKILL.md" = '''
+~~~md
+> ~~~
+[example](example.md)
+~~~
+[real](real.md)'''
+"quote/example.md" = "Shown."
+"quote/real.md" = "Linked."
+"list/SKILL.md" = '''
+~~~md
+- ~~~
+[example](example.md)
+~~~
+[real](real.md)'''
+"list/example.md" = "Shown."
+"list/real.md" = "Linked."
+"indented/SKILL.md" = '''
+~~~md
+    ~~~
+[example](example.md)
+~~~
+[real](real.md)'''
+"indented/example.md" = "Shown."
+"indented/real.md" = "Linked."
+"quote_ends/SKILL.md" = '''
+> ~~~
+> example
+
+[real](real.md)'''
+"quote_ends/real.md" = "Linked."
+"no_break_space/SKILL.md" = "~~~\n~~~\u00A0\n[example](example.md)\n~~~\n[real](real.md)"
+"no_break_space/example.md" = "Shown."
+"no_break_space/real.md" = "Linked."
+"numbered/SKILL.md" = '''
+intro
+01. ~~~
+    [example](example.md)
+[real](real.md)'''
+"numbered/example.md" = "Shown."
+"numbered/real.md" = "Linked."
+
+# Near misses for a reader that pairs backticks: spans that hold backticks, padding, a line break or half a link.
+[cases.unusual_spans]
+expected = []
+[cases.unusual_spans.files]
+"link_inside/SKILL.md" = "Show ``[`x`](real.md)`` here."
+"link_inside/real.md" = "Shown."
+"name_inside/SKILL.md" = "Show ``use `real.md` here``."
+"name_inside/real.md" = "Shown."
+"link_wrapped/SKILL.md" = '''
+Show `link
+[x](real.md)` here.'''
+"link_wrapped/real.md" = "Shown."
+"after_a_pipe/SKILL.md" = '''
+Show `example
+| [x](real.md)` here.'''
+"after_a_pipe/real.md" = "Shown."
+"name_wrapped/SKILL.md" = "See ` real.md \n` now."
+"name_wrapped/real.md" = "Named."
+"in_a_target/SKILL.md" = "[x](real.md `demo`)"
+"in_a_target/real.md" = "Shown."
+"before_a_link/SKILL.md" = "[x](`demo` [real](real.md)"
+"before_a_link/real.md" = "Linked."
+
+# Near misses for a reader whose unfinished target takes in the link on the next line, also with a stray ")" later.
+[cases.unfinished_target]
+expected = []
+[cases.unfinished_target.files]
+"link/SKILL.md" = '''
+[x](unfinished
+[real](real.md)'''
+"link/real.md" = "Linked."
+"image/SKILL.md" = '''
+[x](unfinished
+![real](real.md)'''
+"image/real.md" = "Linked."
+"stray/SKILL.md" = '''
+[x](unfinished
+[real](real.md) and a stray ).'''
+"stray/real.md" = "Linked."
+"empty/SKILL.md" = '''
+[x](
+[real](real.md)'''
+"empty/real.md" = "Linked."
+
+# Near misses: in a quote, the ">" of the next line is no part of the target or the name that the line break splits.
+[cases.wrapped_in_a_quote]
+expected = []
+[cases.wrapped_in_a_quote.files]
+"AGENTS.md" = '''
+> The page is [here](
+> linked.md), and the other one is `
+> named.md
+> `.
+> > Deeper, it is [there](
+> > deeper.md).'''
+"linked.md" = "Linked."
+"named.md" = "Named."
+"deeper.md" = "Linked."
+
+# Near miss: no AGENTS.md, but CLAUDE.md is a start file too.
+[cases.claude_only]
+expected = []
+[cases.claude_only.files]
+"CLAUDE.md" = "[guide](docs/guide.md)"
+"docs/guide.md" = "Guide."
+
+[cases.clean]
+expected = []
+[cases.clean.files]
+"AGENTS.md" = "Docs start at [the guide](README.md)."
+"README.md" = "Guide."
