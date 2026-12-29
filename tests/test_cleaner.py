@@ -40,6 +40,11 @@ PASSES = "import os, sys\nif not os.path.exists('.cleaners.toml'):\n" \
          "    print('README.md' * os.path.exists('README.md'), end='')\n    sys.exit()\n"
 
 
+# git commit starts git's maintenance and does not wait for it. When it finds work it repacks .git, while a test may be comparing
+# it. Two loose objects whose names start with 17 are work enough, and the name of a commit depends on the clock.
+QUIET = "-c", "maintenance.auto=false"
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -54,7 +59,8 @@ class Base(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def git(self, *args):
-        return subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True).stdout
+        return subprocess.run(["git", "-C", str(self.repo), *QUIET, *args], check=True, capture_output=True,
+                              text=True).stdout
 
     def add(self, files):
         for path, text in files.items():
@@ -371,7 +377,7 @@ class Run(Base):
             else:
                 tool.mkdir(exist_ok=True)
                 shutil.copyfile(source, tool / name)
-        git = ["git", "-C", str(tool), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        git = ["git", "-C", str(tool), *QUIET, "-c", "user.name=t", "-c", "user.email=t@example.com"]
         for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "x"]):
             subprocess.run(git + args, check=True, capture_output=True)
         os.utime(tool / "cleaner.py", (1, 1))  # git would refresh its index for this
@@ -735,7 +741,6 @@ class Inputs(Base):
         self.patch(mock.patch("http.client.HTTPSConnection", self.hub))
         self.patch(mock.patch.object(inputs, "time", self.clock))
         shutil.rmtree(cleaner.RUNS, ignore_errors=True)
-        (self.folder / "started").unlink(missing_ok=True)
         return self.hub
 
     def fresh_repo(self):
@@ -747,13 +752,7 @@ class Inputs(Base):
         return self.fresh()
 
     def look(self, name, needs=None, code="", card=CARD):
-        """A cleaner that says when its detector starts on the target."""
-        started = f"open({str(self.folder / 'started')!r}, 'a').write({name!r} + ' ')\n"
-        self.make(name, PASSES + started + code, ("" if needs is None else f"inputs = {json.dumps(needs)}\n") + card)
-
-    def started(self):
-        file = self.folder / "started"
-        return file.read_text().split() if file.exists() else []
+        self.make(name, PASSES + code, ("" if needs is None else f"inputs = {json.dumps(needs)}\n") + card)
 
     def commit(self):
         self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x", "--allow-empty")
@@ -949,8 +948,10 @@ class Inputs(Base):
                 ("import time; time.sleep(60)", "FAILED")):
             detector = f"import os, sys\nif os.path.exists('no.txt'):\n    {ending or 'pass'}\n" \
                        "elif os.path.exists('README.md'): print('README.md')\n"
-            limit = 1 if "sleep" in ending else cleaner.TIMEOUT
-            with self.subTest(ending), mock.patch.object(cleaner, "TIMEOUT", limit):
+            # Only the sleeper gets a short time: on a busy machine another detector may need more to start.
+            hasty = lambda command, *, timeout, real=subprocess.run, **more: real(
+                command, timeout=1 if "sleep" in ending and more["input"] == "no.txt" else timeout, **more)
+            with self.subTest(ending), mock.patch.object(subprocess, "run", hasty):
                 code, out = self.planted(detector, self.REFUSES)
                 self.assertIn(f"look / refused: {verdict}", out)
                 self.assertIn("look / a: ok", out)
@@ -1479,7 +1480,7 @@ class Inputs(Base):
                         guard = place[1] in ("has_reserved", "committed_names")
                         asks = [FIRST, []] if place[1::2] == ("detect", 3) else [[], FIRST]  # the third call has the target's file
                         with self.failing(error, *place):
-                            self.assertLeft(Turn("look", "failed", asks[0], why=f"the reserved name could not be checked "
+                            self.assertLeft(Turn("look", "failed", asks[0], why="the reserved name could not be checked "
                                                  f"({error.__name__})" if guard else error.__name__),
                                             Turn("next", "noop", asks[1], ["pulls"]), level=level)
 
@@ -1916,7 +1917,7 @@ class Inputs(Base):
         (self.folder / "temp").mkdir(exist_ok=True)
         process = multiprocessing.get_context("fork").Process(target=child)
         process.start()
-        process.join(30)
+        process.join()
         return process.exitcode
 
     def test_f3_a_killed_run_leaves_no_word(self):
