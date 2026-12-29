@@ -75,7 +75,7 @@ outputs = { issue = 1 }
 
 Run `python3 cleaner.py run ../your-repo` with the target checked out at the tip of its default branch on GitHub.com. Its `origin` determines where the issue goes. Set `GH_TOKEN` or `GITHUB_TOKEN` in the environment with access to that repository only, with Contents read and Issues read/write. Never put the token in the rules file.
 
-The runner checks committed files, ignoring local edits. Local rules must match the commit. With no findings the runner makes no GitHub request. Otherwise it confirms the commit against GitHub and sends **all the lines the detector prints** to one issue. Use only trusted detectors whose output everyone with access to the issues may see. File names covered by `never_read` still reach the detector.
+The runner checks committed files, ignoring local edits. Local rules must match the commit. With no findings the runner makes no GitHub request, unless a cleaner names `inputs`. Otherwise it confirms the commit against GitHub and sends **all the lines the detector prints** to one issue. Use only trusted detectors whose output everyone with access to the issues may see. File names covered by `never_read` still reach the detector.
 
 A repository can add an `issue_note` before the findings and request one existing `issue_label` on creation. Review the note as GitHub Markdown. To request a label, set `outputs = { issue = 1, label = 1 }` and use a token belonging to a user with push access. Keep the token's permissions as above. The runner checks access, the exact label name and that the label is active before creating the issue, then checks the returned label. See the [example rules](schema/example.cleaners.toml).
 
@@ -201,6 +201,8 @@ Example: a cleaner that finds forgotten `FIXME` notes.
    enabled = true
    level = "shadow"
    ```
+
+A cleaner can also read GitHub data. Its card names what it needs: `inputs = ["github.pulls"]`, with `github.issues`, `github.milestones` and `github.branches` as the other names. **What the engine owes:** before the detector runs, `cleaner.py run` reads those sections from GitHub, changing nothing there, with the token in `GH_TOKEN` or `GITHUB_TOKEN`, and puts them in `.cleaners-input/github.json` in the temporary copy, in the format `cleaners.github/1`. A section that is there is complete. When one cannot be completed, the run is recorded as `failed`. When the check of such a cleaner fails, no issue is opened, even with findings. The detector never gets the token, the file is not in the list it receives, and a repository that tracks anything named `.cleaners-input` is refused. **What the detector owes:** it opens no network and asks no clock, because "now" is `collected_at`. It refuses a `schema` it does not know and a missing section it needs: a non-zero exit with one line of reason. It skips `.cleaners-input/` in its list, where a test case does show it. It prints a character that would break a line, which a branch name may hold, as its escape. A test case with `refuses = true` in place of `expected` passes only when the detector refuses. A scheduled run collects nothing yet, so there such a cleaner ends as `failed`.
 
 ## What protects your repository
 

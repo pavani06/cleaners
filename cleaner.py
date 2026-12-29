@@ -9,7 +9,8 @@
     python3 cleaner.py run <repo>      run the cleaners a repo's .cleaners.toml enables, in shadow or report
 
 A run writes nothing in the target repo's folder: its notes and its ledger line go to runs/ here. In report, what it finds
-also goes to one issue in the target's github.com repo, with the token in GH_TOKEN or GITHUB_TOKEN.
+also goes to one issue in the target's github.com repo, with the token in GH_TOKEN or GITHUB_TOKEN. For a cleaner whose card
+names `inputs`, a run also reads that repo's data from GitHub, with the same token.
 Exit 0 when everything ran or you cancelled setup, 1 when something failed or was refused, 2 on wrong usage.
 """
 import contextlib
@@ -40,6 +41,8 @@ TIMEOUT = 300  # seconds one detector may take
 API_TIMEOUT = 30  # seconds GitHub may stay silent
 ISSUE_LIMIT = 65536  # local cap on characters in one report
 RULES = ".cleaners.toml"
+INPUTS = ("github.pulls", "github.issues", "github.milestones", "github.branches")  # what a card's `inputs` may name
+INPUT_FOLDER = ".cleaners-input"  # where a detector finds them; no target may track the name
 
 # What init writes. never_read ignores letter case and holds at any depth.
 NEVER_READ = (".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.ppk", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*",
@@ -86,6 +89,10 @@ class Refused(Exception):
     """Something the person must fix before a cleaner can run."""
 
 
+class Declined(Refused):
+    """A detector said in one line why it could not check, and printed nothing."""
+
+
 class Undelivered(Refused):
     """GitHub did not confirm that the issue exists."""
 
@@ -121,7 +128,8 @@ def detect(cleaner, folder, paths):
     except subprocess.TimeoutExpired:
         raise Refused(f"the detector took more than {TIMEOUT} seconds") from None
     if done.returncode:
-        raise Refused(f"the detector could not check: {done.stderr.strip()}")
+        reason = done.stderr.strip()
+        raise (Declined if one_line(reason) and not done.stdout else Refused)(f"the detector could not check: {reason}")
     return done.stdout.splitlines()
 
 
@@ -142,42 +150,58 @@ def one_line(text):
 
 
 def is_case(case):
-    return (isinstance(case, dict) and isinstance(case.get("expected"), list) and all(map(one_line, case["expected"]))
-            and isinstance(case.get("files"), dict)
+    return (isinstance(case, dict) and isinstance(case.get("files"), dict)
+            and (case["refuses"] is True and "expected" not in case if "refuses" in case
+                 else isinstance(case.get("expected"), list) and all(map(one_line, case["expected"])))
             and all(one_line(path) and "\0" not in path and not path.startswith("/") and ".." not in path.split("/")
                     and isinstance(text, str) for path, text in case["files"].items()))
 
 
-def load_cases(name):
+def load_card(name):
+    """The card, with its `inputs` checked."""
     try:
         card = tomllib.loads((CLEANERS / name / "cleaner.toml").read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise Refused(f"cleaners/{name}/cleaner.toml does not exist") from None
     except ValueError as error:
         raise Refused(f"cleaner.toml is not TOML: {error}") from None
+    asked = card.setdefault("inputs", [])
+    if not isinstance(asked, list) or any(need not in INPUTS for need in asked):
+        raise Refused(f"cleaner.toml: `inputs` is a list that takes only {', '.join(INPUTS)}")
+    return card
+
+
+def load_cases(card):
     if not isinstance(card.get("problem"), str) or not card["problem"].strip():
         raise Refused("cleaner.toml: write the problem it looks for")
     cases = card.get("cases")
     if not isinstance(cases, dict):
         raise Refused("cleaner.toml: needs a table `cases`")
     if wrong := [case for case, content in cases.items() if not is_case(content)]:
-        raise Refused(f"cleaner.toml: case {wrong[0]} needs `expected`, a list of lines of text, and `files`, a table from "
-                      "each file's path inside the case to its text")
-    if {bool(case["expected"]) for case in cases.values()} != {True, False}:
+        raise Refused(f"cleaner.toml: case {wrong[0]} needs `expected`, a list of lines of text, or `refuses = true`, "
+                      "and `files`, a table from each file's path inside the case to its text")
+    if {bool(case["expected"]) for case in cases.values() if "expected" in case} != {True, False}:
         raise Refused("cleaner.toml: needs a case with a problem and a case without one")
     return cases
 
 
 def run_cases(name):
-    """(case, expected lines, lines found) for each planted case, the lines in one order."""
-    for case, content in load_cases(name).items():
+    """(case, expected lines, lines found) for each planted case, the lines in one order.
+
+    A refusal is a text in place of the lines, expected or found, and so is what stopped a detector.
+    """
+    for case, content in load_cases(load_card(name)).items():
         with tempfile.TemporaryDirectory() as folder:
             for path, text in content["files"].items():
                 file = Path(folder, path)
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text(text, encoding="utf-8")
-            found = detect(name, folder, sorted(content["files"]))
-        yield case, sorted(content["expected"]), sorted(found)
+            refuses = "refuses" in content
+            try:
+                found = sorted(detect(name, folder, sorted(content["files"])))
+            except Refused as error:
+                found = "a refusal" if refuses and isinstance(error, Declined) else str(error)
+        yield case, "a refusal" if refuses else sorted(content["expected"]), found
 
 
 def test(name):
@@ -422,6 +446,43 @@ def open_issue(name, target, found, commit, rule, transport=None):
     return url, True
 
 
+def collect(repo, needs, collected):
+    """(the values, why each section that failed is missing) for repo, once collected has what these inputs name."""
+    import inputs
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    if not re.fullmatch(r"[!-~]+", token):
+        raise Refused(f"{needs[0]} was not collected: set GH_TOKEN or GITHUB_TOKEN")
+    return inputs.collect(repo_name(repo), [need.removeprefix("github.") for need in needs], token, collected)
+
+
+def hand_over(folder, repo, needs, collected):
+    """Write the sections these needs name, and no other, where the detector looks. Raises when one is missing."""
+    if collected is None:
+        raise Refused("this run collects no inputs")
+    try:
+        snapshot, missing = collect(repo, needs, collected)
+        for need in needs:
+            if (section := need.removeprefix("github.")) not in snapshot:
+                raise Refused(f"{need} was not collected: {missing[section]}")
+        mine = {key: value for key, value in snapshot.items() if f"github.{key}" in needs or f"github.{key}" not in INPUTS}
+        os.mkdir(Path(folder, INPUT_FOLDER))
+        with open(Path(folder, INPUT_FOLDER, "github.json"), "x", encoding="ascii") as handle:
+            handle.write(json.dumps(mine))
+    except Refused:
+        raise
+    except Exception as error:  # its text may hold the token
+        raise Refused(f"the inputs could not be collected or written ({type(error).__name__})") from None
+
+
+def has_reserved(names):
+    return any(fold(part).casefold() == INPUT_FOLDER for name in names for part in name.split("/"))
+
+
+def committed_names(repo, commit):
+    """Every name in commit, folders too: one that is empty shows in no list of files."""
+    return git(repo, "ls-tree", "-rtz", "--name-only", commit).split("\0")
+
+
 def own_ledger(path, flags):
     """Open a scheduled run's ledger. Raises unless what opened is an ordinary file with this one name."""
     handle = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666)  # a pipe must not wait for its reader
@@ -432,20 +493,29 @@ def own_ledger(path, flags):
     return handle
 
 
-def run_one(name, repo, hidden, rule, rules, transport=None, path=None, begun=None, runs=None):
+def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, path=None, begun=None, runs=None):
     """Run one cleaner in shadow or report and record the run. Returns its ledger entry and the issue's address or None.
 
+    collected is what this run's collector remembers: {} before the first turn. Without it a cleaner whose card names inputs
+    ends failed.
     The last four are for a scheduled run. transport stands in for github. path is the target's own path when repo is only
     the routine's name for its open folder. begun gets the entry once its metadata is valid and before anything is written
     or sent; when it raises, so does this, and nothing was. runs is the routine's name for the open folder of the notes and
-    the ledger. There a note whose name is taken raises Occupied, and nothing was written or sent. A scheduled check that
-    failed sends and reuses nothing, also when it has findings.
+    the ledger. There a note whose name is taken raises Occupied, and nothing was written or sent. A check that failed, when
+    it is a scheduled one or its cleaner's card names inputs, sends and reuses nothing, also when it has findings.
     """
     scheduled, runs = runs is not None, runs or RUNS
     level = rule["level"]
     problem, found, url = None, [], None
+    needs = None  # what the card names in `inputs`, once it is read
+    guard = None  # while the reserved name is checked: the one reason that check fails with, whatever the error
     try:
-        if wrong := [case for case, expected, found in run_cases(name) if found != expected]:
+        needs = load_card(name)["inputs"]
+        cases = list(run_cases(name))
+        # What stopped a detector where lines were due is the reason, as it was before a case could expect a refusal.
+        if stopped := [lines for _, expected, lines in cases if isinstance(expected, list) and isinstance(lines, str)]:
+            raise Refused(stopped[0])
+        if wrong := [case for case, expected, lines in cases if lines != expected]:
             raise Refused(f"it fails its own cases ({', '.join(wrong)}); see: python3 cleaner.py test {name}")
         # shortcut: copies every readable file on each run; hand over a git worktree if a repo is too big for that.
         with tempfile.TemporaryDirectory() as folder:
@@ -457,9 +527,35 @@ def run_one(name, repo, hidden, rule, rules, transport=None, path=None, begun=No
             else:
                 paths = tracked(repo)
                 copy_readable(repo, paths, hidden, folder, handle=path is not None)
+            guard = "the reserved name could not be checked (%(kind)s)"
+            if has_reserved(committed_names(repo, revision) if level == "report" else paths):
+                guard = f"the target tracks something named {INPUT_FOLDER}, a name reserved for the collected inputs"
+                raise Refused(guard)
+            guard = None
+            if needs:
+                hand_over(folder, repo, needs, collected)
             found = detect(name, folder, paths)
-    except (Refused, OSError) as error:
-        problem = str(error) or (type(error).__name__ if scheduled else "")  # an error without a text is a failure too
+    except Exception as error:
+        # Every call here can fail as well, so there are few, and none stands outside a `try`.
+        if needs is None:  # one more read, only to end this error as this kind of cleaner does
+            try:
+                needs = load_card(name)["inputs"]
+            except Exception:
+                pass
+        if not (needs or guard):
+            try:
+                raise
+            except (Refused, OSError):  # the ones a cleaner without inputs ends with; any other leaves
+                pass
+        kind, text = error.__class__.__name__, f"{error}"
+        if needs:
+            try:
+                if any(token and token in text for token in map(os.environ.get, ("GH_TOKEN", "GITHUB_TOKEN"))):
+                    text = kind
+            except Exception as unchecked:  # neither text is known to be free of the token
+                text = unchecked.__class__.__name__
+        # An error without a text is a failure too, unless the card could be read and names no input.
+        problem = guard % {"kind": kind} if guard else text or (kind if scheduled or needs != [] else "")
     now, target, commit = datetime.now().astimezone(), repo_name(repo, path), version()
     entry = {"ts": now.isoformat(timespec="seconds"), "cleaner": name, "repo": target, "version": commit, "level": level,
              "outcome": "failed" if problem else "reported" if found else "noop", "cost_usd": 0,
@@ -481,7 +577,9 @@ def run_one(name, repo, hidden, rule, rules, transport=None, path=None, begun=No
         print(f"{name}: {'would report' if level == 'shadow' else 'found'} {len(found)}, noted in {notes}")
         for item in found:
             print("  " + item.encode("utf-8", "replace").decode("utf-8"))
-        if level == "report" and not (scheduled and problem):
+        if needs and problem:
+            print(f"{name}: FAILED, {problem}")
+        elif level == "report" and not (scheduled and problem):
             try:
                 url, is_new = open_issue(name, target, found, revision, rule, *([transport] if transport else []))
                 print(f"{name}: {'opened' if is_new else 'already reported in'} {url}")
@@ -657,7 +755,7 @@ def run(target):
     enabled = {name: c for name, c in rules.get("cleaners", {}).items() if c["enabled"]}
     if not enabled:
         print("No cleaner is enabled in .cleaners.toml.")
-    ok = True
+    ok, collected = True, {}
     for name, rule in enabled.items():
         level = rule["level"]
         if level not in ("shadow", "report"):
@@ -667,7 +765,7 @@ def run(target):
             print(f"{name}: REFUSED, the level report needs outputs.issue of 1 or more in .cleaners.toml")
             ok = False
         else:
-            ok &= run_one(name, repo, hidden, rule, source)[0]["outcome"] not in ("blocked", "failed")
+            ok &= run_one(name, repo, hidden, rule, source, collected)[0]["outcome"] not in ("blocked", "failed")
     return ok
 
 
