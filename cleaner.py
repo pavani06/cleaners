@@ -345,8 +345,9 @@ def is_evidence(name, repo, commit):
             and len(git(ROOT, "ls-files", "--", *files).splitlines()) == len(files))
 
 
-def github(method, path, token, payload=None):
-    """The JSON GitHub answers. Raises Undelivered, without the answer's text, on any status but success."""
+def github(method, path, token, payload=None, sent=None):
+    """The JSON GitHub answers. Raises Undelivered, without the answer's text, on any status but success. sent, when given, is
+    called once the request went out."""
     headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}", "User-Agent": "cleaners",
                "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json"}
     try:
@@ -354,6 +355,8 @@ def github(method, path, token, payload=None):
         connection = http.client.HTTPSConnection("api.github.com", timeout=API_TIMEOUT)
         try:
             connection.request(method, path, body=json.dumps(payload).encode() if payload else None, headers=headers)
+            if sent:
+                sent()
             response = connection.getresponse()
             if response.status != (201 if method == "POST" else 200):
                 unsure = ". The issue may already exist" if method == "POST" and response.status >= 500 else ""
