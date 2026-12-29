@@ -263,6 +263,18 @@ expected = []
 [cases.combining_sign_used.files]
 "app.py" = "from greetings import नमस्ते\nनमस्ते()\n"
 
+# Near miss: the import writes the micro sign (U+00B5) and the code the Greek letter (U+03BC), one name to Python.
+[cases.used_in_pythons_spelling]
+expected = []
+[cases.used_in_pythons_spelling.files]
+"app.py" = "from units import \u00B5m\nprint(3 * \u03BCm)\n"
+
+# Near miss: a name may start with a character that is no word character, as U+2118 does, so \b finds no edge before it.
+[cases.starts_with_no_word_character]
+expected = []
+[cases.starts_with_no_word_character.files]
+"app.py" = "from curves import \u2118\nprint(\u2118(1))\n"
+
 [cases.clean]
 expected = []
 [cases.clean.files]
