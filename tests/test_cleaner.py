@@ -1250,6 +1250,7 @@ class Inputs(Base):
                 self.hub.pulls = [pull(n) for n in range(1, count + 1)]
                 self.assertEqual([entry["number"] for entry in self.collect("pulls")[0]["pulls"]], list(range(1, count + 1)))
                 self.assertEqual(self.requests(), ["START", "PULLS", "PULLS cursor 50"][:1 + requests])
+                self.assertEqual([sent["after"] for sent in self.hub.variables(inputs.PULLS)], [None, "cursor 50"][:requests])
 
     def test_p2_a_list_inside_an_entry_is_read_to_its_end(self):
         blocker = lambda n: {"number": n, "state": "OPEN", "repository": {"nameWithOwner": SLUG}}
