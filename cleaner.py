@@ -509,21 +509,22 @@ def open_issue(name, target, found, commit, rule, transport=None):
     return url, True
 
 
-def collect(repo, needs, collected):
-    """(the values, why each section that failed is missing) for repo, once collected has what these inputs name."""
+def collect(repo, needs, collected, target=None):
+    """(the values, why each section that failed is missing) for repo, once collected has what these inputs name. target as
+    run_one takes it."""
     import inputs
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
     if not re.fullmatch(r"[!-~]+", token):
         raise Refused(f"{needs[0]} was not collected: set GH_TOKEN or GITHUB_TOKEN")
-    return inputs.collect(repo_name(repo), [need.removeprefix("github.") for need in needs], token, collected)
+    return inputs.collect(target or repo_name(repo), [need.removeprefix("github.") for need in needs], token, collected)
 
 
-def hand_over(folder, repo, needs, collected):
+def hand_over(folder, repo, needs, collected, target=None):
     """Write the sections these needs name, and no other, where the detector looks. Raises when one is missing."""
     if collected is None:
         raise Refused("this run collects no inputs")
     try:
-        snapshot, missing = collect(repo, needs, collected)
+        snapshot, missing = collect(repo, needs, collected, target)
         for need in needs:
             if (section := need.removeprefix("github.")) not in snapshot:
                 raise Refused(f"{need} was not collected: {missing[section]}")
@@ -557,17 +558,18 @@ def own_ledger(path, flags):
 
 
 def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, path=None, begun=None, runs=None,
-            commit=None):
+            commit=None, target=None):
     """Run one cleaner in shadow or report and record the run. Returns its ledger entry and the issue's address or None.
 
     collected is what this run's collector remembers: {} before the first turn. Without it a cleaner whose card names inputs
     ends failed, or blocked when its rules do not list each of them.
-    The last five are for a scheduled run. transport stands in for github. path is the target's own path when repo is only
+    The last six are for a scheduled run. transport stands in for github. path is the target's own path when repo is only
     the routine's name for its open folder. begun gets the entry once its metadata is valid and before anything is written
     or sent; when it raises, so does this, and nothing was. runs is the routine's name for the open folder of the notes and
     the ledger. There a note whose name is taken raises Occupied, and nothing was written or sent. commit is this program's
-    verified revision, which is then not looked up again. A check that failed, when it is a scheduled one or its cleaner's
-    card names inputs, sends and reuses nothing, also when it has findings.
+    verified revision, and target the enrolled repository as repo_name writes one: neither is then looked up again. A check
+    that failed, when it is a scheduled one or its cleaner's card names inputs, sends and reuses nothing, also when it has
+    findings.
     """
     scheduled, runs = runs is not None, runs or RUNS
     level = rule["level"]
@@ -602,7 +604,7 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
                 raise Refused(guard)
             guard = None
             if needs:
-                hand_over(folder, repo, needs, collected)
+                hand_over(folder, repo, needs, collected, target)
             found = detect(name, folder, paths)
     except Exception as error:
         # Every call here can fail as well, so there are few, and none stands outside a `try`.
@@ -625,7 +627,7 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
                 text = unchecked.__class__.__name__
         # An error without a text is a failure too, unless the card could be read and names no input.
         problem = guard % {"kind": kind} if guard else text or (kind if scheduled or needs != [] else "")
-    now, target, commit = datetime.now().astimezone(), repo_name(repo, path), commit or version()
+    now, target, commit = datetime.now().astimezone(), target or repo_name(repo, path), commit or version()
     entry = {"ts": now.isoformat(timespec="seconds"), "cleaner": name, "repo": target, "version": commit, "level": level,
              "outcome": end if problem else "reported" if found else "noop", "cost_usd": 0,
              "evidence": is_evidence(name, target, commit)}

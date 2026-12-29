@@ -151,6 +151,10 @@ class Target(str):
     """The path of a target, with `folder`, a name for the folder that was checked there."""
 
 
+class Told(dict):
+    """A receipt of this module, with `facts`, what else its attempt knows for the row in starts. No key of a receipt is that."""
+
+
 _guard = threading.RLock()  # no fork in another thread between opening or closing a descriptor and noting it
 _ours = set()  # every open descriptor that may carry a lock
 _forks = 0  # how many this process began; a signal handler can fork inside _guard, in the thread that has it
@@ -584,10 +588,9 @@ def run_due(state, id, clock, callback, mark="", run=None):
     """Call callback((repo, cleaner), slot) if this minute is an unused slot of the id and its rules allow it now.
 
     callback returns a receipt: a dict with `disposition`, one of DISPOSITIONS, `transmission`, one of TRANSMISSIONS, and
-    an optional `reason`. Of its other keys only `facts` is read, a dict with what else is known for the row in starts. A
-    plain disposition counts as an unknown transmission. The id is held after uncertain, after blocked unless not_sent, and
-    after a receipt of failed, noop or local_only unless not_sent. created and reused never hold it, even with an unknown
-    transmission, so callback must confirm the report before either.
+    an optional `reason`; its other keys are not read. A plain disposition counts as an unknown transmission. The id is
+    held after uncertain, after blocked unless not_sent, and after a receipt of failed, noop or local_only unless not_sent.
+    created and reused never hold it, even with an unknown transmission, so callback must confirm the report before either.
     mark is put before every reason. run is (revision, destination) in a run of the clock, for its row in starts. Such a run
     reads the clock once more after the last check, and saves that time before callback is called.
     Returns {slot, state, reason} for the slot this call settled, or None when there was none: not due, or the slot was
@@ -650,7 +653,7 @@ def run_due(state, id, clock, callback, mark="", run=None):
         repo.folder = _name(target)
         answer = callback((repo, pair["cleaner"]), slot)
         disposition, reason, hold, sent = _receipt(answer)
-        facts = answer.get("facts", {}) if isinstance(answer, dict) else {}
+        facts = answer.facts if isinstance(answer, Told) else {}
         with _write(folder) as db:
             _settle(db, pair, slot, disposition, mark + reason, hold, sent)
             db.execute("UPDATE starts SET began = ?, at_tip = ?, writes = ?, allowed = ?, known_by = ?"
@@ -932,8 +935,8 @@ def _notes(folder):
 def _attempt(folder, id, repo, name, slot, destination, clocked, facts):
     """The callback of run_due: run this cleaner once, keep its private records and return its receipt.
 
-    clocked is (revision, pin) in a run of the clock, whose target was just brought to its default branch's tip. facts gets
-    what the receipt does not say.
+    clocked is (revision, pin, owner/repo) in a run of the clock, whose target was just brought to its default branch's tip.
+    facts gets what the receipt does not say.
     """
     import cleaner
     import delivery
@@ -993,7 +996,7 @@ def _attempt(folder, id, repo, name, slot, destination, clocked, facts):
     try:
         entry, url = cleaner.run_one(name, root, hidden, rule, source, transport=transport, path=str(repo), begun=begun,
                                      runs=Path(_name(notes)), commit=clocked and clocked[0],
-                                     collected={} if clocked else None)
+                                     collected={} if clocked else None, target=clocked and f"github.com/{clocked[2]}")
     except Exception as error:
         if isinstance(error, cleaner.Occupied) and transport.transmission == "not_sent":
             return blocked("the name of the next note is taken")
@@ -1032,16 +1035,20 @@ def _attempt(folder, id, repo, name, slot, destination, clocked, facts):
     return receipt | {"reason": REASONS[receipt["disposition"]]}
 
 
-def _once(state, id, clock, destination, run=None, pin=None, stop=None):
-    """tick, or scheduled when run is what run_due takes."""
+def _once(state, id, clock, destination, run=None, clocked=None, stop=None):
+    """tick, or scheduled when run is what run_due takes and clocked what _attempt takes."""
     simulated, alone = destination is not None, _ticking
 
     def callback(pair, slot):
+        facts = {"writes": 0}
         if stop:
-            return {"disposition": stop[0], "transmission": "not_sent", "reason": stop[1], "facts": {"writes": 0}}
-        with _confined(_name(folder)):
-            facts = {"writes": 0}
-            return _attempt(folder, id, *pair, slot, destination, run and (run[0], pin), facts) | {"facts": facts}
+            receipt = {"disposition": stop[0], "transmission": "not_sent", "reason": stop[1]}
+        else:
+            with _confined(_name(folder)):
+                receipt = _attempt(folder, id, *pair, slot, destination, clocked, facts)
+        told = Told(receipt)
+        told.facts = facts
+        return told
 
     if not alone.acquire(blocking=False):
         raise Refused("this process is already in a tick")
@@ -1064,15 +1071,17 @@ def tick(state, id, clock, destination=None):
     return _once(state, id, clock, destination)
 
 
-def scheduled(state, id, clock, revision, pin, stop=None, destination=None):
+def scheduled(state, id, clock, revision, pin, target, stop=None, destination=None):
     """tick as a run of the clock: against the live destination, and with each fact of the attempt saved as soon as it is known.
 
-    revision is the verified commit of this program, and pin the approved hash of the rules file. The target must have just
-    been brought to its default branch's tip. When it was not, stop is how the attempt ends instead: (disposition, reason).
+    revision is the verified commit of this program, pin the approved hash of the rules file, and target the enrolled
+    owner/repo, which must have just been brought to its default branch's tip. When it was not, stop is how the attempt ends
+    instead: (disposition, reason).
     A destination that is given stands in for the live one, and its github gets one more argument than cleaner.github
     needs: a function to call when a write went out.
     """
-    return _once(state, id, clock, destination, (revision, LIVE if destination is None else "simulated"), pin, stop)
+    return _once(state, id, clock, destination, (revision, LIVE if destination is None else "simulated"),
+                 (revision, pin, target), stop)
 
 
 def _copy_git(copy, lock, *args, limit=None, env=None):
@@ -1180,11 +1189,15 @@ def clock_run(home, id, clock, destination=None):
     cleaner.CAGED = True
     home, revision = Path(home), cleaner.ROOT.name
     state = home / "state" / revision
-    with _state(state) as folder, contextlib.closing(_load(folder)) as db:
-        pair, clocked = _enrolled(db, id), _clocked(db, id)
-    if not clocked:
-        raise Refused(f"{id} does not belong to the clock")
-    with _alone(Path(pair["repo"]).parent / "lock") as lock:
+
+    def enrolled():
+        with _state(state) as folder, contextlib.closing(_load(folder)) as db:
+            pair, clocked = _enrolled(db, id), _clocked(db, id)
+        if not clocked:
+            raise Refused(f"{id} does not belong to the clock")
+        return pair, clocked
+    with _alone(Path(enrolled()[0]["repo"]).parent / "lock") as lock:
+        pair, clocked = enrolled()  # again, because a `clock add` or `clock remove` may have ended before the lock was ours
         token = _credential(home)
         if cleaner.version() != revision:
             stop = "blocked", NOT_APPROVED
@@ -1194,7 +1207,7 @@ def clock_run(home, id, clock, destination=None):
                 stop = refusal and ("blocked", refusal)
             except Exception:
                 stop = "failed", STALE
-        return scheduled(state, id, clock, revision, clocked["pin"], stop, destination)
+        return scheduled(state, id, clock, revision, clocked["pin"], clocked["target"], stop, destination)
 
 
 # The host's commands. Each holds one lock from before its first look to its end, and git gets it too. What is half made or
