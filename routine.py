@@ -63,15 +63,19 @@ state folder must stay where it is during a call, nobody may move the target bet
 callback, and the clock must never go back between two calls. A second mount of a target or of the state folder is not
 looked for. It needs Linux with /proc and a file system that keeps birth times; elsewhere enroll refuses.
 """
+import base64
 import contextlib
 import ctypes
 import fcntl
+import hashlib
 import io
 import json
 import os
 import re
 import secrets
+import signal
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -352,6 +356,11 @@ def _change(folder, id):
         yield db, _enrolled(db, id)
 
 
+def _clocked(db, id):
+    """The row in clocks, which a pair of the clock has."""
+    return db.execute("SELECT * FROM clocks WHERE pair = ?", (id,)).fetchone()
+
+
 def _record(db, pair, slot, state, reason="", hold=0, transmission=None):
     db.execute("INSERT INTO slots (pair, slot, state, reason, hold, transmission) VALUES (?, ?, ?, ?, ?, ?)",
                (pair["id"], slot, state, reason, hold, transmission))
@@ -558,6 +567,8 @@ def run_due(state, id, clock, callback, mark="", run=None):
     with contextlib.ExitStack() as attempt:
         folder = attempt.enter_context(_state(state))
         with _change(folder, id) as (db, pair):
+            if not run and _clocked(db, id):
+                raise Refused(f"{id} belongs to the clock, and only `clock run` starts it")
             looks = [_look(attempt, pair)]  # one on each side of the clock, which is the caller's code
             now = _now(clock)
             looks.append(_look(attempt, pair))
@@ -707,6 +718,12 @@ def status(state, clock):
 NO_RECORD = "the record of the attempts is unreadable"
 LIVE = "live"  # the name of the real destination
 SIMULATED = "simulated: "  # begins every reason and evidence that came from a laboratory destination
+HOST = "https://github.com"  # where the copies of the clock's pairs come from; tests put a folder in its place
+FETCH_LIMIT = 30  # seconds one fetch may take
+NOT_APPROVED = "this program is not at the revision that its folder names"
+NOT_OURS = "the copy of the target is not as the clock left it"
+STALE = "the copy of the target could not be brought up to date"
+UNPINNED = "the rules file is not the approved one"
 NO_REPORT = "no saved report for this slot; look at the destination before you acknowledge it"
 REASONS = {"noop": "nothing to report", "local_only": "the findings are in the local notes",
            "created": "the destination confirms the report", "reused": "the destination already had this report",
@@ -719,7 +736,8 @@ USAGE = """usage, with the time of this machine in UTC:
     python3 routine.py status <state>
     python3 routine.py value <state> <id> <repo> <records.json>
     python3 routine.py pause|resume|retire <state> <id>
-    python3 routine.py resolve <state> <id> <slot> failed|blocked <evidence>"""
+    python3 routine.py resolve <state> <id> <slot> failed|blocked <evidence>
+    python3 routine.py clock run <home> <id>"""
 
 
 def _utc():
@@ -870,11 +888,11 @@ def _notes(folder):
     return runs
 
 
-def _attempt(folder, id, repo, name, slot, destination, at_tip, clocked, facts):
+def _attempt(folder, id, repo, name, slot, destination, clocked, facts):
     """The callback of run_due: run this cleaner once, keep its private records and return its receipt.
 
-    clocked says that this is a run of the clock, and at_tip, for one, that the target is at its default branch's tip. facts
-    gets what the receipt does not say.
+    clocked is (revision, pin) in a run of the clock, whose target was just brought to its default branch's tip. facts gets
+    what the receipt does not say.
     """
     import cleaner
     import delivery
@@ -888,10 +906,16 @@ def _attempt(folder, id, repo, name, slot, destination, at_tip, clocked, facts):
         return blocked(str(error))
     root = Path(repo.folder)
     try:
-        source = (root / cleaner.RULES).read_text(encoding="utf-8")
+        if clocked:  # the committed bytes, read once: the ones compared with the pin are the ones obeyed
+            blob = os.fsencode(cleaner.git(root, "cat-file", "blob", f"HEAD:{cleaner.RULES}"))
+            if hashlib.sha256(blob).hexdigest() != clocked[1]:
+                return blocked(UNPINNED)
+            source = blob.decode("utf-8").replace("\r\n", "\n")  # as run_one compares it
+        else:
+            source = (root / cleaner.RULES).read_text(encoding="utf-8")
         rules = tomllib.loads(source)
         rule = None if validate.check_rules(rules) else rules.get("cleaners", {}).get(name)
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError, cleaner.Refused):
         rule = None
     if not (rule and rule["enabled"] and (rule["level"] == "shadow" or rule["level"] == "report"
                                           and rule.get("outputs", {}).get("issue"))):
@@ -903,7 +927,7 @@ def _attempt(folder, id, repo, name, slot, destination, at_tip, clocked, facts):
     hidden = cleaner.never_read_filter(rules["privacy"].get("never_read", []))
     simulated = destination is not None
     where, send = destination or ((LIVE, cleaner.github) if clocked else ("", _nowhere))
-    github = _counter(send, says=clocked)
+    github = _counter(send, says=clocked is not None)
     file, report, kept = f"{id}.report", None, False
 
     def begun(entry):
@@ -927,7 +951,7 @@ def _attempt(folder, id, repo, name, slot, destination, at_tip, clocked, facts):
         return blocked("the notes of this tool could land in an enrolled target")
     try:
         entry, url = cleaner.run_one(name, root, hidden, rule, source, transport=transport, path=str(repo), begun=begun,
-                                     runs=Path(_name(notes)))
+                                     runs=Path(_name(notes)), commit=clocked and clocked[0])
     except Exception as error:
         if isinstance(error, cleaner.Occupied) and transport.transmission == "not_sent":
             return blocked("the name of the next note is taken")
@@ -958,6 +982,7 @@ def _attempt(folder, id, repo, name, slot, destination, at_tip, clocked, facts):
     if receipt["disposition"] == "created":
         facts["known_by"] = _known_by(transport.claimed)
     if receipt["disposition"] == "noop":
+        at_tip = clocked is not None
         if not clocked:
             with contextlib.suppress(Exception):  # without this fact the slot ends the same, and supports nothing
                 at_tip = send.tip(entry["repo"]) == cleaner.git(root, "rev-parse", "HEAD").strip()
@@ -965,14 +990,16 @@ def _attempt(folder, id, repo, name, slot, destination, at_tip, clocked, facts):
     return receipt | {"reason": REASONS[receipt["disposition"]]}
 
 
-def _once(state, id, clock, destination, at_tip=False, run=None):
+def _once(state, id, clock, destination, run=None, pin=None, stop=None):
     """tick, or scheduled when run is what run_due takes."""
     simulated, alone = destination is not None, _ticking
 
     def callback(pair, slot):
+        if stop:
+            return {"disposition": stop[0], "transmission": "not_sent", "reason": stop[1], "facts": {"writes": 0}}
         with _confined(_name(folder)):
             facts = {"writes": 0}
-            return _attempt(folder, id, *pair, slot, destination, at_tip, run is not None, facts) | {"facts": facts}
+            return _attempt(folder, id, *pair, slot, destination, run and (run[0], pin), facts) | {"facts": facts}
 
     if not alone.acquire(blocking=False):
         raise Refused("this process is already in a tick")
@@ -995,14 +1022,115 @@ def tick(state, id, clock, destination=None):
     return _once(state, id, clock, destination)
 
 
-def scheduled(state, id, clock, revision, at_tip, destination=None):
+def scheduled(state, id, clock, revision, pin, stop=None, destination=None):
     """tick as a run of the clock: against the live destination, and with each fact of the attempt saved as soon as it is known.
 
-    revision is the verified commit of this program, and at_tip says that the target was just brought to its default branch's
-    tip. A destination that is given stands in for the live one, and its github gets one more argument than cleaner.github
+    revision is the verified commit of this program, and pin the approved hash of the rules file. The target must have just
+    been brought to its default branch's tip. When it was not, stop is how the attempt ends instead: (disposition, reason).
+    A destination that is given stands in for the live one, and its github gets one more argument than cleaner.github
     needs: a function to call when a write went out.
     """
-    return _once(state, id, clock, destination, at_tip, (revision, LIVE if destination is None else "simulated"))
+    return _once(state, id, clock, destination, (revision, LIVE if destination is None else "simulated"), pin, stop)
+
+
+def _copy_git(copy, lock, *args, limit=None, env=None):
+    """What git prints in a copy that only the engine writes. It knows no setting, hook or password of the person.
+
+    It gets the pair's lock, so that one which outlives a killed engine still holds the pair. When this call ends without its
+    answer, git and all that it started are killed.
+    """
+    import cleaner
+    settings = ("core.hooksPath=/dev/null", "maintenance.auto=false", "gc.auto=0", "http.followRedirects=false")
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+           "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "GIT_NO_REPLACE_OBJECTS": "1",
+           "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""} | (env or {})
+    with subprocess.Popen(["git", "-C", copy, *(part for setting in settings for part in ("-c", setting)), *args], env=env,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, pass_fds=(lock,),
+                          process_group=0) as git:
+        try:
+            printed = git.communicate(timeout=limit)[0]
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(git.pid, signal.SIGKILL)
+            raise
+    if git.returncode:
+        raise cleaner.Refused(f"git ended with {git.returncode}")
+    return os.fsdecode(printed)
+
+
+def _refresh(copy, target, token, lock):
+    """Bring the engine's copy to the tip of the default branch of target, an owner/repo. Returns why it must not, or None.
+
+    refs/cleaners/tip is where the last whole refresh left the copy, and refs/cleaners/next what the last fetch got. Any
+    error means that the copy may be behind.
+    """
+    import cleaner
+    for left in list(Path(copy, ".git").rglob("*.lock")):  # by a killed git; the pair's lock says that none is running
+        left.unlink()
+    refs = dict(line.split() for line in _copy_git(
+        copy, lock, "for-each-ref", "--format=%(refname) %(objectname)", "refs/cleaners/").splitlines())
+    tip = refs.get("refs/cleaners/tip")
+    if not tip or _copy_git(copy, lock, "rev-parse", "HEAD").strip() not in (tip, refs.get("refs/cleaners/next")):
+        return NOT_OURS
+    env = {"GIT_ALLOW_PROTOCOL": HOST.partition(":")[0]}
+    if token:  # in the environment, because everybody can read a command line, and for this host alone
+        login = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        env |= {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.{HOST}/.extraHeader",
+                "GIT_CONFIG_VALUE_0": f"Authorization: Basic {login}"}
+    _copy_git(copy, lock, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+              f"{HOST}/{target}.git", "+HEAD:refs/cleaners/next", limit=FETCH_LIMIT, env=env)
+    _copy_git(copy, lock, "checkout", "--quiet", "--detach", "--force", "refs/cleaners/next")
+    head, fetched = _copy_git(copy, lock, "rev-parse", "HEAD", "refs/cleaners/next").split()
+    if head != fetched:
+        raise cleaner.Refused("the checkout did not reach the fetched commit")
+    _copy_git(copy, lock, "update-ref", "refs/cleaners/tip", head)
+
+
+def _token(home):
+    """The report's token, empty when there is none or it is malformed."""
+    file = home / "token"
+    try:
+        text = file.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        if os.path.lexists(file):  # one missing-file error is no proof that it is not there
+            raise
+        return ""
+    return text if re.fullmatch(r"[!-~]+", text) else ""
+
+
+def clock_run(home, id, clock, destination=None):
+    """One run of the clock: bring the copy of this id's target up to date, then run its cleaner if its slot is due.
+
+    This program must be <home>/engine/<revision>/, at that revision. Returns what tick returns, and takes a destination as
+    scheduled does. Refused, with nothing recorded, while another run of the pair or a git that it left goes on. The tokens
+    in the environment of this process are replaced by the one of the home.
+    """
+    import cleaner
+    home, revision = Path(home), cleaner.ROOT.name
+    state = home / "state" / revision
+    with _state(state) as folder, contextlib.closing(_load(folder)) as db:
+        pair, clocked = _enrolled(db, id), _clocked(db, id)
+    if not clocked:
+        raise Refused(f"{id} does not belong to the clock")
+    with _opened(Path(pair["repo"]).parent / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("another run of this pair is going on") from None
+        token = _token(home)
+        for name in ("GH_TOKEN", "GITHUB_TOKEN"):
+            os.environ.pop(name, None)
+        if token:
+            os.environ["GH_TOKEN"] = token  # where cleaner.open_issue looks
+        if cleaner.version() != revision:
+            stop = "blocked", NOT_APPROVED
+        else:
+            try:
+                refusal = _refresh(pair["repo"], clocked["target"], token, lock)
+                stop = refusal and ("blocked", refusal)
+            except Exception:
+                stop = "failed", STALE
+        return scheduled(state, id, clock, revision, clocked["pin"], stop, destination)
 
 
 def _shown(folder, id, clock):
@@ -1089,8 +1217,8 @@ def main(argv):
         match argv[1:]:
             case ["enroll", state, repo, name, schedule]:
                 print(enroll(state, repo, name, schedule, _utc))
-            case ["tick", state, id]:
-                done = tick(state, id, _utc)
+            case ["tick", state, id] | ["clock", "run", state, id]:
+                done = (clock_run if argv[1] == "clock" else tick)(state, id, _utc)
                 print(f"{done['slot']} {done['state']}: {done['reason']}" if done else "nothing was due")
                 return 1 if done and done["state"] in ("blocked", "failed", "uncertain", "missed") else 0
             case ["status", state]:

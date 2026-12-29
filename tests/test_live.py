@@ -4,10 +4,12 @@ A lab tool on synthetic data: a real detector, commits and processes, a make-bel
 leaves the machine. Every row goes through Host.left, the one look: it runs an act in a process of its own and gives back all
 that the act left, as plain data. A row compares it whole with the look before the act and what the row's end changes in it.
 
-The home is laid out as the clock has it. Its own steps, the refresh of the copy among them, are Host.refresh here.
+The home is laid out as the clock has it, and a run is `clock run`, with a folder in the place of github.com for its fetch.
 """
+import base64
 import contextlib
 import copy
+import hashlib
 import http.client
 import json
 import os
@@ -16,6 +18,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -71,6 +74,29 @@ class Wire:
         pass
 
 
+class Popen(subprocess.Popen):
+    """subprocess's own, which puts each fetch of the program in the log of the requests, as git was told to make it."""
+    host = None  # the one whose act this process runs
+
+    def __init__(self, args, **more):
+        self.fetches = "fetch" in args
+        if self.fetches:
+            env = more["env"]
+            token = base64.b64decode(env.get("GIT_CONFIG_VALUE_0", "").removeprefix("Authorization: Basic ")).decode()
+            bound = env.get("GIT_CONFIG_KEY_0") == f"http.{routine.HOST}/.extraHeader"
+            verdict = ("none" if not token else "right" if token == f"x-access-token:{pilot.TOKEN}" and bound
+                       and pilot.TOKEN not in str(args) else "another")
+            log = self.host.hub.read()["log"]
+            self.host.hub.change(log=[*log, ["FETCH", args[-2], None, verdict, self.host.saved(), None]])
+        super().__init__(args, **more)
+
+    def communicate(self, *args, **more):
+        done = super().communicate(*args, **more)
+        if self.fetches and not self.returncode:
+            self.host.came_back(self.host.git(self.host.copy, "rev-parse", "refs/cleaners/next"))
+        return done
+
+
 class Host(pilot.Base):
     """The fixture, not a test: a home with one pair, enrolled the day before at report with issue = 1, whose copy is at the
     tip. given: the destination is a function and not the real cleaner.github over a connection. rehearsal: the pair is none
@@ -88,6 +114,7 @@ class Host(pilot.Base):
         # What the destination does with a write: makes the issue or not, answers reply(issue), then changes something. It can
         # also raise, before or after the request reached it.
         self.makes, self.reply, self.then, self.breaks = True, lambda made: made, lambda: None, None
+        self.arrives = lambda method, address: None  # what happens elsewhere when a request gets there
         self.day = 2
         self.setUp()
         self.home, self.book = self.folder / "home", self.folder / "book"  # book: what the fixture keeps, in no look
@@ -106,10 +133,16 @@ class Host(pilot.Base):
         self.starts.touch()
         self.patch(mock.patch.object(cleaner, "github", sweeping.GITHUB))
         self.patch(mock.patch.object(http.client, "HTTPSConnection", lambda host, timeout: Wire(host, self)))
-        self.patch(mock.patch.dict(os.environ, {"PATH": os.environ["PATH"], "GH_TOKEN": pilot.TOKEN,
-                                                "HOME": str(self.folder / "person")}, clear=True))
+        self.patch(mock.patch.dict(os.environ, {"PATH": os.environ["PATH"], "HOME": str(self.folder / "person")}, clear=True))
+        self.holds = "right"  # which token a request has
+        self.token(pilot.TOKEN)
+        self.patch(mock.patch.object(subprocess, "Popen", type("Popen", (Popen,), {"host": self})))
         self.patch(mock.patch.object(cleaner, "detect", self.watched(cleaner.detect)))
         self.remote = self.repo  # its folder stands for GitHub's side
+        (self.book / "github.com/team").mkdir(parents=True)
+        (self.book / f"github.com/{SLUG}.git").symlink_to(self.remote)
+        self.patch(mock.patch.object(routine, "HOST", f"file://{self.book}/github.com"))
+        self.words[routine.HOST] = "<host>"
         minute, hour = int(at[3:]), int(at[:2])
         self.schedule = f"{minute} {hour} * * *"
         self.commit(self.remote, {".cleaners.toml": self.rules(level, name=name, schedule=self.schedule)})
@@ -118,12 +151,15 @@ class Host(pilot.Base):
         self.copy.parent.mkdir(parents=True)
         self.git(self.folder, "clone", "-q", str(self.remote), str(self.copy))
         self.git(self.copy, "remote", "set-url", "origin", f"https://github.com/{SLUG}.git")
-        self.refresh()
+        for ref in ("tip", "next"):
+            self.git(self.copy, "update-ref", f"refs/cleaners/{ref}", "HEAD")
+        self.git(self.copy, "checkout", "-q", "--detach")
+        (self.copy.parent / "lock").touch(0o600)
         self.state = self.home / "state" / self.version
         self.id = routine.enroll(self.state, self.copy, name, self.schedule, pilot.at(1, "18:30"))
         if not rehearsal:
             with routine._state(self.state) as folder, routine._write(folder) as db:
-                db.execute("INSERT INTO clocks VALUES (?, ?, ?)", (self.id, SLUG, "0" * 64))
+                db.execute("INSERT INTO clocks VALUES (?, ?, ?)", (self.id, SLUG, self.hash()))
         self.words |= {self.id: "<id>", self.version: "<version>", str(self.folder): "<root>"}
         self.still = {"remote": self.refs(), "copy": self.copied()}
 
@@ -135,11 +171,46 @@ class Host(pilot.Base):
         self.commit(self.remote, files)
         self.words[self.git(self.remote, "rev-parse", "HEAD")] = word
 
+    def push(self, files):
+        """A push that leaves the copy behind."""
+        self.words[self.git(self.remote, "rev-parse", "HEAD")] = "<old>"
+        self.advance(files, "<tip>")
+
+    def behind(self):
+        """C1: the copy is at a commit without a finding, and the tip has one."""
+        self.push(self.broken)
+        self.finds = True
+
     def refresh(self):
-        """What the clock does before a run: the copy goes to the default branch's tip."""
-        self.git(self.copy, "fetch", "-q", "--no-tags", str(self.remote), "+HEAD:refs/cleaners/next")
-        self.git(self.copy, "checkout", "-q", "--detach", "--force", "refs/cleaners/next")
-        self.git(self.copy, "update-ref", "refs/cleaners/tip", "refs/cleaners/next")
+        """The clock's own step, outside a run."""
+        with routine._opened(self.copy.parent / "lock", os.O_RDWR) as lock:
+            assert not routine._refresh(str(self.copy), SLUG, pilot.TOKEN, lock)
+
+    def hash(self):
+        """The hash of the rules file at the tip."""
+        return hashlib.sha256(subprocess.run(["git", "-C", self.remote, "cat-file", "blob", "HEAD:.cleaners.toml"], check=True,
+                                             capture_output=True).stdout).hexdigest()
+
+    def pin(self):
+        """The owner approves the rules file at the tip."""
+        with routine._state(self.state) as folder, routine._write(folder) as db:
+            db.execute("UPDATE clocks SET pin = ?", (self.hash(),))
+
+    def token(self, text):
+        """What the home has as its token, None for no file."""
+        file = self.home / "token"
+        file.unlink(missing_ok=True)
+        if text is not None:
+            file.touch(0o600)
+            file.write_text(text, encoding="utf-8")
+
+    def stand_in(self, script):
+        """A git, first in PATH, that runs these lines of a shell before the real one."""
+        git, folder = shutil.which("git"), self.book / "bin"
+        folder.mkdir()
+        (folder / "git").write_text(f'#!/bin/sh\n{script}\nexec {git} "$@"\n', encoding="utf-8")
+        (folder / "git").chmod(0o700)
+        self.patch(mock.patch.dict(os.environ, PATH=f"{folder}:{os.environ['PATH']}"))
 
     # The destination
 
@@ -151,6 +222,7 @@ class Host(pilot.Base):
     def serve(self, method, address, token, payload):
         """Answer one request that got here, or None for a reply that is lost."""
         writes = method != "GET"
+        self.arrives(method, address)
         if writes and self.breaks == "before":
             self.then()
             raise OSError("broken before the request got there")
@@ -204,12 +276,27 @@ class Host(pilot.Base):
         """The act of one scheduled run, with these faults, as test_sweep's with_faults takes them."""
         self.day = day
         clock = clock or moments(f"{self.at}:30", day=day)
-        return lambda: sweeping.Lab.with_faults(self, lambda: routine.scheduled(
-            self.state, self.id, clock, self.version, True, self.destination()), faults)
+
+        def clock_run():
+            routine._utc = clock  # this process is the act's own
+            if self.given:
+                real = routine.clock_run
+                routine.clock_run = lambda *args: real(*args, self.destination())
+            return routine.main(["routine.py", "clock", "run", str(self.home), self.id])
+
+        def rehearse():
+            os.environ["GH_TOKEN"] = pilot.TOKEN
+            function = lambda *request: self.function(*request)  # noqa: E731
+            function.tip = self.hub.tip
+            return routine.tick(self.state, self.id, clock, ("lab", function) if self.given else None)
+        return lambda: sweeping.Lab.with_faults(self, rehearse if self.rehearsal else clock_run, faults)
 
     def settle(self):
         """The act of `clock settle` in the slot's day."""
-        return lambda: routine.reconcile(self.state, self.id, pilot.at(self.day, "18:15"), self.destination())
+        def settle():
+            os.environ["GH_TOKEN"] = pilot.TOKEN
+            return routine.reconcile(self.state, self.id, pilot.at(self.day, "18:15"), self.destination())
+        return settle
 
     def resolve(self, disposition):
         return lambda: routine.resolve(self.state, self.id, self.slot(), disposition, "a person looked")
@@ -252,11 +339,12 @@ class Host(pilot.Base):
         def lines(name):
             file = self.book / name
             return file.read_text(encoding="utf-8").splitlines() if end and file.exists() else []
+        alive = self.alive() if end else 0  # first, because a git that goes on still changes the copy
         with contextlib.suppress(FileNotFoundError):
             self.still["copy"] = self.copied()
         return self.plain({"exit": end and list(end[:2]), "out": lines("stdout"), "err": lines("stderr"), **self.records(),
                            "remote": self.refs(), "copy": self.still["copy"], "files": self.files(),
-                           "alive": self.alive() if end else 0})
+                           "alive": alive})
 
     def plain(self, data):
         text = json.dumps(data)
@@ -297,7 +385,12 @@ class Host(pilot.Base):
 
     def copied(self):
         """HEAD, tip and next, every working file, and any lock file that git left."""
-        return {"refs": self.git(self.copy, "rev-parse", "HEAD", "refs/cleaners/tip", "refs/cleaners/next").splitlines(),
+        names = "HEAD", "refs/cleaners/tip", "refs/cleaners/next"
+        try:
+            refs = self.git(self.copy, "rev-parse", *names).splitlines()
+        except subprocess.CalledProcessError:  # one is not there
+            refs = self.git(self.copy, "for-each-ref", "--format=%(refname) %(objectname)", "refs/cleaners/").splitlines()
+        return {"refs": refs,
                 "files": {str(file.relative_to(self.copy)): file.read_text(encoding="utf-8")
                           for file in sorted(self.copy.rglob("*")) if file.is_file() and ".git" not in file.parts},
                 "locks": [str(file.relative_to(self.copy)) for file in sorted((self.copy / ".git").rglob("*.lock"))]}
@@ -351,15 +444,37 @@ class Host(pilot.Base):
             {"transmission": "attempted", "claimed": {name: reply[name] for name in names if name in (reply or {})},
              "writes": writes} if answered else {})
 
+    def fetch(self, answer="<tip>"):
+        return ["FETCH", f"<host>/{SLUG}.git", None, self.holds, False, answer]
+
+    def fetched(self, look, answer="<tip>"):
+        """look, with a run's fetch and what the refresh made of the copy."""
+        if not self.rehearsal and answer != "no fetch":
+            look["requests"].append(self.fetch(answer))
+            if answer:
+                now = {str(file.relative_to(self.remote)): file.read_text(encoding="utf-8")
+                       for file in sorted(self.remote.rglob("*")) if file.is_file() and ".git" not in file.parts}
+                look["copy"] = {"refs": [answer] * 3, "files": now, "locks": []}
+        return look
+
+    def printed(self, look, told, state=None, reason=None):
+        """look, with how the run said that it ended. told is for one that a failure cut."""
+        code = int(state in ("blocked", "failed", "uncertain", "missed"))
+        look |= {"exit": told or ["returned", code], "err": [], "alive": 0,
+                 "out": [] if told else [f"{self.slot()} {state}: {reason}" if state else "nothing was due"]}
+        if self.rehearsal:
+            done = {"slot": self.slot(), "state": state, "reason": reason, "simulated": self.given}
+            look |= {"exit": told or ["returned", done], "out": []}
+        return look
+
     def ends(self, before, state, line=None, words=None, note=False, detectors=None, requests=(), report=None, record=True,
-             start=None, told=None):
+             start=None, told=None, fetch="<tip>"):
         """The look before, with what a run that ended like this changes. The words of the table are methods below. note is
-        True, or the text of one that is there in part."""
+        True, or the text of one that is there in part. fetch is what the fetch gave, and "no fetch" when there was none."""
         look, slot = copy.deepcopy(before), self.slot()
         sent = {"created": "attempted", "uncertain": "attempted", "started": None}.get(state, "not_sent")
         reason = "" if state == "started" else self.mark + (words or SAID[state])
-        look |= {"exit": told or ["returned", {"slot": slot, "state": state, "reason": reason, "simulated": self.given}],
-                 "out": [], "err": [], "alive": 0}
+        self.fetched(self.printed(look, told, state, reason), fetch)
         look["slots"][slot] = {"pair": "<id>", "slot": slot, "state": state, "reason": reason, "transmission": sent,
                                "hold": int(state in ("started", "uncertain")), "resolution": None, "evidence": None}
         clocked = not self.rehearsal
@@ -416,6 +531,24 @@ class Host(pilot.Base):
         return self.ends(before, "uncertain", line, note=True, report=self.report(reply), requests=self.sent((), reply, after),
                          start={"writes": 1}, **more)
 
+    def early(self, before, state, words, **more):
+        """Refused early: a stop of the refresh, or the pin."""
+        return self.ends(before, state, words=words, detectors=[], record=False,
+                         start={"allowed": None} | more.pop("start", {}), **more)
+
+    def not_taken(self, before, *missed, code=0, words=None, fetch="<tip>"):
+        """missed are the days whose slots this call saw go by. words is what a refused run said."""
+        look = self.fetched(self.printed(copy.deepcopy(before), None), fetch)
+        if words:
+            look |= {"exit": ["returned", 1], "out": [], "err": [words]}
+        for day in missed:
+            look["slots"][self.slot(day)] = self.missed(day)
+        return look
+
+    def missed(self, day):
+        return {"pair": "<id>", "slot": self.slot(day), "state": "missed", "reason": "", "transmission": None, "hold": 0,
+                "resolution": None, "evidence": None}
+
     def refused(self, before, state, line, requests):
         return self.ends(before, state, line, note=True, requests=requests)
 
@@ -426,7 +559,7 @@ class Host(pilot.Base):
         """The day after a held slot. No row in starts, and nothing else."""
         look, slot = copy.deepcopy(before), self.slot()
         reason = self.mark + words
-        look["exit"] = ["returned", {"slot": slot, "state": "blocked", "reason": reason, "simulated": self.given}]
+        self.fetched(self.printed(look, None, "blocked", reason))
         look["slots"][slot] = {"pair": "<id>", "slot": slot, "state": "blocked", "reason": reason, "transmission": "not_sent",
                                "hold": 0, "resolution": None, "evidence": None}
         return look
@@ -444,12 +577,13 @@ class Host(pilot.Base):
         state = "created" if known else "uncertain"
         look["exit"] = ["returned", {"slot": slot, "state": state, "url": url, "reason": self.mark + SAID[state],
                                      "simulated": self.given}]
+        look |= {"out": [], "err": []}
         look["requests"] += self.reads(shown, saved=True)
         return self.freed(look, "created", self.mark + url, known) if known else look
 
     def freed(self, before, disposition, evidence="a person looked", known="person", told=None):
         look, slot = copy.deepcopy(before), self.slot()
-        look["exit"] = told or look["exit"]
+        look |= {"exit": told or look["exit"], "out": [], "err": []}
         row = look["slots"][slot]
         look["slots"][slot] = row | {"state": row["state"].replace("started", "interrupted"), "hold": 0,
                                      "resolution": disposition, "evidence": evidence}
@@ -639,7 +773,7 @@ class Slots(Rows):
                             self.same(host.left(host.resolve("failed")),
                                              host.freed(second, "failed", told=["returned", None]))
                         elif end is check:
-                            words = second | {"exit": ["raised", "Refused"]}
+                            words = second | {"exit": ["raised", "Refused"], "out": []}
                             self.same(host.left(host.settle()), words)
                         elif end is intent:
                             self.same(host.left(host.settle()), host.settled(second, []))
@@ -648,7 +782,165 @@ class Slots(Rows):
                             self.same(host.left(host.settle()), host.settled(second, [host.issue()], known))
 
 
+REFUSED = {"revision": routine.NOT_APPROVED, "copy": routine.NOT_OURS, "pin": routine.UNPINNED}
+BUSY = "another run of this pair is going on"
+
+
+class Tokens(Rows):
+    """T: the home's token."""
+
+    def test_t1_no_token_or_a_malformed_one(self):
+        for text in (None, "", "inert token"):
+            def act(host):
+                host.token(text)
+                host.holds = "none"
+            with self.subTest(text=text):
+                self.one(act, lambda host, before: host.refused(before, "blocked", "blocked", []))
+
+    def test_t2_no_token_where_the_remote_asks_for_none(self):
+        def act(host):
+            host.token(None)
+            host.holds = "none"
+        self.one(act, Host.noop, broken=False)
+
+    def test_t3_no_token_where_the_remote_asks_for_one(self):
+        def act(host):
+            host.token(None)
+            host.holds = "none"
+            host.stand_in('case " $* " in *" fetch "*) [ -n "$GIT_CONFIG_VALUE_0" ] || exit 128;; esac')
+        self.one(act, lambda host, before: host.early(before, "failed", routine.STALE, fetch=None), broken=False)
+        self.one(lambda host: (act(host), host.token(pilot.TOKEN), setattr(host, "holds", "right")), Host.noop, broken=False)
+
+    def test_t4_an_inherited_token_is_not_used(self):
+        for name in ("GH_TOKEN", "GITHUB_TOKEN"):
+            def act(host):
+                host.token(None)
+                host.holds = "none"
+                host.patch(mock.patch.dict(os.environ, {name: "inherited"}))
+            with self.subTest(name):
+                self.one(act, lambda host, before: host.refused(before, "blocked", "blocked", []))
+
+
 class Copies(Rows):
+    """C: the engine's copy of the target."""
+
+    def test_c1_the_copy_is_behind(self):
+        self.one(Host.behind, Host.created, broken=False)
+
+    def test_c2_the_fetch_fails_or_passes_its_limit(self):
+        for script, limit in (("exit 128", 30), ("sleep 60", 0.3)):
+            def act(host):
+                host.behind()
+                host.stand_in(f'case " $* " in *" fetch "*) {script};; esac')
+                host.patch(mock.patch.object(routine, "FETCH_LIMIT", limit))
+            with self.subTest(script):
+                self.one(act, lambda host, before: host.early(before, "failed", routine.STALE, fetch=None), broken=False)
+
+    def after_the_fetch(self, host, first, then):
+        """A clock that goes from the first time to the other one while the fetch goes on."""
+        times = [datetime.fromisoformat(f"2026-12-02T{time}+00:00") for time in (first, then)]
+        return lambda: times[any(request[0] == "FETCH" for request in host.hub.read()["log"])]
+
+    def test_c3_the_minute_ends_during_the_fetch(self):
+        for script, answer in (("", "<tip>"), ("exit 128", None)):
+            for host in self.shapes(broken=False):
+                with self.subTest(script):
+                    host.behind()
+                    host.stand_in(f'case " $* " in *" fetch "*) {script};; esac')
+                    before = host.look()
+                    self.same(host.left(host.run(clock=self.after_the_fetch(host, "18:00:59", "18:01:00"))),
+                              host.not_taken(before, 2, fetch=answer))
+
+    def test_c4_the_minute_begins_during_the_fetch(self):
+        for host in self.shapes(broken=False):
+            host.behind()
+            before = host.look()
+            self.same(host.left(host.run(clock=self.after_the_fetch(host, "17:59:59", "18:00:00"))),
+                      host.created(before, start={"began": "2026-12-02T18:00:00+00:00"}))
+
+    def test_c5_a_person_calls_tick(self):
+        for host in self.shapes(broken=False):
+            host.behind()
+
+            def by_hand():
+                routine._utc = pilot.at(2)
+                return routine.main(["routine.py", "tick", str(host.state), host.id])
+            before = host.look()
+            first = host.left(by_hand)
+            self.same(first, host.not_taken(before, fetch="no fetch",
+                                            words="<id> belongs to the clock, and only `clock run` starts it"))
+            self.same(host.left(host.run()), host.created(first))
+
+    def test_c7_somebody_committed_in_the_copy(self):
+        for diverged in (False, True):
+            def act(host):
+                host.git(host.copy, "commit", "-qm", "own", "--allow-empty")
+                host.words[host.git(host.copy, "rev-parse", "HEAD")] = "<own>"
+                if diverged:
+                    host.push({"more.md": pilot.CLEAN})
+
+            def end(host, before):
+                self.assertEqual(before["copy"]["refs"], ["<own>", *["<old>" if diverged else "<tip>"] * 2])
+                return host.early(before, "blocked", routine.NOT_OURS, fetch="no fetch")
+            with self.subTest(diverged=diverged):
+                self.one(act, end, broken=False)
+
+    def test_c8_files_changed_in_the_copy(self):
+        def act(host):
+            (host.copy / "README.md").write_text(pilot.BROKEN, encoding="utf-8")
+            (host.copy / "other.md").write_text(pilot.BROKEN, encoding="utf-8")
+
+        def end(host, before):
+            look = host.noop(before)
+            look["copy"]["files"]["other.md"] = pilot.BROKEN
+            return look
+        self.one(act, end, broken=False)
+
+    def test_c9_the_default_branch_was_rewritten_or_renamed(self):
+        def rewritten(host):
+            host.behind()
+            host.git(host.remote, "reset", "-q", "--soft", "HEAD~2")  # the copy's commit is in no branch now
+            host.advance({}, "<tip>")
+
+        def renamed(host):
+            host.git(host.remote, "branch", "-m", "another")
+            host.behind()
+        for change in (rewritten, renamed):
+            with self.subTest(change.__name__):
+                self.one(change, Host.created, broken=False)
+
+    def test_c10_the_copy_has_no_tip(self):
+        def end(host, before):
+            self.assertEqual(before["copy"]["refs"], ["refs/cleaners/next <tip>"])
+            return host.early(before, "blocked", routine.NOT_OURS, fetch="no fetch")
+        self.one(lambda host: host.git(host.copy, "update-ref", "-d", "refs/cleaners/tip"), end, broken=False)
+
+    def test_c11_a_push_after_the_fetch(self):
+        def act(host, moment):
+            old = host.git(host.remote, "rev-parse", "HEAD")
+            host.advance({"README.md": pilot.WORSE}, "<newer>")
+            new, tips = host.git(host.remote, "rev-parse", "HEAD"), host.hub.read()["tips"]
+            host.git(host.remote, "reset", "-q", "--hard", old)
+            host.hub.change(tips=tips | {SLUG: old})
+
+            def push(method, address):
+                if moment in address and host.hub.read()["tips"][SLUG] == old:
+                    host.git(host.remote, "reset", "-q", "--soft", new)  # its files stay those of the fetched commit
+                    host.hub.change(tips=tips)
+            host.arrives = push
+
+        def moved(look):
+            look["remote"] = [ref.replace("<tip>", "<newer>") for ref in look["remote"]]
+            return look
+
+        def seen(host, before):
+            tip, = host.reads()
+            return moved(host.refused(before, "blocked", "blocked", [[*tip[:5], [{"sha": "<newer>"}]]]))
+        with self.subTest("before the check of the tip"):
+            self.one(lambda host: act(host, "/commits?"), seen)
+        with self.subTest("while the list is read"):
+            self.one(lambda host: act(host, "/issues?"), lambda host, before: moved(host.created(before)))
+
     def test_c6_a_rehearsal_gets_credit_only_at_a_tip_its_destination_gives(self):
         excluded, supported = [({}, {"unidentifiable": 1})], [({"noop": 1}, {})]
         for given, tip, credit in ((False, None, excluded), (True, "another", excluded), (True, None, excluded),
@@ -670,7 +962,7 @@ class Copies(Rows):
 
 
     def test_a_state_from_before_the_two_tables_goes_on(self):
-        with contextlib.closing(Host(broken=False)) as host:
+        with contextlib.closing(Host(broken=False, given=True, rehearsal=True)) as host:  # it can have no pair of the clock
             with contextlib.closing(sqlite3.connect(host.state / "routine.db")) as db:
                 db.execute("DROP TABLE clocks")
                 db.execute("DROP TABLE starts")
@@ -679,7 +971,151 @@ class Copies(Rows):
             self.same(host.left(host.run()), host.noop(before))
 
 
+class Approved(Rows):
+    """R: the rules file and its pin."""
+
+    def changed(self, host):
+        host.push({".cleaners.toml": host.rules(more="outputs = { issue = 1 }\n# more\n")})
+
+    def line_ends(self, host):
+        """The file in the copy stays the same, byte for byte, and the blob changes."""
+        host.advance({".gitattributes": ".cleaners.toml text eol=crlf\n"}, "<tip>")
+        host.refresh()
+        file = host.copy / ".cleaners.toml"
+        file.unlink()  # git writes it anew by the rule
+        host.git(host.copy, "checkout", "-q", "--force", "HEAD")
+        text, old = file.read_bytes(), host.git(host.remote, "rev-parse", "HEAD")
+        self.assertIn(b"\r\n", text)
+        blob = subprocess.run(["git", "-C", host.remote, "hash-object", "-w", "--no-filters", "--stdin"], input=text,
+                              capture_output=True, check=True).stdout.decode().strip()
+        host.git(host.remote, "update-index", "--cacheinfo", f"100644,{blob},.cleaners.toml")
+        host.git(host.remote, "commit", "-qm", "line ends")
+        new = host.git(host.remote, "rev-parse", "HEAD")
+        host.words |= {old: "<old>", new: "<tip>"}
+        host.hub.change(tips={SLUG: new})
+        (host.remote / ".cleaners.toml").write_bytes(text)
+
+    def test_r1_the_rules_are_not_the_pinned_ones(self):
+        for change in (self.changed, self.line_ends):
+            with self.subTest(change.__name__):
+                self.one(change, lambda host, before: host.early(before, "blocked", routine.UNPINNED))
+
+    def test_r2_the_same_with_the_new_pin(self):
+        for change in (self.changed, self.line_ends):
+            with self.subTest(change.__name__):
+                self.one(lambda host: (change(host), host.pin()), Host.created)
+
+    def test_r3_another_file_changed(self):
+        self.one(lambda host: host.push({"more.md": pilot.CLEAN}), Host.created)
+
+    def not_allowed(self, host, before, words):
+        """Not started, by a check after the slot was taken: it has a row in starts."""
+        return host.early(before, "blocked", words, start={"began": None})
+
+    def test_r4_disabled_and_then_as_pinned(self):
+        for host in self.shapes():
+            pinned = (host.remote / ".cleaners.toml").read_text(encoding="utf-8")
+            host.push({".cleaners.toml": host.rules(enabled="false")})
+            before = host.look()
+            first = host.left(host.run())
+            self.same(first, self.not_allowed(host, before, "disabled in the rules"))
+            host.push({".cleaners.toml": pinned})
+            before = host.look() | {"exit": None, "out": [], "err": []}
+            self.same(host.left(host.run(3)), host.created(before))
+
+    def test_r5_the_rules_are_a_link_or_gone(self):
+        def link(host):
+            rules = host.remote / ".cleaners.toml"
+            rules.rename(host.remote / "rules.toml")
+            rules.symlink_to("rules.toml")
+            host.push({})
+
+        def gone(host):
+            (host.remote / ".cleaners.toml").unlink()
+            host.push({})
+        with self.subTest("a link"):
+            self.one(link, lambda host, before: host.early(before, "blocked", routine.UNPINNED))
+        with self.subTest("gone"):
+            self.one(gone, lambda host, before: self.not_allowed(host, before, "no rules file"))
+
+
 class Minutes(Rows):
+    """M: the minute and the revision."""
+
+    def test_m1_asleep_over_one_slot_and_over_three(self):
+        for missed in ((2,), (2, 3, 4)):
+            for host in self.shapes(broken=False):
+                before = host.look()
+                self.same(host.left(host.run(missed[-1], moments("19:00:30", day=missed[-1]))),
+                          host.not_taken(before, *missed))
+
+    def test_m2_the_clock_fires_twice_one_after_the_other(self):
+        for host in self.shapes(broken=False):
+            first = host.left(host.run())
+            self.same(host.left(host.run()), host.not_taken(first))
+
+    @contextlib.contextmanager
+    def going_on(self, host):
+        """The run of day 2 waits in its check, in another process. Yields a list that gets its look once it ended."""
+        reached, go, ended = host.book / "reached", host.book / "go", []
+
+        def wait():
+            reached.touch()
+            while not go.exists():
+                time.sleep(0.005)
+        act = host.run(2, None, (wait, "cleaner.run_one", "detect"))
+        pid, out = sweeping.launch(lambda: host.apart(act), host.book / "first"), host.book / "first"
+        try:
+            limit = time.monotonic() + 15
+            while not reached.exists():
+                self.assertLess(time.monotonic(), limit)
+                time.sleep(0.005)
+            yield ended
+        finally:
+            go.touch()
+            end = sweeping.land(pid, out)
+        (host.book / "stderr").write_text("", encoding="utf-8")  # what the other run said there
+        host.day = 2
+        ended.append(host.look(end))
+
+    def test_m2_m7_a_run_of_the_pair_is_still_going(self):
+        for day in (2, 3):
+            for host in self.shapes(broken=False):
+                before = host.look()
+                with self.going_on(host) as ended:
+                    now = host.look()
+                    self.same(host.left(host.run(day)), host.not_taken(now, fetch="no fetch", words=BUSY))
+                self.same(ended[0], host.noop(before))
+
+    def test_m6_the_program_is_not_at_its_revision(self):
+        def another(host):
+            host.git(host.tool, "commit", "-qm", "another", "--allow-empty")
+
+        def changed(host):
+            with open(host.tool / "outcomes.py", "a", encoding="utf-8") as file:
+                file.write("# changed\n")
+
+        def unknown(host):
+            (host.tool / ".git").rename(host.book / "git")
+        for change in (another, changed, unknown):
+            with self.subTest(change.__name__):
+                self.one(change, lambda host, before: host.early(before, "blocked", routine.NOT_APPROVED, fetch="no fetch"))
+
+        def once(host):
+            answers = [host.version]
+            host.patch(mock.patch.object(cleaner, "version", lambda: answers.pop() if answers else "unknown"))
+        with self.subTest("near miss: git cannot tell it a second time"):
+            self.one(once, Host.created)
+
+    def test_m8_paused_or_held(self):
+        with self.subTest("paused"):
+            self.one(lambda host: routine.pause(host.state, host.id), lambda host, before: host.early(
+                before, "blocked", "paused", start={"began": None}), broken=False)
+        for host in self.shapes(broken=False):
+            first = host.left(host.run(2, None, (KILL, "cleaner.run_one", "detect")))
+            self.assertTrue(first["slots"][host.slot()]["hold"])
+            self.same(host.left(host.run(3)), host.not_started(first))
+
     def test_m3_the_minute_ends_before_the_last_check_or_after_the_dispatch(self):
         for host in self.shapes(broken=False):
             before = host.look()
@@ -789,6 +1225,35 @@ class Failing(sweeping.Stage):
         self.host.close()
 
 
+class Refreshing(Failing):
+    """The same run on C1, with a lock file that a killed git left, from its start until the slot is taken."""
+
+    def __init__(self):
+        super().__init__(last=("routine.run_due", "_record"), broken=False)
+
+    def prepare(self):
+        self.host.behind()
+        self.host.copy.joinpath(".git/index.lock").touch()
+        shutil.copytree(self.host.copy, self.host.book / "copy")
+
+    def begin(self, function, called):
+        return True
+
+    def note(self):
+        note = super().note()
+        if "_copy_git" in note["within"]:  # a git that the refresh just started is done first
+            with contextlib.suppress(ChildProcessError):
+                os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)
+        return note | {"copy": self.host.plain(self.host.copied()), "files": self.host.plain(self.host.files())}
+
+    def reset(self):
+        """The folder itself stays, because the enrollment knows it by its birth time."""
+        super().reset()
+        for old in self.host.copy.iterdir():
+            shutil.rmtree(old) if old.is_dir() else old.unlink()
+        shutil.copytree(self.host.book / "copy", self.host.copy, dirs_exist_ok=True)
+
+
 class Settling(Failing):
     """`clock settle` on S12's slot, once its issue is there, and again."""
 
@@ -808,7 +1273,11 @@ class Settling(Failing):
 
 
 def tidy(look):
-    """The look without what a cut save leaves beside its file, and how many of those there are."""
+    """The look without what a cut save leaves beside its file, and how many of those there are. An error that the command
+    line reported, whatever its type, is raised here, and its line has no path. The line is lost when the error kept the
+    attempt from giving standard error back."""
+    if look["exit"] == ["returned", 1] and not look["out"] and len(look["err"]) < 2 and "/" not in "".join(look["err"]):
+        look = look | {"exit": ["raised"], "err": []}
     left = [name for name in look["files"] if re.fullmatch(r"<root>/home/state/<version>/(routine|<id>\.\w+)\.new", name)]
     return look | {"files": {name: file for name, file in look["files"].items() if name not in left}}, len(left)
 
@@ -860,7 +1329,7 @@ class Table:
         slot, host = self.host.slot(), self.host
         notes, start = note["notes"]["<version>"], note["starts"][slot]
         report = note["report"] and (host.report(self.reply) if "claimed" in note["report"] else host.report(answered=False))
-        return {"detectors": self.whole["detectors"][:len(note["detectors"])], "requests": self.requests(note),
+        return {"detectors": self.whole["detectors"][:len(note["detectors"])], "requests": self.requests(note)[1:],
                 "note": (notes[0][1] and True) if notes else False, "record": slot in note["attempts"], "report": report,
                 "start": {name: self.whole["starts"][slot][name] if start[name] is not None else None
                           for name in ("began", "allowed")}}
@@ -878,11 +1347,11 @@ class Table:
         if sweeping.free(call, note, how) or how is FileNotFoundError and call[:2] in NO_ATTEMPTS:
             return [self.whole]
         if not row:  # W3, before the rename
-            look = copy.deepcopy(self.before) | {"exit": told}
+            look = host.fetched(host.printed(copy.deepcopy(self.before), told))
             look["files"]["<root>/home/state/<version>/<id>.lock"] = ["0o600", ""]
             return [look]
         if row["state"] in STORED:  # W9
-            return [self.whole | {"exit": told}] + ([self.whole] if how != KILL else [])
+            return [host.printed(copy.deepcopy(self.whole), told)] + ([self.whole] if how != KILL else [])
         cut = self.interrupted(note, told)
         if how == KILL:
             return [cut]
@@ -892,7 +1361,9 @@ class Table:
         run = self.at("routine._attempt", "run_one")
         if number == run:
             return self.escaped(how, far, note)
-        if number < run:  # W3, that save's end; W4, of which only the allowance's save is this step's
+        if number < run:  # W3, that save's end; W4
+            if how is RuntimeError or "_write" in (*note["within"], call[1]):  # no check catches it
+                return [cut]
             return [cut] + [host.ends(self.before, "blocked", words=words, **far) for words in IN_THE_ATTEMPT]
         if not far["record"]:
             return self.check(number, call, note, how, far)
@@ -1016,8 +1487,115 @@ class Failures(Rows):
         self.assertEqual(wrong[:4], [], f"{len(wrong)} of {len(trials)} trials ended otherwise")
         return [call[:2] for call, _ in calls]
 
+    def test_w1_w2_until_the_slot_is_taken(self):
+        calls, (whole, again), trials = sweeping.sweep(Refreshing)
+        with contextlib.closing(Refreshing()) as stage:
+            host = stage.host
+            before, wrong = host.look(), []
+            self.assertEqual(before["copy"]["locks"], [".git/index.lock"])
+
+            def then_created(first):
+                """The next day's run."""
+                look = copy.deepcopy(first)
+                look["slots"].setdefault(host.slot(2), host.missed(2))
+                host.day = 3
+                try:
+                    return host.created(look)
+                finally:
+                    host.day = 2
+            self.same(whole, host.created(before))
+            looking = refreshing = 0
+            for number, how, (first, then) in trials:
+                (call, note), (_, after) = calls[number], calls[number + 1]
+                (first, left), (then, _) = tidy(first), tidy(then)
+                within, told = note["within"], ["killed"] if how == KILL else RAISES
+                cut = host.not_taken(before, fetch="no fetch") | {"exit": told, "out": []}
+                copies = [note["copy"]]
+                if how == KILL:
+                    ends, copies = [cut], copies + [after["copy"]]  # a git that was running went on
+                elif sweeping.free(call, note, how):
+                    ends, copies = [whole], [whole["copy"]]
+                elif "_refresh" in (*within, call[1]):  # W2
+                    refreshing += 1
+                    ends = [host.early(before, "failed", routine.STALE, fetch="no fetch")]
+                    if call[1] == "communicate":  # that git was killed wherever it was
+                        began = next(one for (_, name, _), one in calls[number::-1] if name == "Popen")
+                        self.assertIn(first["copy"]["refs"], [began["copy"]["refs"], note["copy"]["refs"]])
+                        copies = [first["copy"]]
+                elif sweeping.unversioned(call, note, how):
+                    ends = [host.early(before, "blocked", routine.NOT_APPROVED, fetch="no fetch")]
+                elif "_look" in within and issubclass(how, OSError) and call[1] != "callback":
+                    looking += 1
+                    ends = [host.not_started(before, routine.MOVED)]
+                else:  # W1
+                    ends = [cut]
+                ends = [end | {"requests": end["requests"] if end is whole else note["requests"], "copy": one}
+                        | ({"files": note["files"]} if end is cut else {})
+                        for end in ends for one in copies]
+                differences = [differs(first, end) for end in ends]
+                later = differs(then, again if ends[0] == whole else then_created(first))
+                if all(differences) or later or left:
+                    wrong.append([number, call[:2], getattr(how, "__name__", how), left, min(differences, key=len), later])
+            self.assertEqual(wrong[:4], [], f"{len(wrong)} of {len(trials)} trials ended otherwise")
+            self.assertTrue(looking and refreshing)
+
+    def dying(self, host, command, then):
+        """The engine is killed when it starts this git command, once, and then the stand-in does this."""
+        host.stand_in(f'case " $* " in *hooksPath*" {command} "*) if [ ! -e {host.book}/died ]; then touch {host.book}/died; '
+                      f'kill -9 $PPID; {then}; fi;; esac')
+
+    def test_w2_the_engine_dies_inside_a_git_call(self):
+        # What there is when each command starts: HEAD, tip and next, and what the log has of the fetch.
+        moments = {"for-each-ref": ("<old> <old> <old>", None), "fetch": ("<old> <old> <old>", None),
+                   "checkout": ("<old> <old> <tip>", "<tip>"), "update-ref": ("<tip> <old> <tip>", "<tip>"),
+                   "the end": ("<tip> <tip> <tip>", "<tip>")}
+        commands = list(moments)
+        for number, command in enumerate(commands[:-1]):
+            for then, reached in (("true", commands[number + 1]), ("exit 1", command)):
+                with self.subTest(command, then=then), contextlib.closing(Host(broken=False)) as host:
+                    host.behind()
+                    self.dying(host, command, then)
+                    before = host.look()
+                    first, end = host.left(host.run()), copy.deepcopy(before) | {"exit": ["killed"], "out": [], "err": []}
+                    if command != "for-each-ref":
+                        end["requests"].append(host.fetch(moments[command][1]))
+                    refs = moments[reached][0].split()
+                    end["copy"] = {"refs": refs, "files": before["copy"]["files"] | (
+                        host.broken if refs[0] == "<tip>" else {}), "locks": []}
+                    self.same(first, end)
+                    self.same(host.left(host.run()), host.created(first))
+
+    def test_w2_the_git_of_a_dead_engine_goes_on(self):
+        for command in ("fetch", "checkout"):
+            with self.subTest(command), contextlib.closing(Host(broken=False)) as host:
+                host.behind()
+                go = host.book / "go"
+                self.dying(host, command, f"while [ ! -e {go} ]; do sleep 0.01; done")
+                try:
+                    first = host.left(host.run())
+                    self.assertTrue(first["alive"])
+                    self.assertEqual((first["exit"], first["slots"]), (["killed"], {}))
+                    self.same(host.left(host.run()), host.not_taken(first, fetch="no fetch", words=BUSY))
+                finally:
+                    go.touch()
+                with routine._opened(host.copy.parent / "lock", os.O_RDWR) as lock:
+                    routine.fcntl.flock(lock, routine.fcntl.LOCK_EX)
+                self.same(host.left(host.run()), host.created(first))
+
+    def test_w2_the_lock_files_of_a_killed_git(self):
+        def act(host):
+            host.behind()
+            for name in ("index", "HEAD", "config", "packed-refs", "shallow", "refs/cleaners/tip", "refs/cleaners/next"):
+                (host.copy / f".git/{name}.lock").touch()
+        self.one(act, Host.created, broken=False)
+
     def test_w3_the_save_that_takes_the_slot_and_the_dispatch(self):
-        self.sweep(lambda: Failing(last=("routine._attempt", "_notes")))
+        calls = self.sweep(lambda: Failing(last=("routine._attempt", "_notes")))
+        for called in ("_attempts", "git", "sha256", "_write"):  # W4: its record, the rules' blob, the pin, the allowance's save
+            self.assertIn(("routine._attempt", called), calls)
+
+    def test_w4_the_folder_of_the_notes(self):
+        self.sweep(lambda: Failing(("routine._attempt", "_notes"), ("routine._attempt", "str")))
 
     def test_w5_the_check_the_records_and_the_reads_before_the_send(self):
         self.sweep(lambda: Failing(("routine._attempt", "run_one"), INTENT))
