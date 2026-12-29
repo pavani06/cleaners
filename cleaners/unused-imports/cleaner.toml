@@ -49,6 +49,12 @@ expected = ["inside.py: os is imported and never used"]
 "dot_after.py" = "import os\nprint(os.path)\n"
 "dot_before.py" = "import os\nprint(self.os)\n"
 
+# A name may end in a combining sign, which is no word character. Near miss: संधि, from the same statement and used.
+[cases.ends_in_a_combining_sign]
+expected = ["app.py: नमस्ते is imported and never used"]
+[cases.ends_in_a_combining_sign.files]
+"app.py" = "from greetings import नमस्ते, संधि\nसंधि()\n"
+
 # One line per file, in path order. Near miss: c.py, which uses the same name.
 [cases.two_files]
 expected = ["a.py: json is imported and never used", "b.py: json is imported and never used"]
@@ -215,6 +221,12 @@ expected = []
 [cases.accented_file_by_text.files]
 "café.py" = "from lib import helper\n"
 "other.py" = "# café.helper\n"
+
+# Near miss for a reader that looks for a word edge, as \b does: none stands between a combining sign and "(".
+[cases.combining_sign_used]
+expected = []
+[cases.combining_sign_used.files]
+"app.py" = "from greetings import नमस्ते\nनमस्ते()\n"
 
 [cases.clean]
 expected = []
