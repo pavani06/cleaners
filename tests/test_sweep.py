@@ -1004,7 +1004,7 @@ class Loops(unittest.TestCase):
             apart(lambda: socket.socket().connect(("192.0.2.1", 9)), f"{folder}/out")
 
 
-# The named rows. Each gives its end as plain data, and a fixture that breaks raises instead.
+# The named rows. Each gives its trials as plain data. A fixture that breaks raises, or differs from the start in the table.
 
 ROWS = {}  # id: (what gives its trials, the end of each in the table)
 
