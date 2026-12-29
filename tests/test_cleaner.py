@@ -549,6 +549,7 @@ class Hub:
         self.again = {"PR_1": "CONFLICTING"}
         self.default, self.size, self.inner = "main", 2, 2  # the pages here are shorter than the ones asked for
         self.head = None  # the commit of the default branch, for the report
+        self.token = TOKEN  # what every request must carry
         self.sent, self.wrong, self.tries = [], [], 0
         self.fail, self.tamper, self.before = {}, lambda document, variables, data: None, lambda number: None
         self.note = lambda *what: None
@@ -638,9 +639,12 @@ class Connection:
 
     def request(self, method, path, body=None, headers=None):
         self.hub.sent.append((method, path, body))
-        self.hub.note(asked(method, path, body), *([json.loads(body)] if body and path != "/graphql" else []))
-        self.sent, self.headers = (method, path, body), headers
-        self.hub.tokens = headers["Authorization"]
+        words = asked(method, path, body)
+        if headers["Authorization"] != f"Bearer {self.hub.token}":
+            words += " with another token"
+            self.hub.wrong.append(words)
+        self.hub.note(words, *([json.loads(body)] if body and path != "/graphql" else []))
+        self.sent = method, path, body
         self.reached("send")
 
     def getresponse(self):
@@ -1538,22 +1542,19 @@ class Inputs(Base):
         self.look("needs", ["github.pulls"])
         self.look("plain")
         self.enable("needs", "plain")
-        for first, second in ((None, None), ("", ""), ("a\nb", ""), ("", "a\nb"), ("a b", "")):
-            with self.subTest(first=first, second=second):
-                self.fresh()
-                with mock.patch.dict(os.environ):
-                    for name, value in (("GH_TOKEN", first), ("GITHUB_TOKEN", second)):
-                        os.environ.pop(name)
-                        if value is not None:
-                            os.environ[name] = value
-                    self.assertLeft(Turn("needs", "failed", why="github.pulls was not collected: set GH_TOKEN or GITHUB_TOKEN"),
-                                    Turn("plain", "noop", gets=[]))
-                self.assertEqual(self.hub.tries, 0)
-        for first, second, sent in (("one", "two", "one"), ("", "two", "two")):
-            with self.subTest(sent), mock.patch.dict(os.environ, GH_TOKEN=first, GITHUB_TOKEN=second):
-                self.fresh()
-                self.assertLeft(Turn("needs", "noop", FIRST, ["pulls"]), Turn("plain", "noop", gets=[]))
-                self.assertEqual(self.hub.tokens, f"Bearer {sent}")
+        for first, second, sent in ((None, None, None), ("", "", None), ("a\nb", "", None), ("", "a\nb", None), ("a b", "", None),
+                                    ("one", "two", "one"), ("", "two", "two"), (None, "two", "two")):
+            with self.subTest(first=first, second=second), mock.patch.dict(os.environ):
+                for name, value in (("GH_TOKEN", first), ("GITHUB_TOKEN", second)):
+                    os.environ.pop(name)
+                    if value is not None:
+                        os.environ[name] = value
+                self.fresh().token = sent
+                self.assertLeft(Turn("needs", "noop", FIRST, ["pulls"]) if sent else
+                                Turn("needs", "failed", why="github.pulls was not collected: set GH_TOKEN or GITHUB_TOKEN"),
+                                Turn("plain", "noop", gets=[]))
+                if not sent:
+                    self.assertEqual(self.hub.tries, 0)
 
     def test_t3_the_detector_gets_no_token(self):
         kept = self.folder / "kept"  # and not a finding, which a failure of the comparison would print
