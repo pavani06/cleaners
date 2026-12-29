@@ -626,6 +626,45 @@ class Hub:
         return 200, json.dumps([{"sha": self.head}] if "/commits?" in path else []).encode()
 
 
+def collected():
+    """What a collection of the full target gives, key by key."""
+    times = {"created_at": "2026-11-01T10:00:00Z", "updated_at": "2026-12-28T10:00:00Z"}
+    dates = {"created_at": "2026-11-02T10:00:00Z", "updated_at": "2026-12-02T10:00:00Z"}
+    ages = {"created_at": "2026-10-01T10:00:00Z", "updated_at": "2026-12-03T10:00:00Z"}
+    here, main = "github.com/Team/project", {"committed_at": "2026-12-04T10:00:00Z", "ahead": 0, "behind": 0}
+    return {
+        "schema": "cleaners.github/1", "repo": here, "collected_at": "2026-12-29T03:00:00Z", "default_branch": "main",
+        "pulls": [
+            {"number": 1, "draft": False, **times, "updated_at": "2026-11-16T10:00:00Z", "head_ref": "task/1",
+             "head_sha": f"{1:040x}", "base_ref": "main", "mergeable": "conflicting", "review_decision": "none",
+             "labels": ["a", "b", "c"], "milestone": 1},
+            {"number": 2, "draft": True, **times, "head_ref": "task/2", "head_sha": f"{2:040x}", "base_ref": "main",
+             "mergeable": "mergeable", "review_decision": "approved", "labels": [], "milestone": None},
+            {"number": 3, "draft": False, **times, "head_ref": "task/3", "head_sha": f"{3:040x}", "base_ref": "release",
+             "mergeable": "mergeable", "review_decision": "review_required", "labels": ["a"], "milestone": None}],
+        "issues": [
+            {"number": 4, **dates, "labels": ["x", "y", "z"], "assignees": ["ana", "bot", "caio"], "milestone": None,
+             "blocked_by": [{"repo": here, "number": 5, "state": "open"},
+                            {"repo": "github.com/other/place", "number": 5, "state": "closed"},
+                            {"repo": here, "number": 6, "state": "open"}]},
+            {"number": 5, **dates, "labels": [], "assignees": [], "milestone": 1, "blocked_by": []},
+            {"number": 6, **dates, "labels": [], "assignees": [], "milestone": None, "blocked_by": []}],
+        "milestones": [
+            {"number": 1, "state": "open", "due_on": "2026-12-01T08:00:00Z", **ages, "closed_at": None, "open_issues": 1,
+             "closed_issues": 0},
+            {"number": 2, "state": "closed", "due_on": None, **ages, "closed_at": "2026-12-03T10:00:00Z", "open_issues": 0,
+             "closed_issues": 4},
+            {"number": 3, "state": "open", "due_on": None, **ages, "closed_at": None, "open_issues": 0, "closed_issues": 2}],
+        "branches": [
+            {"name": "main", "sha": "a" * 40, **main, "protected": False, "pulls": []},
+            {"name": "release", "sha": "a" * 40, **main, "protected": True, "pulls": []},
+            {"name": "task/done", "sha": "b" * 40, **main, "ahead": 3, "behind": 9, "protected": False, "pulls": [
+                {"number": 9, "state": "closed", "head_sha": "b" * 40, "base_ref": "main", "merged_at": None},
+                {"number": 10, "state": "closed", "head_sha": "b" * 40, "base_ref": "main", "merged_at": None},
+                {"number": 12, "state": "merged", "head_sha": "b" * 40, "base_ref": "main",
+                 "merged_at": "2026-12-05T10:00:00Z"}]}]}
+
+
 class Connection:
     """One request. fail is (where, what): an error raised there, a status, or a function that changes the good body."""
 
@@ -732,6 +771,12 @@ class Inputs(Base):
         self.enable()
         self.addCleanup(lambda: self.assertEqual(self.hub.wrong, []))
 
+    def assertEqual(self, first, second, msg=None):
+        """Also tells true from 1, at any depth, as the JSON text that a detector reads does."""
+        super().assertEqual(first, second, msg)
+        plain = lambda other: sorted(map(repr, other)) if isinstance(other, (set, frozenset)) else repr(other)
+        super().assertEqual(*(json.dumps(value, sort_keys=True, default=plain) for value in (first, second)), msg)
+
     def patch(self, patch):
         patch.start()
         self.addCleanup(patch.stop)
@@ -740,7 +785,7 @@ class Inputs(Base):
         """A full target on a GitHub nobody has asked yet, a clock at its start and no run so far."""
         if hasattr(self, "hub"):
             self.assertEqual(self.hub.wrong, [])
-        self.hub, self.clock = Hub(), Clock()
+        self.hub, self.clock, self.whole = Hub(), Clock(), collected()
         self.hub.note = self.note
         self.patch(mock.patch("http.client.HTTPSConnection", self.hub))
         self.patch(mock.patch.object(inputs, "time", self.clock))
@@ -777,7 +822,7 @@ class Inputs(Base):
             log.write(json.dumps([turn, *what]) + "\n")
 
     def running(self, command, *args, **more):
-        """subprocess.run, but a detector that starts on the target is noted, with the keys and the clock of its file.
+        """subprocess.run, but a detector that starts on the target is noted, with its file, whole, or None without one.
 
         When the test has set found, each detector's answer is given here, and no process starts for it.
         """
@@ -786,8 +831,7 @@ class Inputs(Base):
         folder, answer = pathlib.Path(more["cwd"]), self.found
         if (folder / ".cleaners.toml").exists():
             file = folder / ".cleaners-input/github.json"
-            kept = json.loads(file.read_text()) if file.exists() else {}
-            self.note("detector", pathlib.Path(command[-1]).parent.name, sorted(kept), kept.get("collected_at"))
+            self.note("detector", pathlib.Path(command[-1]).parent.name, json.loads(file.read_text()) if file.exists() else None)
         elif answer is not None:
             answer = "README.md\n" if (folder / "README.md").exists() else ""
         if answer is None:
@@ -798,14 +842,14 @@ class Inputs(Base):
         return cleaner.main(["cleaner.py", "run", str(self.repo)])
 
     def left(self, run):
-        """All that one run leaves: how it ended (the exit code, or the error that left the command), the lines it printed, the
-        ledger, the log, the other files in runs/, and what changed in the target's folder, .git included.
+        """All that one run leaves: how it ended (the exit code, or the error that left the command), the lines it printed, on
+        each of the two streams, the ledger, the log, the other files in runs/, and what changed in the target's folder, .git
+        included.
 
-        The log has, in one order and each with its turn, every request, reads and the destination's too, and every detector
-        that started on the target, with the exact keys of its file and its `collected_at`. Not looked at here:
-        - the values in a file: A6, R4 and R6 compare it, whole, with a collection, whose values C1 compares key by key;
+        The log has, in one order and each with its turn, every request, reads and the destination's too, with a word when its
+        token is not the hub's, and every detector that started on the target, with its whole file. Not looked at here:
         - the time and the version in the ledger, and a note's whole name: they change from run to run and are not this item's;
-        - a request's headers and time, and a connection nothing was sent through: T2, L5 and T1 look at them;
+        - a request's time and its other headers, and a connection nothing was sent through: L5 has the time, T1 the last;
         - what a detector gets on stdin and as its environment: G7 and T3;
         - a scheduled run's own state and what it prints, which the routine drops: S3 reads the slot;
         - what a killed run leaves in the temporary folder, which is not promised to go.
@@ -817,7 +861,8 @@ class Inputs(Base):
         here, before = cleaner.RUNS.parent, state()
         (here / "log").write_text("")
         self.noted = 0
-        with open(here / "printed", "w", buffering=1) as out, contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        with open(here / "printed", "w", buffering=1) as out, open(here / "told", "w", buffering=1) as err, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 ended = run()
             except Exception as error:
@@ -825,7 +870,7 @@ class Inputs(Base):
         printed = re.sub(re.escape(str(cleaner.RUNS)) + r"/\S+\.txt", "NOTE", (here / "printed").read_text())
         files = sorted(cleaner.RUNS.iterdir()) if cleaner.RUNS.exists() else []
         after = state()
-        return {"ended": ended, "printed": printed.splitlines(),
+        return {"ended": ended, "printed": printed.splitlines(), "told": (here / "told").read_text().splitlines(),
                 "ledger": [{key: entry[key] for key in entry if key not in ("ts", "version")} for entry in self.ledger()],
                 "log": [json.loads(line) for line in (here / "log").read_text().splitlines()],
                 "notes": [[file.stem.split("-")[-1], file.read_text()] for file in files if file.name != "ledger.jsonl"],
@@ -833,12 +878,13 @@ class Inputs(Base):
 
     maxDiff = None
 
-    def assertLeft(self, *turns, level="shadow", ended=None, printed=(), run=None, start="2026-12-29T03:00:00Z",
-                   repo="github.com/Team/project"):
+    def assertLeft(self, *turns, level="shadow", ended=None, printed=(), told=(), run=None,
+                   start="2026-12-29T03:00:00Z", repo="github.com/Team/project"):
         """The run, `cleaner.py run` when none is given, leaves all that these turns leave, and nothing else.
 
         ended is 0, or 1 when a turn failed, unless given. printed is what follows the turns' own lines, or None for a run
-        whose lines are dropped. start is the time of START, which every file has, whatever its turn.
+        whose lines are dropped, and told is what goes to stderr. start is the time of START, which every file has, whatever its
+        turn. The values of a file are those of self.whole.
         """
         lines, ledger, log, notes = [], [], [], []
         for turn in turns:
@@ -846,8 +892,7 @@ class Inputs(Base):
             for ask in turn.asks:
                 tell(ask)
             if turn.gets is not None:
-                keys = sorted(["schema", "repo", "collected_at", "default_branch", *turn.gets]) if turn.gets else []
-                tell("detector", turn.name, keys, start if keys else None)
+                tell("detector", turn.name, self.handed(*turn.gets) | {"collected_at": start} if turn.gets else None)
             if turn.end is None:  # the turn was cut before its record
                 continue
             if turn.found:
@@ -871,8 +916,9 @@ class Inputs(Base):
         if ended is None:
             ended = int("failed" in [turn.end for turn in turns])
         self.assertEqual(self.left(run or self.command), {
-            "ended": ended, "printed": [] if printed is None else lines + [*printed], "ledger": ledger, "log": log,
-            "notes": notes, "target": []})
+            "ended": ended, "printed": [] if printed is None else lines + [*printed], "told": [*told], "ledger": ledger,
+            "log": log, "notes": notes, "target": []})
+        self.assertEqual(self.hub.wrong, [])
 
     def copied(self, name="copy"):
         """Code of a detector that keeps its file where the test can read it, and that place."""
@@ -880,10 +926,13 @@ class Inputs(Base):
         file.unlink(missing_ok=True)
         return f"import shutil; shutil.copy('.cleaners-input/github.json', {str(file)!r})\n", file
 
+    def handed(self, *sections):
+        """The file of a cleaner that needs these sections, and what a collection of them gives."""
+        return {key: value for key, value in self.whole.items() if key not in SECTIONS or key in sections}
+
     def assertHolds(self, file, *sections):
-        """The file a detector kept is, whole, what a collection of these sections gives."""
-        self.fresh()
-        self.assertEqual(json.loads(file.read_text()), self.collect(*sections)[0])
+        """A real detector read, whole, the file of a cleaner that needs these sections."""
+        self.assertEqual(json.loads(file.read_text()), self.handed(*sections))
 
     @contextlib.contextmanager
     def failing(self, error, owner, name, wanted=lambda *args: True, number=1):
@@ -900,16 +949,22 @@ class Inputs(Base):
         self.assertEqual(raised, [number])
 
     def collect(self, *sections):
-        """A collection. Whatever becomes of it, each of its requests is a query: answer knows no document but the constants."""
-        collected = cleaner.collect(self.repo, [f"github.{section}" for section in sections or SECTIONS], {})
+        """A collection. Whatever becomes of it, it prints nothing, and each of its requests is a query: answer knows no document
+        but the constants."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            collected = cleaner.collect(self.repo, [f"github.{section}" for section in sections or SECTIONS], {})
+        self.assertEqual(out.getvalue(), "")
         self.assertEqual({call[:2] for call in self.hub.sent} - {("POST", "/graphql")}, set())
         return collected
 
     def assertMissing(self, collected, *sections, asked=SECTIONS):
-        """These sections, and no other, have a reason and no value, and a cleaner that needs one ends failed."""
+        """These sections, and no other, have a reason and no value, the others are whole, and a cleaner that needs one of these
+        ends failed."""
         snapshot, missing = collected
         self.assertEqual(sorted(missing), sorted(sections))
-        self.assertEqual(sorted(set(snapshot) & set(SECTIONS)), sorted(set(asked) - set(sections)))
+        there = {*asked} - {*sections}
+        self.assertEqual(snapshot, self.handed(*there) if there or snapshot else {})  # {} when START failed
         self.assertNotIn(WORDS, repr(collected))
         self.assertNotIn(TOKEN, repr(collected))
         for section in sections:
@@ -1010,41 +1065,7 @@ class Inputs(Base):
     def test_c1_the_full_target_key_by_key(self):
         snapshot, missing = self.collect()
         self.assertEqual(missing, {})
-        times = {"created_at": "2026-11-01T10:00:00Z", "updated_at": "2026-12-28T10:00:00Z"}
-        dates = {"created_at": "2026-11-02T10:00:00Z", "updated_at": "2026-12-02T10:00:00Z"}
-        ages = {"created_at": "2026-10-01T10:00:00Z", "updated_at": "2026-12-03T10:00:00Z"}
-        here, main = "github.com/Team/project", {"committed_at": "2026-12-04T10:00:00Z", "ahead": 0, "behind": 0}
-        self.assertEqual(snapshot, {
-            "schema": "cleaners.github/1", "repo": here, "collected_at": "2026-12-29T03:00:00Z", "default_branch": "main",
-            "pulls": [
-                {"number": 1, "draft": False, **times, "updated_at": "2026-11-16T10:00:00Z", "head_ref": "task/1",
-                 "head_sha": f"{1:040x}", "base_ref": "main", "mergeable": "conflicting", "review_decision": "none",
-                 "labels": ["a", "b", "c"], "milestone": 1},
-                {"number": 2, "draft": True, **times, "head_ref": "task/2", "head_sha": f"{2:040x}", "base_ref": "main",
-                 "mergeable": "mergeable", "review_decision": "approved", "labels": [], "milestone": None},
-                {"number": 3, "draft": False, **times, "head_ref": "task/3", "head_sha": f"{3:040x}", "base_ref": "release",
-                 "mergeable": "mergeable", "review_decision": "review_required", "labels": ["a"], "milestone": None}],
-            "issues": [
-                {"number": 4, **dates, "labels": ["x", "y", "z"], "assignees": ["ana", "bot", "caio"], "milestone": None,
-                 "blocked_by": [{"repo": here, "number": 5, "state": "open"},
-                                {"repo": "github.com/other/place", "number": 5, "state": "closed"},
-                                {"repo": here, "number": 6, "state": "open"}]},
-                {"number": 5, **dates, "labels": [], "assignees": [], "milestone": 1, "blocked_by": []},
-                {"number": 6, **dates, "labels": [], "assignees": [], "milestone": None, "blocked_by": []}],
-            "milestones": [
-                {"number": 1, "state": "open", "due_on": "2026-12-01T08:00:00Z", **ages, "closed_at": None, "open_issues": 1,
-                 "closed_issues": 0},
-                {"number": 2, "state": "closed", "due_on": None, **ages, "closed_at": "2026-12-03T10:00:00Z", "open_issues": 0,
-                 "closed_issues": 4},
-                {"number": 3, "state": "open", "due_on": None, **ages, "closed_at": None, "open_issues": 0, "closed_issues": 2}],
-            "branches": [
-                {"name": "main", "sha": "a" * 40, **main, "protected": False, "pulls": []},
-                {"name": "release", "sha": "a" * 40, **main, "protected": True, "pulls": []},
-                {"name": "task/done", "sha": "b" * 40, **main, "ahead": 3, "behind": 9, "protected": False, "pulls": [
-                    {"number": 9, "state": "closed", "head_sha": "b" * 40, "base_ref": "main", "merged_at": None},
-                    {"number": 10, "state": "closed", "head_sha": "b" * 40, "base_ref": "main", "merged_at": None},
-                    {"number": 12, "state": "merged", "head_sha": "b" * 40, "base_ref": "main",
-                     "merged_at": "2026-12-05T10:00:00Z"}]}]})
+        self.assertEqual(snapshot, self.whole)
 
     def test_c2_the_review_decisions(self):
         words = [None, "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"]
@@ -1138,6 +1159,8 @@ class Inputs(Base):
         name = "a\u0085b c dé�"
         self.hub.branches[0]["name"] = self.hub.pulls[0]["baseRefName"] = name
         self.hub.pulls[0]["labels"] = named(*[name] * 3)
+        self.whole["branches"][0]["name"] = self.whole["pulls"][0]["base_ref"] = name
+        self.whole["pulls"][0]["labels"] = [name] * 3
         code, file = self.copied()
         self.look("look", NEEDS, code)
         self.enable("look")
@@ -1145,9 +1168,7 @@ class Inputs(Base):
         raw = file.read_bytes()
         self.assertTrue(raw.isascii())
         self.assertEqual(len(raw.splitlines()), 1)
-        snapshot = json.loads(raw)
-        self.assertEqual([snapshot["branches"][0]["name"], snapshot["pulls"][0]["base_ref"], *snapshot["pulls"][0]["labels"]],
-                         [name] * 5)
+        self.assertHolds(file, *SECTIONS)
 
     def test_c18_c21_a_value_out_of_shape_leaves_its_section_out(self):
         odd = "a\ud800"
@@ -1191,9 +1212,13 @@ class Inputs(Base):
         self.assertEqual(self.collect()[0]["collected_at"], "2026-12-29T03:00:00Z")
 
     def test_c20_the_catalog_reads_the_full_target(self):
+        code, file = self.copied()
+        self.look("look", NEEDS, code)
+        self.enable("look")
+        self.assertLeft(Turn("look", "noop", ["START", *itertools.chain(*ASKS.values())], SECTIONS))
         folder = self.folder / "work"
         (folder / ".cleaners-input").mkdir(parents=True)
-        (folder / ".cleaners-input/github.json").write_text(json.dumps(self.collect()[0]))
+        file.rename(folder / ".cleaners-input/github.json")
         with mock.patch.object(cleaner, "CLEANERS", ROOT / "cleaners"):
             found = {name: cleaner.detect(name, folder, []) for name in
                      ("orphan-branches", "pr-conflicts", "stale-pr", "milestone-health")}
@@ -1225,11 +1250,14 @@ class Inputs(Base):
             self.assertIn("states: [OPEN, CLOSED, MERGED]", document)
         for count, requests in ((100, 0), (101, 1), (201, 2)):
             for section, kind, field, value, key, read in (
-                    ("pulls", "PullRequest", "labels", lambda n: {"name": str(n)}, "labels", int),
-                    ("issues", "Issue", "labels", lambda n: {"name": str(n)}, "labels", int),
-                    ("issues", "Issue", "assignedActors", lambda n: {"login": str(n)}, "assignees", int),
-                    ("issues", "Issue", "blockedBy", blocker, "blocked_by", lambda entry: entry["number"]),
-                    ("branches", "Ref", "associatedPullRequests", came_in, "pulls", lambda entry: entry["number"])):
+                    ("pulls", "PullRequest", "labels", lambda n: {"name": str(n)}, "labels", str),
+                    ("issues", "Issue", "labels", lambda n: {"name": str(n)}, "labels", str),
+                    ("issues", "Issue", "assignedActors", lambda n: {"login": str(n)}, "assignees", str),
+                    ("issues", "Issue", "blockedBy", blocker, "blocked_by",
+                     lambda n: {"repo": "github.com/Team/project", "number": n, "state": "open"}),
+                    ("branches", "Ref", "associatedPullRequests", came_in, "pulls", lambda n: {
+                        "number": n, "state": ("open", "closed", "merged")[n % 3], "head_sha": "b" * 40, "base_ref": "main",
+                        "merged_at": "2026-12-05T10:00:00Z" if n % 3 == 2 else None})):
                 with self.subTest(count=count, section=section, field=field):
                     self.fresh().inner = 100
                     entry = {"pulls": pull, "issues": issue, "branches": branch}[section](
@@ -1237,7 +1265,7 @@ class Inputs(Base):
                     if section == "branches":
                         entry["name"] = "a"
                     setattr(self.hub, section, [entry])
-                    self.assertEqual([read(item) for item in self.collect(section)[0][section][0][key]], list(range(1, count + 1)))
+                    self.assertEqual(self.collect(section)[0][section][0][key], [read(n) for n in range(1, count + 1)])
                     self.assertEqual(self.hub.variables(inputs.MORE[kind, field]),
                                      [{"id": entry["id"], "after": f"cursor {n}00"} for n in range(1, requests + 1)])
                     self.assertEqual(self.hub.tries, 2 + requests)
@@ -1342,10 +1370,10 @@ class Inputs(Base):
         self.hub.size = 1
         self.hub.pulls = [pull(n) for n in range(1, 102)]
         self.hub.issues = [issue(n) for n in range(1, 101)]
+        self.whole["issues"] = [self.whole["issues"][2] | {"number": n} for n in range(1, 101)]
         collected = self.collect("pulls", "issues")
         self.assertMissing(collected, "pulls", asked=("pulls", "issues"))
         self.assertIn("limit", collected[1]["pulls"])
-        self.assertEqual(len(collected[0]["issues"]), 100)
         self.assertEqual([self.hub.documents().count(document) for document in (inputs.PULLS, inputs.ISSUES)], [100, 100])
 
     def test_l3_the_time_runs_out_before_or_during_a_request(self):
@@ -1725,6 +1753,7 @@ class Inputs(Base):
             turns.clear()
             self.fresh().before = ask
             self.hub.pulls = self.hub.issues = self.hub.milestones = self.hub.branches = []
+            self.whole |= dict.fromkeys(SECTIONS, [])
             self.assertTurns(needs, places, *fault, asks={section: [section.upper()] for section in SECTIONS},
                              late=inputs.LIMIT)
             self.assertLessEqual(len(turns), 4)
@@ -2269,12 +2298,12 @@ class Inputs(Base):
                 inside = step("hand_over", "collect") <= at < step("run_one", "hand_over", "after")
                 turns.append(Turn(name, "failed", asked, gets, found if leaving else "", why() if caught else
                                   f"the inputs could not be collected or written ({kind})" if inside else says or kind))
-        ended, printed = None, []
+        ended, told = None, []
         if place and type(place[0]) is int:  # P1
-            ended, printed = (RuntimeError, []) if leaves else (1, [says])
+            ended, told = (RuntimeError, []) if leaves else (1, [says])
         elif turns[-1].end is None:
             ended = RuntimeError
-        self.assertLeft(*turns, level=level, ended=ended, printed=printed,
+        self.assertLeft(*turns, level=level, ended=ended, told=told,
                         run=lambda: self.swept(self.command, places, place, error))
         if not place:
             self.clean = [json.loads(line) for line in (cleaner.RUNS.parent / "log").read_text().splitlines()]
@@ -2355,7 +2384,7 @@ class Inputs(Base):
         for error in self.ERRORS:
             leaves = isinstance(error(), RuntimeError)
             with self.failing(error, pathlib.Path, "read_text", lambda path, **_: path == self.repo / ".cleaners.toml"):
-                self.assertLeft(ended=RuntimeError if leaves else 1, printed=[] if leaves else [str(error())])
+                self.assertLeft(ended=RuntimeError if leaves else 1, told=[] if leaves else [str(error())])
             self.assertEqual(self.hub.tries, 0)
 
     def test_s3_one_error_at_each_call_of_a_scheduled_turn(self):
