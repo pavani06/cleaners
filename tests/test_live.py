@@ -18,6 +18,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -37,6 +38,7 @@ from unittest import mock
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import test_sweep as sweeping  # noqa: E402  needs Python 3.12, and skips this file before it
 import test_pilot as pilot  # noqa: E402
+import test_guides as guides  # noqa: E402
 import cleaner  # noqa: E402
 import inputs  # noqa: E402
 import routine  # noqa: E402
@@ -3321,6 +3323,102 @@ class Together(Rows):
             self.assertEqual(sorted((line["cleaner"], line["version"], line["outcome"]) for line in lines),
                              sorted((name, another, "noop") for name in names))
             self.assertEqual(len(host.look()["detectors"]) - starts, planted + 3)
+
+
+class Guide(Rows):
+    """G1: the clock guide, followed by its text."""
+
+    def test_the_clock_guide_runs_in_order_on_a_disposable_host(self):
+        text = (guides.ROOT / "README.md").read_text(encoding="utf-8")
+        with contextlib.closing(Host(broken=False)) as host:
+            source, revision = host.second()
+            shutil.rmtree(host.home)  # nothing is installed
+            section = text.split(f"\n## {guides.CLOCK['README.md'][0]}\n")[1]
+            rules = "\n".join(line.strip() for line in re.search(r"```toml\n(.*?)```", section, re.S)[1].splitlines())
+            host.commit(host.remote, {".cleaners.toml": f'[privacy]\nproviders = ["claude"]\n{rules}\n'})
+            host.words |= {host.git(host.remote, "rev-parse", "HEAD"): "<tip>", revision: "<version>"}
+            engine = host.home / "engine" / revision
+            host.tool, host.state = engine, host.home / "state" / revision
+            host.copy = host.home / "pairs/docs-refs" / SLUG / revision
+            called = host.book / "called"
+            (host.book / "bin").mkdir()
+            (host.book / "bin/systemctl").write_text(f"#!/bin/sh\ntouch {called}\n", encoding="utf-8")
+            (host.book / "bin/systemctl").chmod(0o700)
+            host.patch(mock.patch.dict(os.environ, PATH=f"{host.book}/bin:{os.environ['PATH']}"))
+            values = {"<home>": host.home, "<source>": source, "<revision>": revision, "<units>": host.units,
+                      "<owner/repo>": SLUG, "<first-day>": "2026-12-02"}
+
+            def outside():
+                """Every file and folder but the two that the commands take to write in, and the fixture's own book."""
+                return {str(path): (path.lstat().st_mode, path.read_bytes() if path.is_file() else None)
+                        for path in host.folder.rglob("*") if path.is_relative_to(source) or not any(
+                            path.is_relative_to(own) for own in (host.home, host.units, host.book))}
+
+            def gives(words, day, time, text=""):
+                """(exit code, output, errors) of this command, by the program that it names."""
+                self.assertEqual(pathlib.Path(words[1]).name, "routine.py")
+
+                def act():
+                    host.use(source if words[1] == "routine.py" else pathlib.Path(words[1]).parent)
+                    routine._utc, sys.stdin = pilot.at(day, time), io.StringIO(text)
+                    return routine.main(["routine.py", *words[2:]])
+                end = sweeping.apart(lambda: host.apart(act), host.out)
+                self.assertEqual(end[0], "returned", end)
+                return end[1], *((host.book / name).read_text(encoding="utf-8").splitlines() for name in ("stdout", "stderr"))
+
+            def follows(blocks, day, time):
+                """The output of each engine command under one heading, which must exit 0. The owner's are left out."""
+                printed = []
+                for (line,) in blocks:
+                    if line.startswith("systemctl"):
+                        continue
+                    if "<rules-hash>" in line:  # looked up as the text says, by a refusal
+                        code, out, err = gives(shlex.split(filled(line, {"<rules-hash>": "0"})), day, time)
+                        self.assertEqual((code, out, len(err)), (1, [], 1))
+                        values["<rules-hash>"] = re.fullmatch(
+                            r"the rules file is not the approved one: at commit [0-9a-f]{40} its hash is ([0-9a-f]{64})", err[0])[1]
+                    code, out, err = gives(shlex.split(filled(line)), day, time, f"{pilot.TOKEN}\n")
+                    self.assertEqual((code, err), (0, []), line)
+                    if "clock add" in line:
+                        values["<id>"], = out
+                    printed.append(out)
+                return printed
+
+            def filled(line, more={}):
+                for name, value in (values | more).items():
+                    line = line.replace(name, str(value))
+                self.assertNotRegex(line, "[<>]")
+                return line
+
+            before = outside()
+            (_, install, _), (_, pause, _), (_, inspect, _), (_, undo, _) = guides.clock_guide("README.md", text)
+            self.assertEqual([len(out) for out in follows(install, 1, "23:30")], [0, 0, 1])
+            host.id = values["<id>"]
+            host.words[host.id] = "<id>"
+            service, timer = ((host.units / f"cleaners-{host.id}.{kind}").read_text(encoding="utf-8")
+                              for kind in ("service", "timer"))
+            self.assertIn("\nOnCalendar=*-*-* 18:00:00 UTC\n", timer)
+            started = shlex.split(re.search(r"^ExecStart=:(.*)$", service, re.M)[1])
+            for day in range(2, 9):  # what the timer starts, seven times
+                self.assertEqual(gives(started, day, "18:00"),
+                                 (0, [f"2026-12-{day:02}T18:00:00+00:00 noop: nothing to report"], []))
+            self.assertEqual(follows(pause, 8, "18:00"), [[], []])
+            shown, (daily,), whole = follows(inspect, 8, "18:00")
+            pair, = json.loads("\n".join(shown))
+            self.assertEqual((pair["id"], pair["paused"], pair["held"]), (host.id, False, False))
+            self.assertEqual(daily, "2026-12-08: 1 of 1 ended with nothing pending, noop 1; 7 of 7 days complete")
+            self.assertEqual((len(whole), whole[-1]), (8, "7 of 7 complete"))
+
+            z0 = host.look()
+            self.assertEqual(follows(undo, 8, "18:01"), [[], []])  # the minute that was used last has passed
+            z5 = copy.deepcopy(z0) | {"copy": None}
+            z5["pairs"][0] |= {"paused": 1, "retired": "2026-12-08T18:01:30+00:00"}
+            for kind in ("service", "timer"):
+                del z5["files"][f"<root>/units/cleaners-<id>.{kind}"]
+            self.same(host.look(), z5)
+            self.assertEqual(os.listdir(host.copy.parent), ["lock"])
+            self.assertEqual(outside(), before)
+            self.assertEqual((shutil.which("systemctl"), called.exists()), (str(host.book / "bin/systemctl"), False))
 
 
 if __name__ == "__main__":

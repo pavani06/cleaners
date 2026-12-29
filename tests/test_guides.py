@@ -3,6 +3,20 @@ import re
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+# The clock guide: its section in each guide with its headings, and the commands that belong under each of them, in order.
+CLOCK = {"README.md": ("Run on a schedule", ["Install", "Pause", "Inspect", "Undo"]),
+         "README.pt-BR.md": ("Rodar por agendamento", ["Instalar", "Pausar", "Conferir", "Desfazer"])}
+STEPS = [["clock engine", "clock token", "clock add", "systemctl --user enable --now"], ["pause", "resume"],
+         ["status", "proof --daily", "proof"], ["pause", "systemctl --user disable --now", "clock remove"]]
+
+
+def clock_guide(name, text):
+    """[(heading, its sh blocks as lists of lines, the other engine commands it names)] of the clock guide in this text."""
+    section = text.split(f"\n## {CLOCK[name][0]}\n")[1].split("\n## ")[0]
+    _, *parts = re.split(r"^### (.+)\n", section, flags=re.M)
+    return [(heading, [[line.strip() for line in block.strip().splitlines()]
+                       for block in re.findall(r"^ *```sh\n(.*?)^ *```$", part, re.M | re.S)],
+             re.findall(r"`(python3 [^`\n]+)`", part)) for heading, part in zip(parts[::2], parts[1::2])]
 
 
 class Guides(unittest.TestCase):
@@ -45,6 +59,38 @@ class Guides(unittest.TestCase):
                 self.assertEqual(len(named), 1)
                 for phrase in ("`.cleaners.toml`", '`inputs = ["github.pulls"]`', "`blocked`"):
                     self.assertIn(phrase, named[0])
+
+    def holds_the_clock_guide(self, name, text):
+        guide = clock_guide(name, text)
+        self.assertEqual([heading for heading, _, _ in guide], CLOCK[name][1])
+        for (_, blocks, _), steps in zip(guide, STEPS):
+            self.assertEqual([len(block) for block in blocks], [1] * len(steps))  # so the owner's are in blocks of their own
+            for (line,), step in zip(blocks, steps):
+                self.assertRegex(line, rf"^(python3 (<home>/engine/<revision>/)?routine\.py )?{step} [^-]")
+
+    def test_both_guides_hold_the_clock_guide(self):
+        commands = []
+        for name, (_, headings) in CLOCK.items():
+            text = (ROOT / name).read_text(encoding="utf-8")
+            self.holds_the_clock_guide(name, text)
+            commands.append([part[1:] for part in clock_guide(name, text)])
+            install, inspect = f"### {headings[0]}\n", f"### {headings[2]}\n"
+            engine, token, add, owner, resume = (
+                re.search(rf"^ *```sh\n[^\n]*{step} [^\n]*\n *```\n", text[text.index(install):], re.M)[0]
+                for step in (*STEPS[0], "resume"))
+            for wrong, near in {
+                    "a step under another heading": text.replace(resume, "").replace(inspect, inspect + resume),
+                    "a heading missing": text.replace(inspect, ""),
+                    "two headings swapped": text.replace(install, "@").replace(inspect, install).replace("@", inspect),
+                    "two steps swapped": text.replace(engine, "@").replace(token, engine).replace("@", token),
+                    "a step missing": text.replace(engine, ""),
+                    "the owner's line in the block of a step": text.replace(owner, "").replace(
+                        add, "\n".join([*add.splitlines()[:2], *owner.splitlines()[1:]]) + "\n")}.items():
+                with self.subTest(name, wrong=wrong):
+                    self.assertNotEqual(near, text)
+                    with self.assertRaises(AssertionError):
+                        self.holds_the_clock_guide(name, near)
+        self.assertEqual(*commands)
 
 
 if __name__ == "__main__":
