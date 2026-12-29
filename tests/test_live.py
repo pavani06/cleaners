@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+import warnings
 from datetime import datetime
 from unittest import mock
 
@@ -79,6 +80,7 @@ class Host(pilot.Base):
         super().__init__()
         self.given, self.name, self.level, self.at, self.rehearsal = given, name, level, at, rehearsal
         self.clean, self.broken, self.finding, self.cases = WORK[name]
+        self.finds = broken
         self.mark = "simulated: " if given else ""
         self.title = f"Cleaner {name}: findings"
         self.body = f"The cleaner `{name}` found 1:\n\n    {self.finding}"
@@ -93,6 +95,7 @@ class Host(pilot.Base):
             folder.mkdir(parents=True)
         self.tool = self.tool.rename(self.home / "engine" / self.version)
         self.use(self.tool)
+        self.planted = cleaner.load_card(name)["cases"]
         (self.tool / "runs").mkdir()
         (self.tool / "runs/ledger.jsonl").touch()
         self.hub.file = self.hub.file.rename(self.book / "hub.json")
@@ -215,7 +218,7 @@ class Host(pilot.Base):
         def watched(name, folder, paths):
             found, target = pathlib.Path(folder, cleaner.INPUT_FOLDER, "github.json"), cleaner.RULES in paths
             case = "the target" if target else next(
-                case for case, content in cleaner.load_card(name)["cases"].items() if content["files"] == {
+                case for case, content in self.planted.items() if content["files"] == {
                     path: pathlib.Path(folder, path).read_text(encoding="utf-8") for path in paths})
             with open(self.starts, "a", encoding="utf-8") as file:
                 file.write(json.dumps([name, case, "caged" if getattr(cleaner, "CAGED", False) else "not caged",
@@ -269,6 +272,8 @@ class Host(pilot.Base):
         with routine._state(self.state) as folder, contextlib.closing(sqlite3.connect(":memory:")) as db:
             db.deserialize((self.state / "routine.db").read_bytes())
             db.row_factory = sqlite3.Row
+            for table in routine.NEWER:  # as the engine loads an older state
+                db.execute(table)
             rows = {table: [dict(row) for row in db.execute(f"SELECT * FROM {table}")]
                     for table in ("pairs", "clocks", "slots", "starts")}
             writes = {row["slot"]: routine._writes(folder, db, row["pair"], row["slot"]) for row in rows["starts"]}
@@ -347,15 +352,16 @@ class Host(pilot.Base):
              "writes": writes} if answered else {})
 
     def ends(self, before, state, line=None, words=None, note=False, detectors=None, requests=(), report=None, record=True,
-             start=None, told=None, row=None, mode=0o600):
-        """The look before, with what a run that ended like this changes. The words of the table are methods below."""
+             start=None, told=None):
+        """The look before, with what a run that ended like this changes. The words of the table are methods below. note is
+        True, or the text of one that is there in part."""
         look, slot = copy.deepcopy(before), self.slot()
         sent = {"created": "attempted", "uncertain": "attempted", "started": None}.get(state, "not_sent")
         reason = "" if state == "started" else self.mark + (words or SAID[state])
         look |= {"exit": told or ["returned", {"slot": slot, "state": state, "reason": reason, "simulated": self.given}],
                  "out": [], "err": [], "alive": 0}
         look["slots"][slot] = {"pair": "<id>", "slot": slot, "state": state, "reason": reason, "transmission": sent,
-                               "hold": int(state in ("started", "uncertain")), "resolution": None, "evidence": None} | (row or {})
+                               "hold": int(state in ("started", "uncertain")), "resolution": None, "evidence": None}
         clocked = not self.rehearsal
         start = {"pair": "<id>", "slot": slot, "began": f"{slot[:17]}30+00:00", "revision": "<version>" if clocked else None,
                  "destination": ("simulated" if self.given else "live") if clocked else None, "at_tip": None, "writes": 0,
@@ -373,8 +379,8 @@ class Host(pilot.Base):
             added[f"{self.id}.report"] = None
         for name, text in added.items():
             look["files"][f"<root>/home/state/<version>/{name.replace(self.id, '<id>')}"] = ["0o600", text]
-        if note:
-            name = f"{repo['repo'].rpartition('/')[0].rpartition('/')[2]}-one-{self.name}.txt"
+        if note is not False:
+            name = f"{'-'.join(repo['repo'].split('/')[-2:])}-{self.name}.txt"
             look["notes"]["<version>"].append([name, self.finding + "\n" if note is True else note])
             mode = oct(0o666 & ~self.umask())
             look["files"][f"<root>/home/engine/<version>/runs/{name}"] = [mode, None]
@@ -398,17 +404,17 @@ class Host(pilot.Base):
         return self.ends(before, "noop", "noop", start={"at_tip": at_tip} | more.pop("start", {}), **more)
 
     def created(self, before, shown=(), number=1, reply=..., line="reported", known="reply", writes=1, there=True, start=None,
-                got=...):
+                got=..., **more):
         """number is the new issue's. got is what came back when it is not the reply."""
         made = self.issue(number)
         reply = made if reply is ... else reply
         return self.ends(before, "created", line, note=True, report=self.report(reply, writes),
                          requests=self.sent(shown, reply if got is ... else got, [made, *shown], there),
-                         start={"writes": writes, "known_by": known} | (start or {}))
+                         start={"writes": writes, "known_by": known} | (start or {}), **more)
 
-    def uncertain(self, before, line, reply, after, there=True):
+    def uncertain(self, before, line, reply, after, **more):
         return self.ends(before, "uncertain", line, note=True, report=self.report(reply), requests=self.sent((), reply, after),
-                         start={"writes": 1})
+                         start={"writes": 1}, **more)
 
     def refused(self, before, state, line, requests):
         return self.ends(before, state, line, note=True, requests=requests)
@@ -663,6 +669,16 @@ class Copies(Rows):
                 self.assertEqual(host.history(host.id, 2), credit)
 
 
+    def test_a_state_from_before_the_two_tables_goes_on(self):
+        with contextlib.closing(Host(broken=False)) as host:
+            with contextlib.closing(sqlite3.connect(host.state / "routine.db")) as db:
+                db.execute("DROP TABLE clocks")
+                db.execute("DROP TABLE starts")
+            before = host.look()
+            self.assertEqual((before["clocks"], before["starts"]), ([], {}))
+            self.same(host.left(host.run()), host.noop(before))
+
+
 class Minutes(Rows):
     def test_m3_the_minute_ends_before_the_last_check_or_after_the_dispatch(self):
         for host in self.shapes(broken=False):
@@ -702,6 +718,361 @@ class Minutes(Rows):
         self.assertEqual(github.writes, 0)
         github("POST", "/x", pilot.TOKEN, {})
         self.assertEqual(github.writes, 1)
+
+
+
+# The sweeps: a failure at each call of a run, or of `clock settle`, through test_sweep's helper
+
+
+class Failing(sweeping.Stage):
+    """One run on F, on the live shape, and then the next. first and last are the calls between which one fails. reply is what
+    the destination answers to the write."""
+    modules = (*sweeping.Stage.modules, inputs)
+
+    def __init__(self, first=None, last=None, reply=None, broken=True):
+        self.host, self.first, self.last = Host(broken, name="look"), first, last
+        if reply:
+            self.host.reply = lambda made: reply(self.host)
+        self.out = self.host.out
+        self.prepare()
+        self.kept = {folder: self.read(folder) for folder in (self.host.state, self.host.tool / "runs")}
+        self.book = {file: file.read_bytes() for file in (self.host.hub.file, self.host.starts)}
+
+    def prepare(self):
+        """What was there before the act."""
+
+    def read(self, folder):
+        return {file.name: file.read_bytes() for file in folder.iterdir()}
+
+    def begin(self, function, called):
+        return (function, called) == ("routine.run_due", "_record")
+
+    def only(self, calls):
+        names = [call[:2] for call in calls]
+        return range(names.index(self.first) if self.first else 0, names.index(self.last) if self.last else len(calls))
+
+    def note(self):
+        within, frame, files = [], sys._getframe(), {module.__file__ for module in self.modules}
+        while frame := frame.f_back:
+            if frame.f_code.co_filename in files:
+                within.append(frame.f_code.co_name)
+        return {"within": within} | self.host.plain(self.host.records())
+
+    def reset(self):
+        for folder, files in self.kept.items():
+            shutil.rmtree(folder)
+            folder.mkdir(0o700 if folder == self.host.state else 0o777)
+            for name, data in files.items():
+                (folder / name).write_bytes(data)
+                if folder == self.host.state:
+                    (folder / name).chmod(0o600)
+        for file, data in self.book.items():
+            file.write_bytes(data)
+
+    def quiet(self):
+        """What a failure leaves open makes Python itself complain, and that is no line of the engine."""
+        sys.unraisablehook = lambda *_: None
+        warnings.simplefilter("ignore", ResourceWarning)
+
+    def act(self):
+        self.quiet()
+        return self.host.apart(self.host.run())
+
+    def next(self):
+        return self.host.run(3)
+
+    def facts(self, end):
+        self.host.day = 2
+        return [self.host.look(end), self.host.left(self.next())]
+
+    def close(self):
+        self.host.close()
+
+
+class Settling(Failing):
+    """`clock settle` on S12's slot, once its issue is there, and again."""
+
+    def prepare(self):
+        self.host.makes = False
+        self.host.left(self.host.run())
+        self.host.there(self.host.issue())
+
+    def begin(self, function, called):
+        return True
+
+    def act(self):
+        self.quiet()
+        return self.host.apart(self.host.settle())
+
+    next = lambda self: self.host.settle()  # noqa: E731
+
+
+def tidy(look):
+    """The look without what a cut save leaves beside its file, and how many of those there are."""
+    left = [name for name in look["files"] if re.fullmatch(r"<root>/home/state/<version>/(routine|<id>\.\w+)\.new", name)]
+    return look | {"files": {name: file for name, file in look["files"].items() if name not in left}}, len(left)
+
+
+SENT_AT, STORED = ("cleaner.github", "sent"), ("noop", "created", "uncertain")
+REFUSES, RAISES, INTENT = cleaner.Occupied, ["raised"], ("routine.record", "_save")
+# What is put back after a run. An error there changes nothing.
+CLOSING = ("routine._confined", "dup2"), ("routine._confined", "close"), ("routine._attempt", "close")
+# On the first attempt of all there is no record of them, so a missing-file error at these says what is so.
+NO_ATTEMPTS = ("routine._attempts", "stat"), ("routine._absent", "stat")
+# Why a slot may end blocked for an error that is caught before the check: at the target, and in the attempt.
+AT_THE_TARGET = (routine.MOVED, "not the root of a git repository", "no rules file", "unreadable rules file",
+                 "the rules file is not TOML", "invalid rules file")
+IN_THE_ATTEMPT = (sweeping.NOT_ALLOWED, sweeping.OUTSIDE, sweeping.UNREADABLE)
+
+
+class Table:
+    """What section W of the table says of each trial: the looks that may follow a failure at one call. How far the run was
+    comes from the disk and the destination just before that call; what is there by then comes from the end without a failure.
+    """
+
+    def __init__(self, host, calls, reply=None, known="reply", line="reported"):
+        """known is how a later read knows the issue by this reply, None when the reply rules it out."""
+        self.host, self.known, self.before = host, known, host.look()
+        self.reply = reply(host) if reply else host.issue()
+        self.names = [call[:2] for call, _ in calls]
+        self.line = line
+        self.whole = self.final(line) if host.finds else host.noop(self.before)
+
+    def at(self, *name, after=0):
+        return self.names.index(name, after)
+
+    def final(self, line, before=None, **more):
+        """The run whose reply was kept."""
+        host, made, before = self.host, self.host.issue(), before or self.before
+        if self.known:
+            return host.created(before, reply=self.reply, line=line, known=self.known, **more)
+        return host.uncertain(before, line, self.reply, [made], **more)
+
+    def requests(self, note):
+        """Those of the whole run up to here. The last one may have no answer yet."""
+        made = copy.deepcopy(self.whole["requests"][:len(note["requests"])])
+        if made and note["requests"][-1][5] is None:
+            made[-1][5] = None
+        return made
+
+    def far(self, note):
+        """What is there of the whole run, as arguments of ends."""
+        slot, host = self.host.slot(), self.host
+        notes, start = note["notes"]["<version>"], note["starts"][slot]
+        report = note["report"] and (host.report(self.reply) if "claimed" in note["report"] else host.report(answered=False))
+        return {"detectors": self.whole["detectors"][:len(note["detectors"])], "requests": self.requests(note),
+                "note": (notes[0][1] and True) if notes else False, "record": slot in note["attempts"], "report": report,
+                "start": {name: self.whole["starts"][slot][name] if start[name] is not None else None
+                          for name in ("began", "allowed")}}
+
+    def interrupted(self, note, told):
+        far, report = self.far(note), note["report"]
+        lined = note["ledger"]["<version>"] and self.line
+        return self.host.interrupted(self.before, told, line=lined or None,
+                                     proof=1 if report and "claimed" in report else None if report else 0, **far)
+
+    def ends(self, number, call, note, how):
+        """Every look that the table allows, one for each way in which the engine may handle this error."""
+        host, slot, told = self.host, self.host.slot(), ["killed"] if how == KILL else RAISES
+        row = note["slots"].get(slot)
+        if sweeping.free(call, note, how) or how is FileNotFoundError and call[:2] in NO_ATTEMPTS:
+            return [self.whole]
+        if not row:  # W3, before the rename
+            look = copy.deepcopy(self.before) | {"exit": told}
+            look["files"]["<root>/home/state/<version>/<id>.lock"] = ["0o600", ""]
+            return [look]
+        if row["state"] in STORED:  # W9
+            return [self.whole | {"exit": told}] + ([self.whole] if how != KILL else [])
+        cut = self.interrupted(note, told)
+        if how == KILL:
+            return [cut]
+        far, start = self.far(note), note["starts"][slot]
+        if start["began"] is None:  # W3, up to the rename of the dispatch's save
+            return [cut] + [host.ends(self.before, "blocked", words=words, **far) for words in AT_THE_TARGET]
+        run = self.at("routine._attempt", "run_one")
+        if number == run:
+            return self.escaped(how, far, note)
+        if number < run:  # W3, that save's end; W4, of which only the allowance's save is this step's
+            return [cut] + [host.ends(self.before, "blocked", words=words, **far) for words in IN_THE_ATTEMPT]
+        if not far["record"]:
+            return self.check(number, call, note, how, far)
+        if not self.host.finds:  # W5c on C
+            if call[:2] in CLOSING:
+                return [self.whole]
+            return [cut] if number >= self.at("routine._attempt", "suppress") else self.escaped(
+                how, far, note, late=number > self.at("cleaner.run_one", "write"))
+        if number < self.at("cleaner.run_one", "open_issue"):  # W5c
+            return self.escaped(how, far, note)
+        return self.sending(number, call, note, how, far, cut)
+
+    def escaped(self, how, far, note, late=False):
+        """An error that leaves run_one before anything was sent. late: the ledger's line was handed over, and is on disk when
+        the file is closed, whenever that is."""
+        lines = [self.line] if note["ledger"]["<version>"] else [None, self.line] if late else [None]
+        state, words = ("blocked", sweeping.TAKEN) if how is REFUSES else ("failed", None)
+        notes = {far.pop("note")}
+        notes |= {True} if notes == {""} else set()  # the same of the note
+        return [self.host.ends(self.before, state, line, words=words, note=note, **far) for line in lines for note in notes]
+
+    def check(self, number, call, note, how, far):
+        """W5a and W5b."""
+        host, planted = self.host, self.host.detected()[:-1]
+        now = self.at("cleaner.run_one", "now")
+        if number >= now:
+            if sweeping.unversioned(call, note, how):
+                return [self.final(self.line, record={"version": "unknown", "evidence": False}) if host.finds
+                        else host.noop(self.before, record={"version": "unknown", "evidence": False})]
+            if sweeping.unnamed(call, note, how):
+                record = {"repo": "local/<version>", "evidence": False}
+                return [host.ends(self.before, "blocked", "blocked", note=True, record=record) if host.finds
+                        else host.noop(self.before, record=record)]
+            return self.escaped(how, far, note)
+        guarded = self.at("cleaner.run_one", "committed_names") <= number < self.at("cleaner.run_one", "detect")
+        if how is RuntimeError and not guarded:
+            return self.escaped(how, far, note)
+        far |= {"record": True, "note": number == now - 1 and host.finds}  # when the copy could not be removed
+        ran = [far.pop("detectors")]
+        if how is REFUSES and "run_cases" in note["within"] or call[:2] == ("cleaner.run_cases", "detect"):
+            # A refusal of one planted case is that case's answer, and the others run.
+            ran += [planted, *([one for one in planted if one != case] for case in planted)]
+        return [host.ends(self.before, "failed", "failed", detectors=detectors, **far) for detectors in ran]
+
+    def said(self, number, call, note, how):
+        """The ledger's lines that an error may leave between open_issue's start and the line."""
+        if note["ledger"]["<version>"]:
+            return [self.line]
+        opened = self.at("cleaner.run_one", "open_issue")
+        # The last call that run_one's handler for open_issue's refusals covers. A line of failed means that it was in there.
+        last = (self.at("cleaner.run_one", "print", after=opened) if self.line == "reported"
+                else self.at("cleaner.run_one", "str", after=opened) - 1)
+        if number <= last:
+            return (["blocked"] if how is REFUSES or "record" in (*note["within"], call[1])
+                    else ["failed"] if call[0] == "cleaner.github" and how is not RuntimeError else [None])
+        return [None, self.line] if number > self.at("cleaner.run_one", "write", after=opened) else [None]
+
+    def sending(self, number, call, note, how, far, cut):
+        """W5d to W8."""
+        host, function = self.host, call[0]
+        lines, saving = self.said(number, call, note, how), "_save" in note["within"] or call[1] == "_save"
+        if not note["report"] or "record" in note["within"]:
+            return [host.ends(self.before, "blocked" if line == "blocked" else "failed", line, **far | {"report": None})
+                    for line in lines]
+        posted, claimed = note["requests"][-1][0] == "POST", "claimed" in note["report"]
+        if claimed:
+            if saving or sweeping.confirming(call, note):
+                return [host.ends(self.before, "uncertain", self.line, **far | {"start": far["start"] | {"writes": 1}})]
+            return [self.whole] if call[:2] in CLOSING else [cut]
+        writes = 1 if posted and call[:2] != SENT_AT else 0 if function == "delivery.transport" else None
+        if not posted:
+            return [host.ends(self.before, "uncertain", line, note=True, report=host.report(None, writes),
+                              start={"writes": writes}, requests=host.sent(there=False)) for line in lines]
+        if function == "cleaner.github":
+            return [host.created(self.before, reply=None, line=line, known="text", writes=writes,
+                                 got=note["requests"][-1][5] and self.reply) for line in lines]
+        if function == "delivery.transport":
+            return [host.ends(self.before, "uncertain", line, note=True, report=host.report(None) | {"claimed": None},
+                              start={"writes": 1}, requests=host.sent((), self.reply, [host.issue()])) for line in lines]
+        if saving and note["ledger"]["<version>"]:
+            return [host.ends(self.before, "uncertain", self.line, **far | {"report": None,
+                                                                          "start": far["start"] | {"writes": 1}})]
+        return [self.final(line) for line in lines]
+
+    def next(self, look):
+        """The next day's run, after this look."""
+        host, slot = self.host, self.host.slot()
+        host.day, before = 3, copy.deepcopy(look)
+        try:
+            if slot not in look["slots"]:
+                before["slots"][slot] = {"pair": "<id>", "slot": slot, "state": "missed", "reason": "", "transmission": None,
+                                         "hold": 0, "resolution": None, "evidence": None}
+            elif look["slots"][slot]["hold"]:
+                return host.not_started(before)
+            if not host.finds:
+                return host.noop(before)
+            there = any(request[0] == "POST" for request in look["requests"])
+            return host.reused(before, host.issue()) if there else self.final(self.line, before)
+        finally:
+            host.day = 2
+
+
+class Failures(Rows):
+    """W, with one trial for each call and failure."""
+
+    def sweep(self, make, hows=sweeping.HOWS, **more):
+        """Compares each trial, and the run after it, with the table. Returns the calls."""
+        calls, whole, trials = sweeping.sweep(make, hows)
+        with contextlib.closing(make()) as stage:
+            table, wrong = Table(stage.host, calls, **more), []
+            self.assertEqual(differs(whole, [table.whole, table.next(table.whole)]), [])
+            for number, how, (first, then) in trials:
+                call, note = calls[number]
+                (first, left), (then, _) = tidy(first), tidy(then)
+                first["exit"] = first["exit"][:1] if first["exit"][0] == "raised" else first["exit"]
+                ends = [differs(first, end) for end in table.ends(number, call, note, how)]
+                saving = {"_save", "_write"} & {*note["within"], call[1]}
+                later = differs(then, table.next(first))
+                if all(ends) or later or left > bool(saving):
+                    wrong.append([number, call[:2], getattr(how, "__name__", how), left, min(ends, key=len), later])
+        self.assertEqual(wrong[:4], [], f"{len(wrong)} of {len(trials)} trials ended otherwise")
+        return [call[:2] for call, _ in calls]
+
+    def test_w3_the_save_that_takes_the_slot_and_the_dispatch(self):
+        self.sweep(lambda: Failing(last=("routine._attempt", "_notes")))
+
+    def test_w5_the_check_the_records_and_the_reads_before_the_send(self):
+        self.sweep(lambda: Failing(("routine._attempt", "run_one"), INTENT))
+
+    def test_w5_a_run_that_finds_nothing(self):
+        self.sweep(lambda: Failing(("cleaner.run_one", "now"), broken=False), line="noop")
+
+    def test_w6_to_w9_from_the_intent_to_the_end(self):
+        self.sweep(lambda: Failing(INTENT))
+
+    def test_w7_a_reply_that_names_another_issue(self):
+        def reply(host):
+            return host.issue() | {"node_id": "I_another"}
+        self.sweep(lambda: Failing(INTENT, reply=reply), reply=reply, known=None)
+
+    def test_w7_a_reply_without_a_number_that_names_the_issue(self):
+        def reply(host):
+            return {"node_id": host.issue()["node_id"]}
+        self.sweep(lambda: Failing(INTENT, reply=reply), reply=reply, line="failed")
+
+    def test_w7_a_reply_that_is_no_object(self):
+        def reply(host):
+            return ["x"]
+        self.sweep(lambda: Failing(INTENT, reply=reply), reply=reply, known="text", line="failed")
+
+    def test_w10_the_settling_of_a_lost_reply(self):
+        calls, (whole, again), trials = sweeping.sweep(Settling)
+        with contextlib.closing(Settling()) as stage:
+            host = stage.host
+            before, shown = host.look(), [host.issue()]
+            settled = host.settled(before, shown, "text")
+            nothing = {"exit": ["raised", "Refused"]}  # no slot is held
+            self.assertEqual(differs([whole, again], [settled, settled | nothing]), [])
+            wrong = []
+            for number, how, (first, then) in trials:
+                call, note = calls[number]
+                (first, left), (then, _) = tidy(first), tidy(then)
+                first["exit"] = first["exit"][:1] if first["exit"][0] == "raised" else first["exit"]
+                told, held = {"exit": ["killed"] if how == KILL else RAISES}, note["slots"][host.slot()]["hold"]
+                asked = {"requests": settled["requests"][:len(note["requests"])]}
+                if len(note["requests"]) > len(before["requests"]) and note["requests"][-1][5] is None:
+                    asked["requests"] = [*asked["requests"][:-1], [*asked["requests"][-1][:5], None]]
+                if how != KILL and sweeping.free(call, note, how):
+                    end = settled
+                elif not held:  # after the rename of its save
+                    end = settled | told
+                elif how != KILL and sweeping.confirming(call, note):  # the read did not confirm it
+                    end = host.settled(before, []) | asked
+                else:
+                    end = before | asked | told
+                later = differs(then, settled | nothing | {"requests": first["requests"]} if first["slots"] == settled["slots"]
+                                else host.settled(first, shown, "text"))
+                if differs(first, end) or later or left > ("_write" in (*note["within"], call[1])):
+                    wrong.append([number, call[:2], getattr(how, "__name__", how), left, differs(first, end), later])
+        self.assertEqual(wrong[:4], [], f"{len(wrong)} of {len(trials)} trials ended otherwise")
 
 
 if __name__ == "__main__":
