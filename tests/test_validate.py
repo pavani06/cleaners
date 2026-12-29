@@ -42,6 +42,39 @@ class Rules(unittest.TestCase):
                 with self.subTest(key=key, value=value):
                     self.assertIn(key + ": must be", str(rules(base + f"{key}={value}\noutputs={{issue=1,label=1}}")))
 
+    ALONE = '[privacy]\nproviders = ["claude"]\n[cleaners.a]\nenabled = {}\nlevel = "{}"\ninputs = {}\n'
+    NAMES = ["github.pulls", "github.issues", "github.milestones", "github.branches"]
+
+    def test_v1_inputs_takes_the_four_names(self):
+        for level in ("shadow", "report", "propose", "merge-delayed", "merge-silent"):
+            for enabled in ("true", "false"):
+                for names in ([], *([name] for name in self.NAMES), self.NAMES):
+                    with self.subTest(level=level, enabled=enabled, names=names):
+                        self.assertEqual(rules(self.ALONE.format(enabled, level, names)), [])
+
+    def test_v2_inputs_refuses_anything_else(self):
+        fault = ("cleaners.a.inputs: must be a list from "
+                 "('github.pulls', 'github.issues', 'github.milestones', 'github.branches')")
+        for enabled in ("true", "false"):
+            for bad in (["github.checks"], ["github.pull"], ["pulls"], ["GitHub.pulls"], ["github.*"], [""], [1],
+                        [["github.pulls"]], ["github.pulls", "github.checks"], "'github.pulls'", "true", "1",
+                        "{ pulls = true }"):
+                with self.subTest(enabled=enabled, bad=bad):
+                    self.assertEqual(rules(self.ALONE.format(enabled, "shadow", bad)), [fault])
+
+    def test_v3_a_file_without_inputs_stays_valid_and_lists_nothing(self):
+        base = EXAMPLE.split("\n[cleaners.stale-pr]")[0]
+        read = tomllib.loads(base)
+        self.assertEqual([sorted(table) for table in (read, read["paths"], read["privacy"], read["cleaners"]["docs-refs"])],
+                         [["cleaners", "paths", "privacy"], ["allow", "protected"], ["never_read", "providers"],
+                          ["enabled", "issue_label", "issue_note", "level", "outputs", "schedule"]])
+        for more, lacks in (("", self.NAMES), ("inputs = []\n", self.NAMES), (f"inputs = {self.NAMES[:3]}\n", self.NAMES[3:])):
+            with self.subTest(more):
+                self.assertEqual(rules(base + more), [])
+                rule = tomllib.loads(base + more)["cleaners"]["docs-refs"]
+                self.assertEqual(validate.unlisted(rule, self.NAMES), lacks)
+                self.assertEqual(validate.unlisted(rule, []), [])
+
     def test_faults(self):
         cases = {
             "unknown level": (EXAMPLE.replace('"report"', '"boss"'), "cleaners.docs-refs.level"),

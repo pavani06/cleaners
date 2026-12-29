@@ -15,6 +15,7 @@ from datetime import datetime
 LEVELS = ("shadow", "report", "propose", "merge-delayed", "merge-silent")
 OUTPUTS = ("issue", "comment", "label", "pr")
 PROVIDERS = ("claude", "codex")
+INPUTS = ("github.pulls", "github.issues", "github.milestones", "github.branches")  # what may be collected of GitHub
 OUTCOMES = ("noop", "reported", "proposed", "merged", "blocked", "failed")
 ID = re.compile(r"[a-z][a-z0-9-]*")
 REPO = re.compile(r"local/[\w.-]+|[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[\w.-]+){2,}")
@@ -102,7 +103,8 @@ def check_rules(data):
                   "issue_note": (_issue_note, "nonblank printable text with optional line breaks"),
                   "issue_label": (lambda v: _text(v) and re.fullmatch(r"[A-Za-z0-9_-]+", v),
                                   "one label name using A-Z, a-z, digits, _ or -"),
-                  "outputs": outputs}
+                  "outputs": outputs,
+                  "inputs": (lambda v: _texts(v) and set(v) <= set(INPUTS), f"a list from {INPUTS}")}
         if not _fields(errors, where, cleaner, checks, ["enabled", "level"]):
             continue
         written = cleaner.get("outputs")
@@ -119,6 +121,11 @@ def check_rules(data):
             if "issue_label" in cleaner and "label" not in written:
                 errors.append(f"{where}.issue_label: needs a positive outputs.label")
     return errors
+
+
+def unlisted(rule, needs):
+    """The names in needs that this cleaner's rules do not list: all of them when the rules have no `inputs`."""
+    return [need for need in needs if need not in rule.get("inputs", ())]
 
 
 def _contradictions(entry):
