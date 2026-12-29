@@ -2298,6 +2298,28 @@ class Inputs(Base):
                 self.enable(*order, level=level)
                 self.assertTurns({name: self.CARDS[name] for name in order}, {}, level=level)
 
+    def test_x1_one_error_while_a_failure_gets_its_reason(self):
+        """A planted case comes out wrong, which is no error, and then any call of that turn fails with the token in its text."""
+        self.quick(found="")
+        self.look("needs", ["github.pulls"], card=self.REFUSES)
+        self.look("plain")
+        self.enable("needs", "plain")
+        after = Turn("plain", "noop", gets=[])
+        own, places = "it fails its own cases (refused); see: python3 cleaner.py test needs", {}
+        for _ in range(2):
+            places.clear()
+            self.fresh()
+            self.assertLeft(Turn("needs", "failed", why=own), after, run=lambda: self.swept(self.command, places))
+        mine = [place for place in places if place[0] == "needs"]
+        # The turn goes on to its record, which is not in the stretch.
+        mine = mine[:next(index for index, place in enumerate(mine) if (place[2], place[4]) == ("run_one", "now"))]
+        self.assertReaches(mine, ("run_cases", "detect"), ("run_one", "get"), ("run_one", "map", type))
+        for place, error in itertools.product(mine, (OSError, RuntimeError)):
+            with self.subTest(place, error=error), warnings.catch_warnings(action="ignore", category=ResourceWarning):
+                self.fresh()
+                self.assertLeft(Turn("needs", "failed", why=error.__name__), after,
+                                run=lambda: self.swept(self.command, {}, place, lambda: error(f"with {TOKEN} in it")))
+
     def test_n3_an_error_before_the_first_turn(self):
         self.look("needs", ["github.pulls"])
         self.look("plain")
