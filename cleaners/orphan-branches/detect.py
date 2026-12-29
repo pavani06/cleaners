@@ -6,6 +6,12 @@ any other exit means it could not check.
 import json
 import sys
 
+
+def visible(name):
+    """The name with each character that would break the line as its escape: git accepts U+0085, U+2028 and U+2029."""
+    return "".join(ascii(char)[1:-1] if char.splitlines() != [char] else char for char in name)
+
+
 try:
     with open(".cleaners-input/github.json", encoding="utf-8") as file:
         snapshot = json.load(file)
@@ -27,4 +33,5 @@ for branch in snapshot["branches"]:
     merged = [pull for pull in branch["pulls"] if pull["state"] == "merged"]
     # A branch that several merged pull requests came from is one somebody keeps on purpose.
     if len(merged) == 1 and merged[0]["head_sha"] == branch["sha"] and merged[0]["base_ref"] == default:
-        print(f"branch {branch['name']}: landed in {default} by pr#{merged[0]['number']}, no commit since")
+        name, target = visible(branch["name"]), visible(default)
+        print(f"branch {name}: landed in {target} by pr#{merged[0]['number']}, no commit since")
