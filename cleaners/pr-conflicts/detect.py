@@ -1,9 +1,29 @@
-"""Print one line per problem found; print nothing when there is none.
+"""Print each open pull request, out of draft, that GitHub reports in conflict with its base branch.
 
-Runs in a copy of the target repo that holds only the files it may read. stdin lists every tracked path, one per line,
-those left out of the copy included. Exit 0 when the check ran; any other exit means it could not check.
+Reads the GitHub snapshot in the working folder. Any exit but 0 means it could not check, and prints no finding.
 """
+import json
 import sys
 
-paths = sys.stdin.read().splitlines()
-sys.exit("write the detector")
+SNAPSHOT = ".cleaners-input/github.json"
+
+try:
+    with open(SNAPSHOT, encoding="utf-8") as file:
+        snapshot = json.load(file)
+except (OSError, ValueError) as error:
+    sys.exit(f"no readable GitHub snapshot at {SNAPSHOT}: {error}")
+if snapshot.get("schema") != "cleaners.github/1":
+    sys.exit(f"{SNAPSHOT} is not in the format cleaners.github/1")
+if "pulls" not in snapshot:
+    sys.exit(f"{SNAPSHOT} has no pulls section: the pull requests were not collected")
+
+found = []
+for pull in snapshot["pulls"]:
+    state = pull.get("mergeable")
+    if pull["draft"] or state == "mergeable":
+        continue  # a draft does not ask to merge yet, whatever its state
+    if state != "conflicting":  # silence here would be a wrong "clean"
+        sys.exit(f"cannot tell if pr#{pull['number']} conflicts: its merge state is {state!r}")
+    found.append(f"pr#{pull['number']}: conflicts with {pull['base_ref']}")
+for line in found:
+    print(line)
