@@ -1,0 +1,144 @@
+# What this cleaner looks for, in one sentence.
+problem = "A branch whose only merged pull request went into the default branch and took its last commit, with no open pull request from it or onto it, the default branch and protected branches aside."
+# The sections of the GitHub snapshot, .cleaners-input/github.json, it needs.
+inputs = ["github.branches", "github.pulls"]
+
+# Beside the landed branch, one that landed and then got a commit.
+[cases.landed]
+expected = ["branch task/done: landed in main by pr#12, no commit since"]
+[cases.landed.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "main",
+ "pulls": [],
+ "branches": [
+  {"name": "main", "sha": "aaaa", "ahead": 0, "behind": 0, "protected": false, "pulls": []},
+  {"name": "task/done", "sha": "bbbb", "ahead": 3, "behind": 9, "protected": false,
+   "pulls": [{"number": 12, "state": "merged", "head_sha": "bbbb", "base_ref": "main", "merged_at": "2026-01-05T10:00:00Z"}]},
+  {"name": "task/moved-on", "sha": "cccc", "ahead": 4, "behind": 9, "protected": false,
+   "pulls": [{"number": 11, "state": "merged", "head_sha": "c0c0", "base_ref": "main", "merged_at": "2026-01-04T10:00:00Z"}]}]}
+'''
+
+# A closed pull request beside the merged one changes nothing, before or after it. Beside them, a branch whose last
+# commit went into the closed one: that commit never landed.
+[cases.landed_beside_a_closed_one]
+expected = [
+  "branch task/second-try: landed in main by pr#5, no commit since",
+  "branch task/reopened-by-mistake: landed in main by pr#6, no commit since",
+]
+[cases.landed_beside_a_closed_one.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "main",
+ "pulls": [],
+ "branches": [
+  {"name": "main", "sha": "aaaa", "ahead": 0, "behind": 0, "protected": false, "pulls": []},
+  {"name": "task/second-try", "sha": "bbbb", "ahead": 3, "behind": 9, "protected": false,
+   "pulls": [{"number": 4, "state": "closed", "head_sha": "b0b0", "base_ref": "main", "merged_at": null},
+             {"number": 5, "state": "merged", "head_sha": "bbbb", "base_ref": "main", "merged_at": "2026-01-05T10:00:00Z"}]},
+  {"name": "task/reopened-by-mistake", "sha": "cccc", "ahead": 1, "behind": 8, "protected": false,
+   "pulls": [{"number": 6, "state": "merged", "head_sha": "cccc", "base_ref": "main", "merged_at": "2026-01-06T10:00:00Z"},
+             {"number": 7, "state": "closed", "head_sha": "cccc", "base_ref": "main", "merged_at": null}]},
+  {"name": "task/last-commit-closed", "sha": "dddd", "ahead": 2, "behind": 7, "protected": false,
+   "pulls": [{"number": 8, "state": "merged", "head_sha": "d0d0", "base_ref": "main", "merged_at": "2026-01-07T10:00:00Z"},
+             {"number": 9, "state": "closed", "head_sha": "dddd", "base_ref": "main", "merged_at": null}]}]}
+'''
+
+# GitHub could not compare these branches with the default one, which is not called main here. Beside the landed one,
+# a branch merged into a main that is not the default.
+[cases.landed_not_compared]
+expected = ["branch task/done: landed in trunk by pr#12, no commit since"]
+[cases.landed_not_compared.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "trunk",
+ "pulls": [],
+ "branches": [
+  {"name": "trunk", "sha": "aaaa", "ahead": 0, "behind": 0, "protected": false, "pulls": []},
+  {"name": "main", "sha": "a0a0", "ahead": null, "behind": null, "protected": false, "pulls": []},
+  {"name": "task/done", "sha": "bbbb", "ahead": null, "behind": null, "protected": false,
+   "pulls": [{"number": 12, "state": "merged", "head_sha": "bbbb", "base_ref": "trunk", "merged_at": "2026-01-05T10:00:00Z"}]},
+  {"name": "task/into-old-main", "sha": "cccc", "ahead": null, "behind": null, "protected": false,
+   "pulls": [{"number": 11, "state": "merged", "head_sha": "cccc", "base_ref": "main", "merged_at": "2026-01-04T10:00:00Z"}]}]}
+'''
+
+# Near misses. Trap: the branch may hold the only copy of some work. In order: a commit after the merge; its only pull
+# request closed unmerged; no pull request yet; created a minute ago, so level with the default branch.
+[cases.still_holds_work]
+expected = []
+[cases.still_holds_work.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "main",
+ "pulls": [],
+ "branches": [
+  {"name": "main", "sha": "aaaa", "ahead": 0, "behind": 0, "protected": false, "pulls": []},
+  {"name": "task/moved-on", "sha": "bbbb", "ahead": 4, "behind": 9, "protected": false,
+   "pulls": [{"number": 1, "state": "merged", "head_sha": "b0b0", "base_ref": "main", "merged_at": "2026-01-05T10:00:00Z"}]},
+  {"name": "task/closed-unmerged", "sha": "cccc", "ahead": 2, "behind": 11, "protected": false,
+   "pulls": [{"number": 2, "state": "closed", "head_sha": "cccc", "base_ref": "main", "merged_at": null}]},
+  {"name": "task/no-pull-yet", "sha": "dddd", "ahead": 1, "behind": 0, "protected": false, "pulls": []},
+  {"name": "task/just-created", "sha": "aaaa", "ahead": 0, "behind": 0, "protected": false, "pulls": []}]}
+'''
+
+# Near misses. Trap: an open pull request still needs the branch. In order: its own, not merged yet; its own, opened
+# after another one landed the same commit; another branch's, built on this one after it landed.
+[cases.still_in_review]
+expected = []
+[cases.still_in_review.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "main",
+ "pulls": [
+  {"number": 3, "draft": false, "head_ref": "task/in-review", "head_sha": "bbbb", "base_ref": "main"},
+  {"number": 5, "draft": false, "head_ref": "task/landed-and-open", "head_sha": "cccc", "base_ref": "release"},
+  {"number": 7, "draft": true, "head_ref": "task/stack-top", "head_sha": "eeee", "base_ref": "task/stack-base"}],
+ "branches": [
+  {"name": "main", "sha": "aaaa", "ahead": 0, "behind": 0, "protected": false, "pulls": []},
+  {"name": "release", "sha": "a0a0", "ahead": 0, "behind": 5, "protected": false, "pulls": []},
+  {"name": "task/in-review", "sha": "bbbb", "ahead": 1, "behind": 0, "protected": false,
+   "pulls": [{"number": 3, "state": "open", "head_sha": "bbbb", "base_ref": "main", "merged_at": null}]},
+  {"name": "task/landed-and-open", "sha": "cccc", "ahead": 1, "behind": 2, "protected": false,
+   "pulls": [{"number": 4, "state": "merged", "head_sha": "cccc", "base_ref": "main", "merged_at": "2026-01-05T10:00:00Z"},
+             {"number": 5, "state": "open", "head_sha": "cccc", "base_ref": "release", "merged_at": null}]},
+  {"name": "task/stack-base", "sha": "dddd", "ahead": 2, "behind": 3, "protected": false,
+   "pulls": [{"number": 6, "state": "merged", "head_sha": "dddd", "base_ref": "main", "merged_at": "2026-01-06T10:00:00Z"}]},
+  {"name": "task/stack-top", "sha": "eeee", "ahead": 3, "behind": 3, "protected": false,
+   "pulls": [{"number": 7, "state": "open", "head_sha": "eeee", "base_ref": "task/stack-base", "merged_at": null}]}]}
+'''
+
+# Near misses. Trap: somebody keeps the branch on purpose. In order: the default branch, listed with a merged pull
+# request from a branch of its own name in a fork; a protected branch; one that feeds the default branch again and again.
+[cases.kept_on_purpose]
+expected = []
+[cases.kept_on_purpose.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "main",
+ "pulls": [],
+ "branches": [
+  {"name": "main", "sha": "aaaa", "ahead": 0, "behind": 0, "protected": false,
+   "pulls": [{"number": 1, "state": "merged", "head_sha": "aaaa", "base_ref": "main", "merged_at": "2026-01-09T10:00:00Z"}]},
+  {"name": "release", "sha": "bbbb", "ahead": 2, "behind": 0, "protected": true,
+   "pulls": [{"number": 2, "state": "merged", "head_sha": "bbbb", "base_ref": "main", "merged_at": "2026-01-05T10:00:00Z"}]},
+  {"name": "develop", "sha": "cccc", "ahead": 5, "behind": 0, "protected": false,
+   "pulls": [{"number": 3, "state": "merged", "head_sha": "c0c0", "base_ref": "main", "merged_at": "2026-01-04T10:00:00Z"},
+             {"number": 4, "state": "merged", "head_sha": "cccc", "base_ref": "main", "merged_at": "2026-01-08T10:00:00Z"}]}]}
+'''
+
+# Near miss. Trap: merged, but into a branch that is not the default one, so nothing shows the work landed.
+[cases.merged_elsewhere]
+expected = []
+[cases.merged_elsewhere.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "main",
+ "pulls": [],
+ "branches": [
+  {"name": "main", "sha": "aaaa", "ahead": 0, "behind": 0, "protected": false, "pulls": []},
+  {"name": "epic", "sha": "bbbb", "ahead": 4, "behind": 3, "protected": false, "pulls": []},
+  {"name": "task/part-of-epic", "sha": "cccc", "ahead": 2, "behind": 3, "protected": false,
+   "pulls": [{"number": 1, "state": "merged", "head_sha": "cccc", "base_ref": "epic", "merged_at": "2026-01-05T10:00:00Z"}]}]}
+'''
+
+[cases.clean]
+expected = []
+[cases.clean.files]
+".cleaners-input/github.json" = '''
+{"schema": "cleaners.github/1", "repo": "github.com/example/demo", "collected_at": "2026-01-10T12:00:00Z", "default_branch": "main",
+ "pulls": [],
+ "branches": [{"name": "main", "sha": "aaaa", "ahead": 0, "behind": 0, "protected": false, "pulls": []}]}
+'''
