@@ -16,3 +16,9 @@ schedule = "0 18 * * 1-5"
 issue_note = "Done when: every listed link has a tracked destination."
 issue_label = "documentation"
 outputs = { issue = 1, label = 1 }
+
+[cleaners.stale-pr]
+enabled = true
+level = "shadow"
+# The GitHub data that may be collected for this cleaner. Without this line its run ends blocked, because its card names it.
+inputs = ["github.pulls"]
