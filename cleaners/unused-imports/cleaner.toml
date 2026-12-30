@@ -78,6 +78,20 @@ expected = ["unused.py: \u03BCm is imported and never used"]
 "app.py" = "import \u00B5m.tools, \u03BCm.utils\n"
 "uses_app.py" = "# app.\u00B5m\u0301\n"
 
+# An item that exports a name (`x as x`) is never judged, and it still writes the name. Here it writes U+00B5, the plain
+# item writes U+03BC, and nothing else mentions the name: one line. Near misses: the export's spelling stands elsewhere,
+# before a combining accent: in a comment, with the two items in the other order, after the file's name in another file,
+# and when the export itself writes both spellings.
+[cases.spelling_written_by_an_export]
+expected = ["unused.py: \u03BCm is imported and never used"]
+[cases.spelling_written_by_an_export.files]
+"unused.py" = "from units import \u00B5m as \u00B5m, \u03BCm\n"
+"comment.py" = "from units import \u00B5m as \u00B5m, \u03BCm\n# \u00B5m\u0301\n"
+"reversed.py" = "from units import \u03BCm, \u00B5m as \u00B5m\n# \u00B5m\u0301\n"
+"app.py" = "from units import \u00B5m as \u00B5m, \u03BCm\n"
+"uses_app.py" = "# app.\u00B5m\u0301\n"
+"export_in_both.py" = "from units import \u00B5m as \u03BCm, \u03BCm\n# \u00B5m\u0301\n"
+
 # One line per file, in path order. Near miss: c.py, which uses the same name.
 [cases.two_files]
 expected = ["a.py: json is imported and never used", "b.py: json is imported and never used"]
