@@ -32,7 +32,7 @@ that looks like the problem and prints nothing; to refuse is to exit non-zero wi
    repository is counted and never named, and none of its text reaches the PR. A candidate that finds nothing
    anywhere waits.
 10. These exit 0 at the PR head, on the base of the moment: `python3 cleaner.py test`,
-    `python3 -m unittest discover -s tests`, `python3 scripts/check_docs.py`. Run them again when `main` moves.
+    `python3 scripts/run_tests.py`, `python3 scripts/check_docs.py`. Run them again when `main` moves.
 
 ## Lines
 - A numbered thing: `pr#16: ...`, `issue#21: ...`, `milestone#2: ...`. A branch: `branch <name>: ...`. A whole file:
