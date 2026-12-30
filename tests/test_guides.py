@@ -151,6 +151,24 @@ class Guides(unittest.TestCase):
                     part = section.split(f"\n{start}")[1].split("\n### ")[0]
                     self.assertEqual([phrase for phrase in phrases if phrase not in part], [])
 
+    def test_both_guides_say_how_goal_1_is_measured(self):
+        guides = {
+            "README.md": ("What we expect from it", "How to measure this is still open", (
+                "by your own estimate", "setup", "triage", "recovery", "upkeep", "minus those four costs", "`value` prints it",
+                "also when it is negative", "`unknown`, never zero")),
+            "README.pt-BR.md": ("O que esperamos dele", "Como medir isso ainda está em aberto", (
+                "pela sua própria estimativa", "instalação", "triagem", "recuperação", "manutenção", "menos esses quatro custos",
+                "o `value` o mostra", "também quando é negativo", "`unknown`, nunca zero"))}
+        for name, (title, old, says) in guides.items():
+            section = (ROOT / name).read_text(encoding="utf-8").split(f"\n## {title}\n")[1]
+            goal, = re.findall(r"^1\. .*$", section, re.M)
+            lacks = lambda text: [phrase for phrase in says if phrase not in text]
+            with self.subTest(name):
+                self.assertNotIn(old, goal)
+                self.assertEqual(lacks(goal), [])
+                for phrase in says:  # a guide that leaves one out is caught, by that phrase
+                    self.assertEqual(lacks(goal.replace(phrase, "")), [phrase])
+
     def test_the_lab_page_lists_the_clock_s_tool_and_what_is_proved_about_inputs(self):
         def lacks(text):
             runner, = re.findall(r"^- runner tests · .*$", text, re.M)

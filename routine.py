@@ -50,7 +50,8 @@ One attempt end to end, over the calls above:
   destination has exactly one open issue with this report's text; who opened it stays unknown. So look there before you trust
   it.
 - value(state, id, clock, repo, records) sums up what the cleaner was worth, from status, the attempts and the person's
-  records. How an attempt counts, and which ends never support a higher level, is in outcomes.counts_as.
+  records. How an attempt counts, and which ends never support a higher level, is in outcomes.counts_as. For a pair of the
+  clock, worth does so over all its installs, with what the owner recorded through judge and minutes.
 - Two private files per id stay in the state folder: <id>.attempts, a row for each attempt that got far enough to be
   counted, and <id>.report, the last report about to be sent and what the reply to it said. Only a running tick writes them.
 - Four accepted limits, where that created can be wrong:
@@ -779,7 +780,8 @@ USAGE = """usage, with the time of this machine in UTC:
     python3 routine.py clock remove <home> <units> <id>
     python3 routine.py proof [--daily] <home> <first-day> <revision> <id>...
     python3 routine.py judge <home> <owner/repo> <cleaner> [true|false <code>]
-    python3 routine.py minutes <home> <owner/repo> <cleaner> <kind>=<minutes so far>..."""
+    python3 routine.py minutes <home> <owner/repo> <cleaner> <kind>=<minutes so far>...
+    python3 routine.py value <home> <owner/repo> <cleaner>"""
 
 
 def _utc():
@@ -1511,8 +1513,8 @@ def _tried(folder, id, clock):
             sum(map(outcomes.by_person, slots.values())))
 
 
-# What the owner says of one pair of the clock: which findings are right, and its minutes. It is in <home>/value/, one file for
-# each pair, which only these commands read and write.
+# What the owner says of one pair of the clock, which findings are right and its minutes, and the pair's summary. What the owner
+# said is in <home>/value/, one file for each pair, which only these commands read and write.
 
 NO_PAIR = "the clock of this home never had this pair"
 SHARED = "another pair of this home gives its notes the same name, so nobody can tell their findings apart"
@@ -1628,6 +1630,40 @@ def minutes(home, target, name, spent):
         before = dict(entries["minutes"])
         entries["minutes"] |= {kind: int(number) for kind, number in given.items()}
     return [f"{kind} {entries['minutes'][kind]}, was {before.get(kind, 'unknown')}" for kind in given]
+
+
+def worth(home, target, name, clock):
+    """The lines of the pair's summary over all its installs: counts, minutes, fixed words and this project's hashes only."""
+    import outcomes
+    installs, end, file = _pair(home, target, name)
+    # One name for the repository, however each install spelled it.
+    pair, tried, without, settled = {"cleaner": name, "repo": f"github.com/{target.lower()}"}, [], Counter(), 0
+    for revision, id in installs:
+        with _state(Path(home, "state", revision)) as folder:
+            _, attempts, _, others, persons = _tried(folder, id, clock)
+        tried += [attempt | pair for attempt in attempts]
+        without, settled = without + others, settled + persons
+    entries = _recorded(home, file)
+    judged = entries["judgments"]
+    summary = outcomes.summarize(
+        **pair, observations=[pair | {"case": code} for code in judged | _found(home, installs, end)],
+        judgments=[pair | {"case": code, "ts": ts, "false": false} for code, (ts, false) in judged.items()],
+        minutes=[pair | {"id": kind, "kind": "avoided" if kind == "saved" else kind, "minutes": number}
+                 for kind, number in entries["minutes"].items()], attempts=tried)
+    findings, spent = summary["findings"], summary["minutes"]
+    last, balance = findings["last"], spent["saved"]
+
+    def counted(counts):
+        return ", ".join(f"{word} {counts[word]}" for word in sorted(counts)) or "none"
+    lines = [f"findings: {findings['judged']} judged, {findings['false']} false, {findings['pending']} still to judge",
+             f"goal 2: {findings['goal']}, {last['false']} false in the last {last['judged']} judged,"
+             f" of the {outcomes.WINDOW} it needs",
+             "minutes: " + ", ".join(f"{kind} {entries['minutes'].get(kind, 'unknown')}" for kind in KINDS),
+             "goal 1: balance " + ("unknown" if balance is None else f"{balance}, {spent['result']}")]
+    for group in summary["history"]:
+        lines += [f"level {group['level']}, revision {group['version']}: {group['attempts']} attempts",
+                  f"  support: {counted(group['supporting'])}", f"  apart: {counted(group['excluded'])}"]
+    return [*lines, f"slots without an attempt: {counted(without)}", f"settled by a person: {settled}"]
 
 
 UNREAD = "a state of this home could not be read"
@@ -1808,6 +1844,8 @@ def main(argv):
                 print(json.dumps(status(state, _utc), indent=2))
             case ["value", state, id, repo, records]:
                 print(json.dumps(value(state, id, _utc, repo, json.loads(Path(records).read_text(encoding="utf-8"))), indent=2))
+            case ["value", home, target, name]:
+                print(*worth(home, target, name, _utc), sep="\n")
             case ["judge", home, target, name] | ["judge", home, target, name, "true" | "false", _]:
                 print(*judge(home, target, name, _utc, *argv[5:]), sep="\n")
             case ["minutes", home, target, name, _, *_]:

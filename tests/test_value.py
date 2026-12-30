@@ -1,21 +1,27 @@
-"""What the owner records of one pair of the clock: judge and minutes, given as typed.
+"""What the owner records of one pair of the clock and the pair's summary: judge, minutes and value, given as typed.
 
 A lab tool on synthetic data, on the home of test_live: here the clock's own commands made it, and each run is `clock run`. A
 row compares all that a command left, through Host.left and byte by byte, with the look before it and what the row changes.
 """
+import contextlib
 import fcntl
 import hashlib
 import json
 import os
 import pathlib
+import re
+import shlex
 import shutil
 import signal
+import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import test_live as live  # noqa: E402  needs Python 3.12, and skips this file before it
+import test_guides as guides  # noqa: E402
 import test_pilot as pilot  # noqa: E402
 import test_sweep as sweeping  # noqa: E402
 import cleaner  # noqa: E402
@@ -44,6 +50,22 @@ def stamp(day=2, clock="21:00"):
 
 def entries(judgments=(), minutes=()):
     return {"judgments": dict(judgments), "minutes": dict(minutes)}
+
+
+def summary(judged=0, false=0, left=0, goal=None, minutes=(), balance="unknown", groups=(), without="none", person=0):
+    """What value prints. goal is (word, false, judged) once more than ten are judged. groups are (attempts, support, apart),
+    and then the revision when it is not the home's."""
+    goal, false_last, last = goal or ("insufficient", false, judged)
+    minutes = dict(minutes)
+    lines = [f"findings: {judged} judged, {false} false, {left} still to judge",
+             f"goal 2: {goal}, {false_last} false in the last {last} judged, of the 10 it needs",
+             "minutes: " + ", ".join(f"{kind} {minutes.get(kind, 'unknown')}"
+                                     for kind in ("saved", "setup", "triage", "recovery", "upkeep")),
+             f"goal 1: balance {balance}"]
+    for attempts, support, apart, *revision in groups:
+        lines += [f"level report, revision {revision[0] if revision else '<version>'}: {attempts} attempts",
+                  f"  support: {support}", f"  apart: {apart}"]
+    return [*lines, f"slots without an attempt: {without}", f"settled by a person: {person}"]
 
 
 class Home(live.Host):
@@ -117,9 +139,9 @@ class Home(live.Host):
             return routine.main(["routine.py", command, str(home or self.home), *pair, *more])
         return act
 
-    def three(self, code, **more):
+    def four(self, code, **more):
         """Each command, judge with and without a verdict."""
-        return [self.owner(*typed, **more) for typed in (("judge",), ("judge", "true", code), ("minutes", "saved=1"))]
+        return [self.owner(*typed, **more) for typed in (("judge",), ("judge", "true", code), ("minutes", "saved=1"), ("value",))]
 
     def bytes(self):
         """Every entry of the home, as pilot.tree has it, but the temporary folder of a run that goes on."""
@@ -208,7 +230,7 @@ class Judged(Case):
         self.does(host, host.owner("judge", pair=(SLUG, "look")),
                   [*(f"{code(line)} - {line}" for line in lines), "2 still to judge"])
 
-    def test_j4_another_pair_changes_nothing_in_this_one(self):
+    def test_j4_v4_another_pair_changes_nothing_in_this_one(self):
         """x-team/one, whose name ends as team/one does, has the same finding and one of its own."""
         host, other = self.home(), ("x-team/one", "docs-refs")
         id = host.beside(other[0], {"README.md": pilot.BROKEN + "[b](own.md)\n"})
@@ -219,6 +241,7 @@ class Judged(Case):
 
         def unchanged():
             self.does(host, host.owner("judge"), [f"{GONE} - {pilot.FINDING}", "1 still to judge"])
+            self.does(host, host.owner("value"), summary(left=1, groups=[(1, "created 1", "none")]))
         unchanged()
         host.runs(2, ends="created", id=id)
         unchanged()
@@ -229,27 +252,33 @@ class Judged(Case):
         unchanged()
         self.does(host, host.owner("judge", "true", GONE), [f"{GONE} true"], entries({GONE: [stamp(), False]}))
         self.does(host, host.owner("judge", pair=other), [f"{GONE} false {pilot.FINDING}", f"{own} - {line}", "1 still to judge"])
+        self.does(host, host.owner("value", pair=other),
+                  summary(1, 1, 1, minutes={"saved": 9}, groups=[(1, "created 1", "none")]))
 
     def test_j5_j9_the_last_verdict_counts_also_once_its_notes_are_gone(self):
         host = self.home()
         host.runs(2, ends="created")
+        groups = [(1, "created 1", "none")]
         self.does(host, host.owner("judge"), [f"{GONE} - {pilot.FINDING}", "1 still to judge"])
         self.does(host, host.owner("judge", "false", GONE), [f"{GONE} false"], entries({GONE: [stamp(), True]}))
         self.does(host, host.owner("judge"), [f"{GONE} false {pilot.FINDING}", "0 still to judge"])
+        self.does(host, host.owner("value"), summary(1, 1, groups=groups))
         self.does(host, host.owner("judge", "true", GONE, clock="21:01"), [f"{GONE} true, was false"],
                   entries({GONE: [stamp(clock="21:01"), False]}))
         self.does(host, host.owner("judge"), [f"{GONE} true {pilot.FINDING}", "0 still to judge"])
+        self.does(host, host.owner("value"), summary(1, 0, groups=groups))
         for note in (host.tool / "runs").glob("*.txt"):
             note.unlink()
         self.does(host, host.owner("judge"), ["0 still to judge"])
+        self.does(host, host.owner("value"), summary(1, 0, groups=groups))
         self.does(host, host.owner("judge", "false", GONE), [f"{GONE} false, was true"], entries({GONE: [stamp(), True]}))
 
-    def test_j6_a_judgment_given_again_goes_to_the_end(self):
+    def test_j6_the_goal_goes_by_the_ten_judged_last(self):
         host = self.home(broken=False)
         host.push({"README.md": "".join(f"[a](gone{number:02}.md)\n" for number in range(11))})
         host.runs(2, ends="created")
         codes = [code(f"README.md\nlink to 'gone{number:02}.md' names no tracked file") for number in range(11)]
-        judgments = {}
+        judgments, groups = {}, [(1, "created 1", "none")]
 
         def judges(number, verdict, minute, was=""):
             judgments.pop(codes[number], None)
@@ -257,12 +286,19 @@ class Judged(Case):
             self.does(host, host.owner("judge", verdict, codes[number], clock=f"21:{minute:02}"),
                       [f"{codes[number]} {verdict}{was}"], entries(judgments))
 
+        def counts(judged, false, *goal):
+            self.does(host, host.owner("value"), summary(judged, false, 11 - judged, goal, groups=groups))
         for number in range(9):
             judges(number, "false" if number < 2 else "true", number)
+        counts(9, 2, "insufficient", 2, 9)
         judges(9, "true", 9)
+        counts(10, 2, "met", 2, 10)
         judges(9, "false", 10, ", was true")
-        judges(10, "true", 11)
-        judges(0, "true", 12, ", was false")
+        counts(10, 3, "missed", 3, 10)
+        judges(10, "true", 11)  # the first, a false one, leaves the last ten
+        counts(11, 3, "met", 2, 10)
+        judges(0, "true", 12, ", was false")  # it comes back, and the second, the next false one, leaves
+        counts(11, 2, "met", 1, 10)
 
     def test_j7_j8_a_code_that_nobody_has_and_wrong_words(self):
         host = self.home()
@@ -303,7 +339,7 @@ class Judged(Case):
         host.about("docs-refs", "18:00")
         host.runs(2, ends="created")
         for pair in (PAIR, other):
-            for number, act in enumerate(host.three(GONE, pair=pair)):
+            for number, act in enumerate(host.four(GONE, pair=pair)):
                 with self.subTest(pair, command=number):
                     self.refuses(host, act, routine.SHARED)
 
@@ -312,15 +348,51 @@ class Judged(Case):
             with self.subTest(installed=installed, typed=typed):
                 host = self.home(target=installed)
                 host.runs(2, ends="created")
-                judge, verdict, minutes = host.three(GONE, pair=(typed, "docs-refs"))
+                judge, verdict, minutes, value = host.four(GONE, pair=(typed, "docs-refs"))
                 judgments = {GONE: [stamp(), False]}
                 self.does(host, judge, [f"{GONE} - {pilot.FINDING}", "1 still to judge"])
                 self.does(host, verdict, [f"{GONE} true"], entries(judgments))
                 self.does(host, minutes, ["saved 1, was unknown"], entries(judgments, {"saved": 1}))
+                for act in (value, host.owner("value")):
+                    self.does(host, act, summary(1, 0, minutes={"saved": 1}, groups=[(1, "created 1", "none")]))
 
 
 class Spent(Case):
     """M: the minutes, and the balance they give."""
+
+    def test_m1_m2_five_numbers_give_the_balance_with_a_finding_and_with_none(self):
+        host = self.home(broken=False)
+        given = [f"{kind} {number}" for kind, number in FIVE.items()]
+        for left, ends in ((0, "noop"), (1, "created")):
+            with self.subTest(findings=left):
+                if left:
+                    host.push({"README.md": pilot.BROKEN})
+                    shutil.rmtree(host.home / "value")
+                host.runs(2 + left, ends=ends)
+                support = [(1, "noop 1", "none"), (2, "created 1, noop 1", "none")][left]
+                typed = host.owner("minutes", *words(FIVE))
+                self.does(host, typed, [f"{line}, was unknown" for line in given], entries((), FIVE))
+                self.does(host, host.owner("value"), summary(left=left, minutes=FIVE, balance="15, saving", groups=[support]))
+        self.does(host, typed, [f"{line}, was {line.split()[1]}" for line in given], entries((), FIVE))  # given again
+        for saved, was, balance in ((5, 30, "-10, no saving"), (15, 5, "0, no saving")):
+            five = FIVE | {"saved": saved}
+            self.does(host, host.owner("minutes", f"saved={saved}"), [f"saved {saved}, was {was}"], entries((), five))
+            self.does(host, host.owner("value"), summary(left=1, minutes=five, balance=balance, groups=[support]))
+        none = dict.fromkeys(FIVE, 0)
+        self.does(host, host.owner("minutes", *words(none)),
+                  [f"{kind} 0, was {number}" for kind, number in (FIVE | {"saved": 15}).items()], entries((), none))
+        self.does(host, host.owner("value"), summary(left=1, minutes=none, balance="0, no saving", groups=[support]))
+
+    def test_m3_one_kind_missing_leaves_the_balance_unknown(self):
+        host = self.home(broken=False)
+        host.runs(2, ends="noop")
+        for kind in FIVE:
+            with self.subTest(missing=kind):
+                shutil.rmtree(host.home / "value", ignore_errors=True)
+                four = {other: number for other, number in FIVE.items() if other != kind}
+                self.does(host, host.owner("minutes", *words(four)),
+                          [f"{other} {number}, was unknown" for other, number in four.items()], entries((), four))
+                self.does(host, host.owner("value"), summary(minutes=four, groups=[(1, "noop 1", "none")]))
 
     def test_m4_words_that_are_no_minutes_are_refused_and_nine_digits_are_taken(self):
         host = self.home(broken=False)
@@ -337,14 +409,201 @@ class Spent(Case):
         host.runs(2, ends="created")
         nowhere = host.folder / "nowhere"
         for more in ({"pair": ("team/two", "docs-refs")}, {"pair": (SLUG, "doc-refs")}, {"home": nowhere}):
-            for number, act in enumerate(host.three(GONE, **more)):
+            for number, act in enumerate(host.four(GONE, **more)):
                 with self.subTest(more, command=number):
                     self.refuses(host, act, routine.NO_PAIR)
                     self.assertFalse(nowhere.exists())
 
 
+class Summary(Case):
+    """V: the whole of what value prints."""
+
+    def test_v1_v2_nothing_recorded_is_unknown_and_seven_quiet_days_support(self):
+        host = self.home(broken=False)
+        for minutes, balance in ({}, "unknown"), (FIVE, "15, saving"):
+            self.does(host, host.owner("value", day=1, clock="23:40"), summary(minutes=minutes, balance=balance))
+            host.good(host.owner("minutes", *words(FIVE)))
+        shutil.rmtree(host.home / "value")
+        host.runs(*range(2, 9), ends="noop")
+        groups = [(7, "noop 7", "none")]
+        self.does(host, host.owner("value"), summary(groups=groups))
+        host.good(host.owner("minutes", *words(FIVE)))
+        self.does(host, host.owner("value"), summary(minutes=FIVE, balance="15, saving", groups=groups))
+
+    def test_j2_v3_a_pair_installed_again_from_another_revision_keeps_what_was_recorded(self):
+        host = self.home()
+        host.runs(2, ends="created")
+        old, kept = host.version, entries({GONE: [stamp(), False]}, FIVE)
+        host.good(host.owner("judge", "true", GONE))
+        host.good(host.owner("minutes", *words(FIVE)))
+        host.good(host.command("remove", host.home, host.units, host.id, day=3, time="22:00"))  # with the slot of day 3 missed
+        self.does(host, host.owner("value", day=3, clock="22:01"),
+                  summary(1, minutes=FIVE, balance="15, saving", groups=[(1, "created 1", "none")], without="missed 1"))
+        host.git(host.source, "commit", "-q", "--allow-empty", "-m", "next")
+        new = host.git(host.source, "rev-parse", "HEAD")
+        host.good(host.command("engine", host.home, host.source, new))
+        host.words |= {old: "<old version>", new: "<version>", host.id: "<old id>"}
+        host.moves(new)
+        host.push({"README.md": "# One\n\n[a](gone.md)\n"})
+        host.id = host.installs("<id>", day=3)
+        host.runs(5, ends="created")  # and here that of day 4
+        self.does(host, host.owner("judge"), [f"{GONE} true {pilot.FINDING.replace(':2:', ':3:')}", "0 still to judge"])
+        self.does(host, host.owner("value"), summary(1, minutes=FIVE, balance="15, saving", groups=[
+            (1, "created 1", "none", host.words[revision]) for revision in sorted((old, new))], without="missed 2"))
+        self.assertEqual(json.loads((host.home / FILE).read_text(encoding="utf-8")), kept)
+
+    def test_v5_the_old_form_of_value_goes_on(self):
+        host = self.home()
+        host.runs(2, ends="created")
+        file = host.book / "records.json"
+        file.write_text('{"observations": [], "judgments": [], "minutes": []}', encoding="utf-8")
+
+        def old():
+            routine._utc = pilot.at(2, "21:00")
+            return routine.main(["routine.py", "value", str(host.state), host.id, f"github.com/{SLUG}", str(file)])
+        self.does(host, old, json.dumps({
+            "cleaner": "docs-refs", "repo": "github.com/team/one", "summary": {
+                "findings": {"pending": 0, "judged": 0, "false": 0, "last": {"judged": 0, "false": 0}, "goal": "insufficient"},
+                "minutes": {"avoided": None, "setup": None, "triage": None, "recovery": None, "upkeep": None, "saved": None,
+                            "result": "unknown"},
+                "history": [{"level": "report", "version": "<version>", "attempts": 1, "supporting": {"created": 1},
+                             "excluded": {}}]},
+            "simulated": False, "other_repositories": 0, "without_attempt": {}}, indent=2).splitlines())
+
+
+class Credit(Case):
+    """C on slots that the clock made. The rows on given slots are in test_outcomes.py."""
+
+    def counts(self, host, support, apart, attempts=1, left=1, **more):
+        self.does(host, host.owner("value"), summary(left=left, groups=[(attempts, support, apart)] * bool(attempts), **more))
+
+    def settles(self, host):
+        out = host.good(host.command("settle", host.home, host.id, day=host.day, time="18:15"))
+        self.assertEqual(out, [f"{host.slot()} created: {live.SAID['created']}"])
+
+    @staticmethod
+    def last(host, table):
+        return host.look()[table][host.slot()]
+
+    def test_c1_c2_an_interrupted_attempt_never_supports_also_once_a_read_confirms_it(self):
+        for lost in (False, True):
+            for how in (OSError, KILL):
+                with self.subTest(lost=lost, how=how):
+                    host = self.home()
+                    fault = (how, "routine.run_due", "_settle")  # the end of the attempt cannot be stored
+                    if how == KILL and lost:  # before the reply is saved
+                        fault = (how, "cleaner.open_issue", "issue_number", lambda: host.hub.read()["log"][-1][0] == "POST")
+                    elif lost:
+                        host.reply = lambda made: None
+                    host.left(host.run(2, None, fault))
+                    self.assertEqual((self.last(host, "slots")["state"], self.last(host, "slots")["hold"]), ("started", 1))
+                    self.counts(host, "none", "uncertain 1")
+                    self.settles(host)
+                    self.assertEqual((self.last(host, "slots")["state"], self.last(host, "starts")["known_by"]),
+                                     ("interrupted", "text" if lost else "reply"))
+                    self.counts(host, "none", "confirmed 1")
+
+    def test_c3_c6_created_at_once_supports_only_when_the_reply_names_the_issue(self):
+        repository = {"repository_url": f"https://api.github.com{live.API}"}
+        for reply, support, apart in (
+                (lambda made: made, "created 1", "none"), (lambda made: {"number": made["number"]}, "created 1", "none"),
+                (lambda made: None, "none", "unnamed 1"), (lambda made: {}, "none", "unnamed 1"),
+                (lambda made: repository, "none", "unnamed 1")):
+            with self.subTest(reply({"number": 1})):
+                host = self.home()
+                host.reply = reply
+                host.runs(2, ends="created")
+                self.counts(host, support, apart)
+
+    def test_c1_c4_c5_uncertain_and_then_read(self):
+        for named, support, apart in ((True, "created 1", "none"), (False, "none", "unnamed 1")):
+            with self.subTest(named=named):
+                host = self.home()
+                if named:
+                    host.then = host.there  # the list does not show the issue yet
+                else:
+                    host.makes, host.breaks = False, "before"  # nothing was sent
+                host.runs(2, ends="uncertain")
+                self.counts(host, "none", "uncertain 1")
+                host.there(host.issue())
+                self.settles(host)
+                self.counts(host, support, apart)
+
+    def test_c5_c7_somebody_elses_issue_and_then_the_pairs_next_report(self):
+        host = self.home()
+        host.makes, host.breaks, host.then = False, "before", lambda: host.there(host.issue())
+        host.runs(2, ends="created")
+        self.assertNotIn("POST", [request[0] for request in host.look()["requests"]])
+        self.counts(host, "none", "unnamed 1")
+        host.makes, host.breaks, host.then = True, None, lambda: None
+        host.push({"README.md": pilot.BROKEN.replace("gone", "lost")})
+        host.runs(3, ends="created")
+        self.counts(host, "created 1", "unnamed 1", attempts=2, left=2)
+
+    def test_c8_what_a_person_says_never_supports(self):
+        for word in ("noop", "local_only", "created", "reused"):
+            with self.subTest(word):
+                host = self.home()
+                host.then = host.there
+                host.runs(2, ends="uncertain")
+                evidence = f"https://github.com/{SLUG}/issues/1"
+                host.says(lambda: routine.resolve(host.state, host.id, host.slot(), word, evidence))
+                self.assertEqual(self.last(host, "slots")["resolution"], word)
+                self.counts(host, "none", "resolved 1", person=1)
+
+    def test_c9_a_person_acknowledges_a_failed_run_with_an_attempt_and_without_one(self):
+        for attempts, function, called, without in (
+                (1, "routine.run_due", "_settle", "none"), (0, "cleaner.run_one", "detect", "interrupted 1")):
+            with self.subTest(attempts=attempts):
+                host = self.home()
+                host.left(host.run(2, None, (KILL, function, called)))
+                self.counts(host, "none", "uncertain 1", attempts, attempts, without=without)
+                host.good(lambda: routine.main(["routine.py", "resolve", str(host.state), host.id, host.slot(), "failed",
+                                                "no report there"]))
+                self.counts(host, "none", "failed 1", attempts, attempts, without=without, person=1)
+
+
 class Meanwhile(Case):
     """R: beside a run, and beside another command of the owner."""
+
+    def test_r1_each_command_while_a_run_is_in_its_detector(self):
+        host = self.home()
+        host.runs(2, ends="created")
+        go, reached, out, printed = (host.book / name for name in ("go", "reached", "runner", "printed"))
+
+        def waits():
+            if '"the target"' in host.starts.read_text(encoding="utf-8").splitlines()[-1]:
+                signal.alarm(120)
+                reached.touch()
+                while not go.exists():
+                    time.sleep(0.01)
+
+        def runs():
+            with printed.open("w", encoding="utf-8") as file, contextlib.redirect_stdout(file):
+                return act()
+        host.detecting, act = waits, host.run(3)
+        before = host.look()
+        pid = sweeping.launch(runs, out)
+        try:
+            while not reached.exists():
+                self.assertEqual(os.waitpid(pid, os.WNOHANG), (0, 0), "the run ended before its detector")
+                time.sleep(0.01)
+            kept, clock = entries({GONE: [stamp(3, "18:01"), False]}, FIVE), "18:01"
+            self.does(host, host.owner("judge", clock=clock), [f"{GONE} - {pilot.FINDING}", "1 still to judge"])
+            self.does(host, host.owner("judge", "true", GONE, clock=clock), [f"{GONE} true"], kept | {"minutes": {}})
+            self.does(host, host.owner("minutes", *words(FIVE), clock=clock),
+                      [f"{kind} {number}, was unknown" for kind, number in FIVE.items()], kept)
+            self.does(host, host.owner("value", clock=clock), summary(
+                1, minutes=FIVE, balance="15, saving", groups=[(1, "created 1", "none")], without="running 1"))
+        finally:
+            go.touch()
+            end = sweeping.land(pid, out)
+        self.assertEqual((end, printed.read_text(encoding="utf-8")),
+                         (("returned", 0), f"{host.slot()} reused: {live.SAID['reused']}\n"))
+        before["files"][f"<root>/home/{FILE}"] = ["0o600", json.dumps(kept)]
+        self.same(host.look(), host.reused(before, host.issue()) | {"exit": None, "out": []})
+        self.does(host, host.owner("value"), summary(
+            1, minutes=FIVE, balance="15, saving", groups=[(2, "created 1, reused 1", "none")]))
 
     def test_r2_another_command_holds_the_folder_past_the_limit(self):
         host = self.home(broken=False)
@@ -355,6 +614,7 @@ class Meanwhile(Case):
         try:
             fcntl.flock(folder, fcntl.LOCK_EX)
             self.refuses(host, host.owner("minutes", "saved=1"), "the routine state stayed busy for 1 seconds")
+            self.does(host, host.owner("value"), summary(minutes={"saved": 2}, groups=[(1, "noop 1", "none")]))
         finally:
             os.close(folder)
 
@@ -440,7 +700,7 @@ class Writes(Case):
 
 class Damage(Case):
     """D: each record that a command meets, damaged or gone."""
-    COMMANDS = ("list", "verdict", "minutes")
+    COMMANDS = ("list", "verdict", "minutes", "value")
     ERROR = "{}; read `status` before you go on"
     EMPTY = "the routine state in this folder is empty, so nothing is known of it"
 
@@ -453,11 +713,12 @@ class Damage(Case):
         note, = (host.tool / "runs").glob("*.txt")
         other = host.home / "state/other"
         acts = dict(zip(self.COMMANDS, (host.owner("judge"), host.owner("judge", "false", GONE, clock="21:05"),
-                                        host.owner("minutes", "triage=9"))))
-        judged = {GONE: [stamp(), False]}
+                                        host.owner("minutes", "triage=9"), host.owner("value"))))
+        judged, groups = {GONE: [stamp(), False]}, [(1, "created 1", "none")]
         done = {"list": ([f"{GONE} true {pilot.FINDING}", "0 still to judge"], None),
                 "verdict": ([f"{GONE} false, was true"], entries({GONE: [stamp(clock="21:05"), True]}, FIVE)),
-                "minutes": (["triage 9, was 5"], entries(judged, FIVE | {"triage": 9}))}
+                "minutes": (["triage 9, was 5"], entries(judged, FIVE | {"triage": 9})),
+                "value": (summary(1, minutes=FIVE, balance="15, saving", groups=groups), None)}
 
         def text(file, data):
             return lambda: file.write_bytes(data.encode())
@@ -505,8 +766,9 @@ class Damage(Case):
             **{f"the state {how}": (lambda how=how: live.harm(state, how), dict.fromkeys(self.COMMANDS, database))
                for how in ("cut", "no database", "pairs", "clocks")},
             "another state empty": (another(b""), dict.fromkeys(self.COMMANDS, self.EMPTY)),
-            **{f"its {how}": (lambda how=how: live.harm(state, how), {}) for how in ("slots", "starts")},
-            "the attempts empty": (text(attempts, ""), {}), "the attempts cut": (cut(attempts), {}),
+            **{f"its {how}": (lambda how=how: live.harm(state, how), {"value": database}) for how in ("slots", "starts")},
+            "the attempts empty": (text(attempts, ""), {"value": routine.NO_RECORD}),
+            "the attempts cut": (cut(attempts), {"value": routine.NO_RECORD}),
             "the state absent": (state.unlink, dict.fromkeys(self.COMMANDS, routine.NO_PAIR)),
             "another state without its file": (another(None), {}),
             "the entries empty": (text(kept, ""), unread), "the entries cut": (cut(kept), unread),
@@ -514,11 +776,13 @@ class Damage(Case):
             "the entries absent": (kept.unlink, {
                 "list": ([f"{GONE} - {pilot.FINDING}", "1 still to judge"], None),
                 "verdict": ([f"{GONE} false"], entries({GONE: [stamp(clock="21:05"), True]})),
-                "minutes": (["triage 9, was unknown"], entries((), {"triage": 9}))}),
+                "minutes": (["triage 9, was unknown"], entries((), {"triage": 9})),
+                "value": (summary(left=1, groups=groups), None)}),
             "a folder for the note": (folder, dict.fromkeys(
-                ("list", "verdict"), self.ERROR.format("IsADirectoryError"))),
+                ("list", "verdict", "value"), self.ERROR.format("IsADirectoryError"))),
             "the note absent": (note.unlink, {"list": (["0 still to judge"], None)}),
-            "the attempts absent": (attempts.unlink, {})}
+            "the attempts absent": (attempts.unlink, {
+                "value": (summary(1, minutes=FIVE, balance="15, saving", without="created 1"), None)})}
         files = {file: file.read_bytes() for file in (state, attempts, kept, note)}
         for name, (harm, ends) in table.items():
             for command, act in acts.items():
@@ -535,6 +799,43 @@ class Damage(Case):
                         self.refuses(host, act, end, looks=False)
                     else:
                         self.does(host, act, *end, looks=False)
+
+
+class Guide(Case):
+    def test_g1_the_four_commands_of_the_guide_run_in_order(self):
+        section = (guides.ROOT / "README.md").read_text(encoding="utf-8").split("\n## Judge and measure\n")[1].split("\n## ")[0]
+        listed, judged, spent, worth = re.findall(r"^```sh\n(.*)\n```$", section, re.M)
+        host = self.home()
+        host.runs(2, ends="created")
+
+        def typed(line):
+            for name, value in {"<home>": host.home, "<revision>": host.version, "<owner/repo>": SLUG, "<code>": GONE}.items():
+                line = line.replace(name, str(value))
+            self.assertNotRegex(line, "[<>]")
+            python, program, *more = shlex.split(line)
+            self.assertEqual((python, program), ("python3", str(host.tool / "routine.py")))
+
+            def act():
+                routine._utc = pilot.at(2, "21:00")
+                return routine.main(["routine.py", *more])
+            return act
+        judgments = {GONE: [stamp(), True]}
+        self.does(host, typed(listed), [f"{GONE} - {pilot.FINDING}", "1 still to judge"])
+        self.does(host, typed(judged), [f"{GONE} false"], entries(judgments))
+        self.does(host, typed(spent), [f"{kind} {number}, was unknown" for kind, number in FIVE.items()],
+                  entries(judgments, FIVE))
+        self.does(host, typed(worth), summary(1, 1, minutes=FIVE, balance="15, saving", groups=[(1, "created 1", "none")]))
+        # The list once more, by the program itself. `env` first, or the fixture takes this for a detector.
+        program = subprocess.run(["env", sys.executable, str(host.tool / "routine.py"), "judge", str(host.home), *PAIR],
+                                 capture_output=True, text=True, env={"PATH": os.environ["PATH"]})
+        self.assertEqual((program.returncode, program.stdout, program.stderr),
+                         (0, f"{GONE} false {pilot.FINDING}\n0 still to judge\n", ""))
+        self.assertEqual(cleaner.version(), host.version)  # nothing new in the program's folder
+
+    def test_g3_the_lab_page_lists_this_file(self):
+        found = subprocess.run(["grep", "-n", "-F", "python3 -m unittest discover -s tests -p test_value.py -v", "docs/lab.md"],
+                               cwd=guides.ROOT, capture_output=True, text=True)
+        self.assertEqual((found.returncode, len(found.stdout.splitlines())), (0, 1))
 
 
 if __name__ == "__main__":
