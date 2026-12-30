@@ -4,8 +4,9 @@ It runs what `python3 -m unittest discover -s tests` finds. Run from anywhere:
 python3 scripts/run_tests.py             every test
 python3 scripts/run_tests.py test_live   the tests whose id begins with test_live; more than one beginning is fine
 
-It is for the tests that this project has, methods of a TestCase class. It does not support a FunctionTestCase, or a TestSuite
-with a run() of its own. Like the serial command, it does not see that a module ended the process while it was imported.
+It is for tests as this project writes them: methods of a TestCase class that the loader finds by itself, in the same order each
+time. A failure may not show in a load_tests that gives tests in no fixed order, a FunctionTestCase, a TestSuite with a run() of
+its own, or a module that forks while it is imported. Nor, as with the serial command, when a module ends the process there.
 
 Prints the output of each test that did not pass, then a count. Exits 0 only when every test ran and passed or was skipped.
 """
