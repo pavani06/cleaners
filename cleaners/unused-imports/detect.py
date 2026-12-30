@@ -65,10 +65,10 @@ for path in paths:
             continue
         statement, bound, judged = views(ast.get_source_segment(text, node)), defaultdict(set), set()
         for alias in node.names:
-            name, export = alias.asname or alias.name.split(".")[0], alias.asname == alias.name
+            name = alias.asname or alias.name.split(".")[0]
             parts = re.split(r"[\s.\\]+", ast.get_source_segment(text, alias))  # as written: `a.b as c`, `a.b` or `b`
-            bound[name] |= {name, parts[-1 if alias.asname else 0], parts[0] if export else name}
-            if name != "*" and not export:  # an export, `x as x`, is kept on purpose: it only adds its spellings
+            bound[name] |= {name, parts[-1 if alias.asname else 0]}
+            if name != "*" and alias.asname != alias.name:  # `x as x` is kept on purpose: it only adds its spelling
                 judged.add(name)
         for name in judged:  # one decision per name: one spelling cannot undo what another finds
             dotted = {f"{stem}.{spelling}" for stem in (module, parsed) for spelling in bound[name]}
