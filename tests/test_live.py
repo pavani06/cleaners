@@ -3585,6 +3585,9 @@ class Commands(Rows):
                             self.same(host.plainly(look), host.installs(none, 2)[4])
                             self.assertEqual((look["exit"], look["out"], look["requests"]), (
                                 ["returned", 0], ["<look 2>"], [*before["requests"], host.fetch()]))
+                            if command == "another pin":  # what the old id's timer does
+                                self.same(host.left(host.run()), look | {
+                                    "exit": ["returned", 1], "out": [], "err": ["'<look 1>' is not enrolled"]})
                             continue
                         look, names = self.harmed(host, act, state)
                         if end == "done":
