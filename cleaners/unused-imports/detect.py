@@ -63,13 +63,14 @@ for path in paths:
             continue
         if isinstance(node, ast.ImportFrom) and node.module == "__future__" and not node.level:
             continue
-        statement = views(ast.get_source_segment(text, node))
+        statement, bound = views(ast.get_source_segment(text, node)), defaultdict(set)  # name -> its spellings here
         for alias in node.names:
             name = alias.asname or alias.name.split(".")[0]
             if name == "*" or alias.asname == alias.name:
                 continue
             parts = re.split(r"[\s.\\]+", ast.get_source_segment(text, alias))  # as written: `a.b as c`, `a.b` or `b`
-            spellings = {name, parts[-1 if alias.asname else 0]}
+            bound[name] |= {name, parts[-1 if alias.asname else 0]}
+        for name, spellings in bound.items():  # one decision per name: one spelling cannot undo what another finds
             dotted = {f"{stem}.{spelling}" for stem in (module, parsed) for spelling in spellings}
             taken = (takers[parsed, name] | takers[parsed, "*"]) - {path}
             if not (stands(spellings, texts[path], statement) or taken
