@@ -58,7 +58,7 @@ outcome and evidence of progress; scope in and out; items and their
 dependencies; proofs and where they run; decisions still open and who makes
 them; risks and the fallback when a step stalls. A pull request that changes
 the direction explains the evidence behind it, as [docs/vision.md](vision.md)
-asks under Reading the numbers.
+asks under "Quando rever o caminho".
 
 ## Who decides what
 
