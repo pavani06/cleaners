@@ -56,7 +56,8 @@ e a decisão sobre como demonstrá-la cabe ao contrato da M3.
 - **M1 e M2.** Distinguir o que executou, o que o detector observou e o que o dono julgou.
   Preservar a forma de medir cada missão. Uma recomendação do investigador não vale como
   julgamento do dono.
-- **M3.** Experimentar a investigação independente antes de propor uma correção. Comparar
+- **M3.** A investigação por outro agente foi adiada. Na M3, um precedente não apaga achados,
+  não substitui o julgamento do dono e não autoriza mudanças. Comparar
   um caso que exige mudança com outro que se deve preservar. Procurar omissões em uma
   amostra escolhida sem consultar os alertas. A [preparação da M3](https://github.com/pavani06/cleaners/issues/56)
   reúne as decisões sobre o piloto, o custo da investigação e o que fica para depois.
