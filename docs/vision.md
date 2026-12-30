@@ -41,6 +41,11 @@ não aprova missões, promoções nem merges.
 | M4 · `merge-delayed` | Para uma classe restrita de correções, quando é seguro integrar após uma espera? | Demonstrar que a espera permite veto, que uma verificação reprovada bloqueia o merge e que a alteração final ainda atende às regras. |
 | M5 · `merge-silent` | O dono pode deixar de acompanhar cada caso autorizado? | Observar uma correção real integrada sem intervenção por caso, verificar o resultado no destino e localizar a mudança no resumo. Uma falha chega ao dono e permite recuperação. |
 
+As missões M4 e M5 estão congeladas por decisão do dono em 2026-12-29. A linha de
+chegada do projeto para em `propose` (ver `AGENTS.md`, Project). As duas linhas da
+tabela ficam como registro do caminho e só voltam ao planejamento depois que essa
+linha de chegada for atingida e o dono decidir de novo.
+
 ### Como o aprendizado entra nas missões
 
 Estas são propostas para os próximos contratos. Cada missão mantém os critérios que o dono
@@ -55,10 +60,6 @@ e a decisão sobre como demonstrá-la cabe ao contrato da M3.
   um caso que exige mudança com outro que se deve preservar. Procurar omissões em uma
   amostra escolhida sem consultar os alertas. A [preparação da M3](https://github.com/pavani06/cleaners/issues/56)
   reúne as decisões sobre o piloto, o custo da investigação e o que fica para depois.
-- **M4.** Investigar vetos e reversões. Distinguir uma proposta ruim de uma observação
-  incorreta e testar se o próximo candidato evita repetir o erro.
-- **M5.** Antes de ampliar a autonomia, procurar regressões em casos reservados e medir o
-  que escapou em auditorias independentes, indicando o alcance e os limites de cada amostra.
 
 ## Nove capacidades essenciais
 

@@ -16,10 +16,13 @@ A target repo opts in with `.cleaners.toml` at its root: which cleaners run ther
 | `cleaners.<id>.level` | yes | The cleaner's level in this repo (below). |
 | `cleaners.<id>.schedule` | no | A cron line or an event name. |
 | `cleaners.<id>.outputs` | no | What one run may write, and how many: `issue`, `comment`, `label`, `pr`, each a count. |
+| `cleaners.<id>.inputs` | no | The GitHub data that may be collected for this cleaner's detector: a list from `github.pulls`, `github.issues`, `github.milestones`, `github.branches`. Without the key, or with an empty list, none is. `github.branches` includes the pull requests of each branch. |
 | `cleaners.<id>.issue_note` | no | Nonblank printable text with optional line feeds. The runner trims the ends and places it before the findings as GitHub Markdown. |
 | `cleaners.<id>.issue_label` | no | One existing, active label, with the exact name drawn from `A-Z`, `a-z`, digits, `_` and `-`. Requires a positive `outputs.label`. |
 
-Both fields are optional and allowed only at `report` with a positive `outputs.issue`. An allowance alone selects no label. A run requests at most one label on a new issue. It never creates labels or changes an existing issue.
+`issue_note` and `issue_label` are optional and allowed only at `report` with a positive `outputs.issue`. An allowance alone selects no label. A run requests at most one label on a new issue. It never creates labels or changes an existing issue.
+
+`inputs` allows and never asks: what a cleaner's own card names may be collected for its detector, and nothing more when the list is longer. When its card names something the list lacks, nothing is collected for it and its run ends `blocked`. That is a refusal, not a suspension: the next run looks at the rules again.
 
 ### Levels
 
@@ -46,7 +49,7 @@ One JSON object per line, appended once per run, metadata only: no text from a t
 | `repo` | yes | `host/owner/name` from the repo's remote, such as `github.com/example/target`; `local/` and the folder's name when there is no such address. |
 | `version` | yes | The full hash of the cleaners commit that ran, with `-dirty` when something in the folder was changed or new; `unknown` without git history. |
 | `level` | yes | The level the run had. |
-| `outcome` | yes | `noop` (nothing to do), `reported`, `proposed`, `merged`, `blocked` (a gate refused the result) or `failed` (the run could not check or could not confirm delivery). Only `propose` and above have `proposed`, and only the merge levels `merged`. |
+| `outcome` | yes | `noop` (nothing to do), `reported`, `proposed`, `merged`, `blocked` (a gate refused the run or its result) or `failed` (the run could not check or could not confirm delivery). Only `propose` and above have `proposed`, and only the merge levels `merged`. |
 | `cost_usd` | yes | Model cost of the run; 0 when the detector ended it. |
 | `pr` | no | The pull request the run opened or merged. Required with `proposed` and `merged`; refused with `noop` and `reported`, and in `shadow` and `report`. |
 | `evidence` | yes | `true` when the run can count towards a higher level: `version` is a commit that holds the cleaner, and `repo` has its host. `false` excludes the run from promotion evidence. It does not prevent a real issue from being opened. |

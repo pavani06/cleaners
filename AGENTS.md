@@ -11,8 +11,9 @@ Keep the maintainer's repositories healthy with little work from them.
 
 ## Project
 - Owner and decider: @pavani06
-- Done when: one cleaner has fixed a genuine problem in one of the maintainer's repositories at `merge-silent`, with its digest received, 24 hours of observation and its writer stopped, and a second cleaner of another kind has passed the same lab qualification, on that same engine release, with no change outside `cleaners/<id>/`.
-- Next step: the open [GitHub milestone](https://github.com/pavani06/cleaners/milestones) with the nearest due date. One engine mission is built at a time, under one coordinator. A milestone's title is an outcome; it has a due date the owner gave, and its description has a `Done when:` line and a `Decider:` line, plus an `Evidence:` line with links when it closes.
+- Done when (engine): the ladder to `propose` has run end to end in a staging repository on a prepared case, and a second cleaner of another kind has passed the same lab qualification, on that same engine release, with no change outside `cleaners/<id>/`.
+- Production proof (operations, no project gate): one cleaner has proposed a fix for a genuine problem in one of the maintainer's repositories at `propose` and the maintainer has merged that pull request; it is reported when it happens and blocks no milestone.
+- Next step: the open [GitHub milestone](https://github.com/pavani06/cleaners/milestones) with the nearest due date; when none has one, the first whose `Starts after:` fact has happened. On a tie, the one with the lowest number. Engine and catalog work proceed in parallel. A milestone's title is an outcome; it has a due date the owner gave, or a `Starts after:` line that names the fact it waits for, and its description has a `Done when:` line and a `Decider:` line, plus an `Evidence:` line with links when it closes.
 - An issue has a `Done when:` line and sits in the milestone it serves; one that serves only the initiative says how in a `Serves:` line.
 
 ## Build and test
@@ -25,10 +26,10 @@ Keep the maintainer's repositories healthy with little work from them.
 - CI: no required checks configured
 
 ## Catalog
-The cleaners in `cleaners/<id>/`. Before you create or change one, read [docs/catalog.md](docs/catalog.md): the done criteria, the line format, the snapshot and the batch.
+The cleaners in `cleaners/<id>/`. Before you create or change one, read [docs/catalog.md](docs/catalog.md): the done criteria, the line format and the snapshot.
 - A catalog change touches only `cleaners/<id>/cleaner.toml` and `cleaners/<id>/detect.py`. Any other path is an engine change with its own task. The detector imports the standard library only and reads no clock, and its reviewer reads the whole file, because a merged detector is a program every test run executes.
 - Write it on the bench: a worktree of your own, because `cleaner.py new` creates the folder beside the tool, and a new file that git sees in the main checkout turns every run's `version` to `-dirty` and stops a fleet's dispatch.
-- Catalog PRs wait in draft and merge as one batch in the window, because every merge to `main` makes an open mission PR repeat its checks. Each PR of a batch still merges only as `## Merge` says: its own checks and reviews at its head, and a current test merge.
+- Catalog PRs merge one by one, as `## Merge` says: their own checks and reviews at their head, and a current test merge. There is no batch and no window.
 - A cleaner on `main` runs nowhere. It reaches a repository through the approved revision and that repository's rules PR, both the owner's.
 
 ## Review path

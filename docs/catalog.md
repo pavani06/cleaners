@@ -15,8 +15,11 @@ that looks like the problem and prints nothing; to refuse is to exit non-zero wi
 4. It prints nothing on clean input: in its clean case, and on a public repository known to be clean when one exists.
    The PR names that repository, its commit and the command.
 5. When it cannot know, it refuses: a missing snapshot, a missing section, an unknown `schema`, a state GitHub has not
-   computed. While a card cannot plant a refusal (a case holds `expected` lines and `files`: `is_case` in
-   `cleaner.py`), the PR lists one command per refusal and its exit code.
+   computed. The card plants each refusal as a case of its own, with `refuses = true` in place of `expected` and its
+   `files` as in any case. Such a case passes only when the detector exits non-zero with its one line of reason on
+   stderr and prints nothing on stdout. It counts neither as the case with the problem nor as the clean one. A case
+   lists on stdin exactly its `files`, so it cannot plant a refusal over a listed file that is not in the copy: for such
+   a one the PR gives the command and its exit code.
 6. The detector reads its working folder only. `collected_at` in the snapshot is its clock. It calls no clock, network,
    environment variable or program:
    `grep -nE "\bnow\(|\btoday\(|\btime\.time\(|urlopen|\bsocket\b|environ|subprocess" cleaners/<id>/detect.py` prints nothing.
@@ -48,8 +51,14 @@ A detector that needs GitHub reads `.cleaners-input/github.json` in its working 
 and declares the sections it needs in the card: `inputs = ["github.pulls"]`. In a planted case the file is one more
 entry of `files`, and it is listed on stdin; the engine's contract keeps it out of that list in a real run, so a
 detector that reads stdin skips paths under `.cleaners-input/`. A section that is absent was not collected: refuse. A
-section that is present is complete. `collected_at` is when the collection started. The engine does not collect this
-file yet: until it does, a cleaner that reads it runs on its planted cases only, in no repository.
+section that is present is complete. `collected_at` is when the collection started. The engine collects the file in a
+run by hand, `python3 cleaner.py run <repo>`, with the token in `GH_TOKEN` or `GITHUB_TOKEN`, and only when the target
+consents: under `[cleaners.<id>]` of its `.cleaners.toml`, `inputs` lists every name the card's own `inputs` has. When a
+name is missing from that list, the cleaner ends `blocked`, in a run by hand and in a scheduled run alike, and nothing
+is requested from GitHub for it. When every name is listed, a scheduled run still collects nothing, and the cleaner ends
+`failed` there. Each of these ends comes before the detector reads the target. The owner adds the key, by the target's
+rules PR, and only once the revision of this project that runs there knows it: an older one takes `inputs` for an
+unknown key and refuses the whole rules file, so no cleaner runs in that repository.
 
 ## Review
 A cleaner is an easy item in the `fleet` skill's sort: one session writes it, and a fresh agent of another model than
@@ -57,15 +66,10 @@ the writer's runs the default review of `review-ladder` against `origin/main`. T
 "Done when". A rule that prints what it should not is a must-fix. A rarer case the reviewer imagines and the card does
 not promise is a case for the next version, listed in the PR, never a fix round. Two fix rounds at most.
 
-## The batch
-A batch is a set of cleaner PRs that merge together. Each PR stays in draft, with `Lands: with catalog batch <n>` in
-its body, after its review too. The batch merges in the window, which is any time when no engine mission PR is open:
-between missions, or at a mission's end, when its coordinator announces the window. An engine mission PR is a pull
-request of an item of an engine mission's contract: no other pull request closes the window. A mission's end is the
-end of its build: its last build item merged and verified, before the version of its live gate is approved. The
-catalog's own session merges the batch, one PR after another; a mission's coordinator never does, because a mission's
-grant covers its own items only. Each PR merges on its own checks and reviews at its head and a current test merge,
-so the next one repeats its checks on the new base.
+## Merging
+Each catalog PR merges on its own once its checks and reviews pass at its head and GitHub's test merge is current
+(`AGENTS.md`, Merge). There is no batch and no window, so a catalog PR never waits for an engine mission to end.
+When `main` moves under an open PR, its checks run again on the new base before it merges.
 
 ## After `main`
 Nothing runs yet. The owner approves a revision that holds the cleaner and merges the target's rules PR at `shadow`.

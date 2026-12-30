@@ -10,7 +10,7 @@
 
 A run writes nothing in the target repo's folder: its notes and its ledger line go to runs/ here. In report, what it finds
 also goes to one issue in the target's github.com repo, with the token in GH_TOKEN or GITHUB_TOKEN. For a cleaner whose card
-names `inputs`, a run also reads that repo's data from GitHub, with the same token.
+names `inputs`, a run also reads that repo's data from GitHub, with the same token, when its rules list each of them.
 Exit 0 when everything ran or you cancelled setup, 1 when something failed or was refused, 2 on wrong usage.
 """
 import contextlib
@@ -41,7 +41,7 @@ TIMEOUT = 300  # seconds one detector may take
 API_TIMEOUT = 30  # seconds GitHub may stay silent
 ISSUE_LIMIT = 65536  # local cap on characters in one report
 RULES = ".cleaners.toml"
-INPUTS = ("github.pulls", "github.issues", "github.milestones", "github.branches")  # what a card's `inputs` may name
+INPUTS = validate.INPUTS  # what a card's `inputs` may name
 INPUT_FOLDER = ".cleaners-input"  # where a detector finds them; no target may track the name
 
 # What init writes. never_read ignores letter case and holds at any depth.
@@ -497,7 +497,7 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
     """Run one cleaner in shadow or report and record the run. Returns its ledger entry and the issue's address or None.
 
     collected is what this run's collector remembers: {} before the first turn. Without it a cleaner whose card names inputs
-    ends failed.
+    ends failed, or blocked when its rules do not list each of them.
     The last four are for a scheduled run. transport stands in for github. path is the target's own path when repo is only
     the routine's name for its open folder. begun gets the entry once its metadata is valid and before anything is written
     or sent; when it raises, so does this, and nothing was. runs is the routine's name for the open folder of the notes and
@@ -507,10 +507,14 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
     scheduled, runs = runs is not None, runs or RUNS
     level = rule["level"]
     problem, found, url = None, [], None
+    end = "failed"  # how a run with a problem ends
     needs = None  # what the card names in `inputs`, once it is read
     guard = None  # while the reserved name is checked: the one reason that check fails with, whatever the error
     try:
         needs = load_card(name)["inputs"]
+        if unlisted := validate.unlisted(rule, needs):
+            end = "blocked"
+            raise Refused(f"{RULES} does not list {', '.join(unlisted)} in cleaners.{name}.inputs")
         cases = list(run_cases(name))
         # What stopped a detector where lines were due is the reason, as it was before a case could expect a refusal.
         if stopped := [lines for _, expected, lines in cases if isinstance(expected, list) and isinstance(lines, str)]:
@@ -558,7 +562,7 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
         problem = guard % {"kind": kind} if guard else text or (kind if scheduled or needs != [] else "")
     now, target, commit = datetime.now().astimezone(), repo_name(repo, path), version()
     entry = {"ts": now.isoformat(timespec="seconds"), "cleaner": name, "repo": target, "version": commit, "level": level,
-             "outcome": "failed" if problem else "reported" if found else "noop", "cost_usd": 0,
+             "outcome": end if problem else "reported" if found else "noop", "cost_usd": 0,
              "evidence": is_evidence(name, target, commit)}
     # Check the metadata before any publication, then validate the final outcome before appending it.
     if errors := validate.check_ledger(json.dumps(entry)):
@@ -588,7 +592,7 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
                 print(f"{name}: {entry['outcome'].upper()}, {problem}")
             entry["ts"] = datetime.now().astimezone().isoformat(timespec="seconds")
     else:
-        print(f"{name}: {'FAILED, ' + problem if problem else 'nothing to do'}")
+        print(f"{name}: {f'{end.upper()}, {problem}' if problem else 'nothing to do'}")
     if not entry["evidence"]:
         prefix = "a test run, " if level == "shadow" else ""
         print(f"{name}: {prefix}no evidence for a higher level: that takes a committed cleaner, with nothing changed or "
