@@ -11,6 +11,10 @@ import unicodedata
 
 import cleaner
 
+LEVELS = cleaner.validate.LEVELS
+# <path>:<number>: at the start of a line. A ": " ends the path, so "a.md: at 10:30: x" has no line number.
+NUMBERED = re.compile(r"(?:(?!: ).)+?:[0-9]+:")
+
 
 class Blocked(cleaner.Refused):
     """A gate refused the run, so it ends blocked."""
@@ -66,3 +70,30 @@ def rights(paths, never_read=()):
         return bool(plain(path) and allowed(path) and not hidden(path) and loose(path) != cleaner.RULES
                     and loose(path.split("/")[0]) != ".github")
     return Rights(allow, may, covers(guarded, loosely=True), hidden)
+
+
+def check_card(card, fixer):
+    """What is wrong with a card's `ceiling` and `fixes`, or None. fixer says whether the cleaner has a fix.py."""
+    ceiling, fixes, cases = card.get("ceiling", "report"), card.get("fixes", {}), card.get("cases")
+    if ceiling not in LEVELS[1:]:
+        return f"`ceiling` is one of {', '.join(LEVELS[1:])}"
+    if not isinstance(fixes, dict):
+        return "`fixes` is a table of cases"
+    for name, case in fixes.items():
+        one = isinstance(case, dict) and case.keys() - {"files", "finding", "allow"}
+        if not (one in ({"expected_files"}, {"abstains"}) and len(case) == 4
+                and cleaner.is_case({"files": case["files"], "expected": [case["finding"]]})
+                and isinstance(case["allow"], list) and case["allow"] and all(map(readable, case["allow"]))
+                and (case["abstains"] is True if "abstains" in case else case["expected_files"]
+                     and cleaner.is_case({"files": case["expected_files"], "expected": []}))):
+            return (f"fix case {name} needs `files`, `finding`, one line, `allow`, a list of path globs, and either "
+                    "`expected_files`, a table from path to text, or `abstains = true`")
+    if fixes and not fixer:
+        return "has fix cases and no fix.py"
+    if fixer and {"abstains" in case for case in fixes.values()} != {True, False}:
+        return "a fix.py needs a fix case with `expected_files` and one with `abstains`"
+    if ceiling != "report":
+        lines = [line for case in (cases.values() if isinstance(cases, dict) else ()) if cleaner.is_case(case)
+                 for line in case.get("expected", ())] + [case["finding"] for case in fixes.values()]
+        if wrong := [line for line in lines if NUMBERED.match(line)]:
+            return f"a cleaner with a ceiling above report prints no line number: {wrong[0]!r}"
