@@ -931,8 +931,8 @@ class Slots(Rows):
         for end, function, called, when in (
                 (check, "cleaner.run_one", "detect", None), (intent, "delivery.transport", "github", Host.saved),
                 (post, "cleaner.open_issue", "issue_number", saved), (replied, "delivery.settle", "held", None)):
-            for resolution in ("settle", "a person"):
-                for host in self.shapes():
+            for resolution, shapes in (("settle", (False, True)), ("clock settle", (False,)), ("a person", (False, True))):
+                for host in self.shapes(shapes):
                     with self.subTest(end.__name__, resolution=resolution):
                         before, fault = host.look(), [KILL, function, called]
                         first = host.left(host.run(2, None, (*fault, *([lambda: when(host)] if when else []))))
@@ -944,14 +944,19 @@ class Slots(Rows):
                         if resolution == "a person":
                             self.same(host.left(host.resolve("failed")),
                                              host.freed(second, "failed", told=["returned", None]))
-                        elif end is check:
-                            words = second | {"exit": ["raised", "Refused"], "out": []}
-                            self.same(host.left(host.settle()), words)
+                            continue
+                        act, state = host.settle(), "uncertain" if end is intent else "created"
+                        if end is check:
+                            settled = second | {"exit": ["raised", "Refused"], "out": []}
                         elif end is intent:
-                            self.same(host.left(host.settle()), host.settled(second, []))
+                            settled = host.settled(second, [])
                         else:
-                            known = "reply" if end is replied else "text"
-                            self.same(host.left(host.settle()), host.settled(second, [host.issue()], known))
+                            settled = host.settled(second, [host.issue()], "reply" if end is replied else "text")
+                        if resolution == "clock settle":
+                            act = host.command("settle", host.home, host.id, time="18:15")
+                            settled |= {"exit": ["returned", 1], "err": [routine.NO_REPORT]} if end is check else {
+                                "exit": ["returned", int(end is intent)], "out": [f"{host.slot()} {state}: {SAID[state]}"]}
+                        self.same(host.left(act), settled)
 
 
 REFUSED = {"revision": routine.NOT_APPROVED, "copy": routine.NOT_OURS, "pin": routine.UNPINNED}
