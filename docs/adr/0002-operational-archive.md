@@ -2,6 +2,13 @@
 
 Status: accepted · Date: 2026-12-29
 
+Source: the maintainer's approval on 2026-12-29 of the first shipment list
+(257 files) and the archive's name, with each front confirming its own part,
+given in the maintainer's T3 thread "Organização do Cleaners: backup e
+retomada fria" (message of 22:50 UTC). The held-out-cases rule below follows
+mission 3's approved contract, item 3.4, on
+[issue #60](https://github.com/pavani06/cleaners/issues/60).
+
 ## Context
 
 The knowledge an agent needs to resume work sits in two kinds of place. The
