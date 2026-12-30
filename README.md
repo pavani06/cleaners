@@ -172,7 +172,7 @@ A refusal is one line that says why. After any other error, read `status` before
 What to know before you start:
 
 - **The machine must be awake at the minute,** with you signed in: systemd stops your timers when you sign out, unless `loginctl enable-linger` is on for your user. A minute that passed is `missed` and is never replayed.
-- **What stops the runs of a pair until somebody acts.** `status` shows which one it is. `pause` stops them until `resume`. A rules file that differs in any byte from the one you approved stops every pair of that repository, until you approve the new one (step 4 of Install, once for each pair) or the approved bytes are back. A run that was cut short, or that does not know whether its report exists, stops them until you settle it (step 2 of Undo). A change in the program's folder, a commit in the clock's copy or another folder in its place stops them until that folder is as it was. A record of the pair's runs that cannot be read, or that has something twice, stops them until you undo the pair and install it again.
+- **What stops the runs of a pair until somebody acts.** `status` shows which one it is. `pause` stops them until `resume`. A rules file that differs in any byte from the one you approved stops every pair of that repository, until you approve the new one (step 4 of Install, once for each pair) or the approved bytes are back. A run that was cut short, or that does not know whether its report exists, stops them until you settle it (step 2 of Undo). A change in the program's folder, a commit in the clock's copy or another folder in its place stops them until that folder is as it was. A record of the pair's runs that cannot be read, or that has something twice, stops them until you undo the pair and install it again. When a state of `<home>` itself is empty or cannot be read, no command mends it, and `clock remove` refuses its pairs too. Stop the timers of this `<home>` with the `systemctl` line of Undo (`systemctl --user list-timers` shows them), keep the folder, look on GitHub for a report that may have gone out, and install in a new `<home>`.
 - **The clock's runs are caged.** The detector sees the copy, this project's cleaners and scripts, Python and the system's programs. It writes in the copy alone and has no network, no token and none of your other files. This holds for the clock alone, not for a run by hand, a rehearsal or `cleaner.py test`.
 - **Do not move or copy `<home>` after an install.** Its records hold full paths, so a command in the new place could act on the old one.
 
@@ -297,7 +297,7 @@ Do this for each pair. To change the schedule or the approved version, undo the 
    python3 <home>/engine/<revision>/routine.py clock remove <home> <units> <id>
    ```
 
-The timer's files and the clock's copy are gone. If another folder was in the place of that copy, it stays there. The history, the program and the token stay in `<home>`. When no pair is left, revoke the token on GitHub.
+The timer's files and the clock's copy are gone. If another folder was in the place of that copy, it stays there, and `clock add` refuses until you move that folder away. The history, the program and the token stay in `<home>`. When no pair is left, revoke the token on GitHub.
 
 ## Make your own cleaner
 

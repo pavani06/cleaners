@@ -126,13 +126,13 @@ class Guides(unittest.TestCase):
             "README.md": (
                 ("### Undo", ("`clock add` refuses until you move that folder away",)),
                 ("What to know before you start:", (
-                    "no command mends it, and `clock remove` refuses too", "with the `systemctl` line of Undo", "Keep the folder",
+                    "no command mends it, and `clock remove` refuses its pairs too", "with the `systemctl` line of Undo", "keep the folder",
                     "look on GitHub for a report that may have gone out", "install in a new `<home>`"))),
             "README.pt-BR.md": (
                 ("### Desfazer", ("o `clock add` recusa até você tirar essa pasta dali",)),
                 ("O que saber antes de começar:", (
-                    "nenhum comando conserta, e o `clock remove` também recusa", "com a linha do `systemctl` de Desfazer",
-                    "Guarde a pasta", "procure no GitHub um relatório que possa ter saído", "instale em um `<home>` novo")))}
+                    "nenhum comando conserta, e o `clock remove` também recusa as duplas dele", "com a linha do `systemctl` de Desfazer",
+                    "guarde a pasta", "procure no GitHub um relatório que possa ter saído", "instale em um `<home>` novo")))}
         for name, says in guides.items():
             section = (ROOT / name).read_text(encoding="utf-8").split(f"\n## {CLOCK[name][0]}\n")[1].split("\n## ")[0]
             for start, phrases in says:

@@ -172,7 +172,7 @@ Uma recusa é uma linha que diz o motivo. Depois de qualquer outro erro, leia o 
 O que saber antes de começar:
 
 - **O computador precisa estar acordado no minuto marcado,** com a sua sessão aberta: o systemd para os seus timers quando você sai da sessão, a não ser que o `loginctl enable-linger` esteja ligado para o seu usuário. Um minuto que passou fica como `missed` e nunca é refeito.
-- **O que para as rodadas de uma dupla até alguém agir.** O `status` mostra qual foi o caso. O `pause` para a dupla até o `resume`. Se o arquivo de regras tiver qualquer byte diferente do que você aprovou, param todas as duplas daquele repositório, até você aprovar o novo (passo 4 de Instalar, uma vez para cada dupla) ou até os bytes aprovados voltarem. Se uma rodada for interrompida, ou não souber se o relatório dela existe, a dupla para até você resolver (passo 2 de Desfazer). Se alguém mudar a pasta do programa, fizer um commit na cópia do relógio ou puser outra pasta no lugar dela, as rodadas param até essa pasta voltar a ser como era. Se o registro das rodadas da dupla não puder ser lido, ou tiver algo em dobro, elas param até você desfazer a dupla e instalar de novo.
+- **O que para as rodadas de uma dupla até alguém agir.** O `status` mostra qual foi o caso. O `pause` para a dupla até o `resume`. Se o arquivo de regras tiver qualquer byte diferente do que você aprovou, param todas as duplas daquele repositório, até você aprovar o novo (passo 4 de Instalar, uma vez para cada dupla) ou até os bytes aprovados voltarem. Se uma rodada for interrompida, ou não souber se o relatório dela existe, a dupla para até você resolver (passo 2 de Desfazer). Se alguém mudar a pasta do programa, fizer um commit na cópia do relógio ou puser outra pasta no lugar dela, as rodadas param até essa pasta voltar a ser como era. Se o registro das rodadas da dupla não puder ser lido, ou tiver algo em dobro, elas param até você desfazer a dupla e instalar de novo. Se um estado do próprio `<home>` estiver vazio ou não puder ser lido, nenhum comando conserta, e o `clock remove` também recusa as duplas dele. Pare os timers desse `<home>` com a linha do `systemctl` de Desfazer (o `systemctl --user list-timers` mostra quais são), guarde a pasta, procure no GitHub um relatório que possa ter saído e instale em um `<home>` novo.
 - **As rodadas do relógio são isoladas.** O detector enxerga a cópia, os cleaners e os scripts deste projeto, o Python e os programas do sistema. Só escreve na cópia e fica sem rede, sem token e sem os seus outros arquivos. Isso vale só para o relógio, não para uma rodada manual, um ensaio ou o `cleaner.py test`.
 - **Não mova nem copie a pasta `<home>` depois de instalar.** Os registros dela guardam caminhos completos, então um comando dado no lugar novo pode mexer no antigo.
 
@@ -297,7 +297,7 @@ Faça isto para cada dupla. Para trocar o horário ou a versão aprovada, desfa�
    python3 <home>/engine/<revision>/routine.py clock remove <home> <units> <id>
    ```
 
-Os arquivos do timer e a cópia do relógio somem. Se havia outra pasta no lugar dessa cópia, ela fica onde está. O histórico, o programa e o token continuam em `<home>`. Quando não sobrar nenhuma dupla, revogue o token no GitHub.
+Os arquivos do timer e a cópia do relógio somem. Se havia outra pasta no lugar dessa cópia, ela fica onde está, e o `clock add` recusa até você tirar essa pasta dali. O histórico, o programa e o token continuam em `<home>`. Quando não sobrar nenhuma dupla, revogue o token no GitHub.
 
 ## Criar o seu cleaner
 
