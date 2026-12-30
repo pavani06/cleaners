@@ -31,7 +31,9 @@ class RunTests(unittest.TestCase):
 
     def run_tests(self, *beginnings, **files):
         for name, text in files.items():
-            (self.root / "tests" / f"{name}.py").write_text(text, encoding="utf-8")
+            file = self.root / "tests" / f"{name.replace('__', '/')}.py"
+            file.parent.mkdir(exist_ok=True)
+            file.write_text(text, encoding="utf-8")
         done = subprocess.run([sys.executable, "-B", str(self.root / "scripts" / "run_tests.py"), *beginnings],
                               cwd=self.root / "tests", capture_output=True, text=True)
         return done.returncode, done.stdout
@@ -52,6 +54,35 @@ class RunTests(unittest.TestCase):
         odd = GOOD + "def fail(self): self.fail('told')\nfor sign in ('[a]', '*', '?'): setattr(A, 'test_' + sign, fail)\n"
         code, out = self.run_tests(test_odd=odd)
         self.assertEqual((code, out.splitlines()[-1]), (1, "5 tests: 1 passed, 1 skipped, 3 failed"))
+
+    def test_a_test_is_found_wherever_the_serial_command_finds_it(self):
+        """A class that its own module leaves out and another one imports, and a module in a package."""
+        cases = BAD + "def load_tests(loader, tests, pattern): return unittest.TestSuite([B('test_a')])\n"
+        code, out = self.run_tests(test_cases=cases, test_other="from test_cases import B")
+        self.assertEqual((code, out.splitlines()[-1]), (1, "4 tests: 2 passed, 0 skipped, 2 failed"))
+        for name in ("test_cases", "test_other"):
+            (self.root / "tests" / f"{name}.py").unlink()
+        (self.root / "tests" / "pkg").mkdir()
+        (self.root / "tests" / "pkg" / "__init__.py").touch()
+        self.assertEqual(self.run_tests(pkg__test_more=GOOD), (0, "2 tests: 1 passed, 1 skipped, 0 failed\n"))
+
+    def test_an_import_that_only_the_folder_of_the_script_allows_fails(self):
+        (self.root / "scripts" / "beside.py").touch()
+        code, out = self.run_tests(test_good=GOOD, test_beside="import beside")
+        self.assertEqual((code, out.splitlines()[-1]), (1, "3 tests: 1 passed, 1 skipped, 1 failed"))
+
+    def test_what_a_test_prints_does_not_decide(self):
+        """One prints and passes. One runs another test, which prints that it passed, and ends the process."""
+        inner = "import os, unittest\nclass C(unittest.TestCase):\n    def test_c(self): print('hello')\n    def test_d(self):\n" \
+                "        unittest.TextTestRunner().run(C('test_c'))\n        os._exit(0)\n"
+        code, out = self.run_tests(test_inner=inner)
+        self.assertEqual((code, out.splitlines()[-1]), (1, "2 tests: 1 passed, 0 skipped, 1 failed"))
+        self.assertIn("FAILED test_inner.C.test_d", out)
+
+    def test_a_class_that_skips_itself_is_skipped(self):
+        skips = "import unittest\nclass S(unittest.TestCase):\n    def test_s(self): pass\n    @classmethod\n" \
+                "    def setUpClass(cls): raise unittest.SkipTest('not here')\n"
+        self.assertEqual(self.run_tests(test_skips=skips), (0, "1 tests: 0 passed, 1 skipped, 0 failed\n"))
 
     def test_only_the_beginnings_given(self):
         self.assertEqual(self.run_tests("test_good", test_good=GOOD, test_bad=BAD),
