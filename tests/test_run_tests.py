@@ -102,6 +102,8 @@ class RunTests(unittest.TestCase):
         self.assertEqual(self.run_tests(test_skips=skips), (0, "1 tests: 0 passed, 1 skipped, 0 failed\n"))
 
     def start(self):
+        # A background job of a plain shell ignores SIGINT, and so would the process.
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
         process = subprocess.Popen([sys.executable, "-B", str(self.root / "scripts" / "run_tests.py")],
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         self.addCleanup(process.communicate)
@@ -156,10 +158,23 @@ class L(unittest.TestCase):
         memory = self.root / "memory"
         self.assertIn(f"AssertionError: {memory}/", self.run_tests(test_where=where)[1])
         self.assertEqual(list(memory.iterdir()), [])
-        memory.rmdir()  # a computer without it
+        script = self.root / "scripts" / "run_tests.py"
+        text = script.read_text(encoding="utf-8")
+        for change in "no programs there", "none at all":
+            if change == "none at all":
+                script.write_text(text, encoding="utf-8")
+                memory.rmdir()
+            else:
+                self.assertIn("os.statvfs(MEMORY).f_flag", text)
+                script.write_text(text.replace("os.statvfs(MEMORY).f_flag", "os.ST_NOEXEC"), encoding="utf-8")
+            with self.subTest(change):
+                self.on_disk(where)
+
+    def on_disk(self, where):
         code, out = self.run_tests(test_where=where)
         self.assertEqual((code, out.splitlines()[-1]), (1, "1 tests: 0 passed, 0 skipped, 1 failed"))
         self.assertIn(f"AssertionError: {tempfile.gettempdir()}/", out)
+        self.assertNotIn(f"AssertionError: {self.root}/", out)
 
     def test_a_run_that_is_told_to_stop_starts_no_more_tests_and_leaves_nothing(self):
         for told in (signal.SIGINT, signal.SIGTERM):
@@ -181,6 +196,21 @@ for n in range(200): setattr(N, f"test_{{n}}", one)
                 process.communicate(timeout=30)
                 self.assertNotEqual(process.returncode, 0)
                 self.assertLess(len(list(here.iterdir())), 100)
+                self.assertEqual(list((self.root / "memory").iterdir()), [])
+
+    def test_a_run_that_is_told_to_stop_while_it_looks_for_the_tests_stops(self):
+        for told in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(told):
+                here = self.root / f"looks{told}"
+                (self.root / "tests" / "test_slow.py").write_text(
+                    f"import pathlib, time\npathlib.Path({str(here)!r}).touch()\ntime.sleep(5)\n" + GOOD, encoding="utf-8")
+                process, limit = self.start(), time.monotonic() + 30
+                while not here.exists():
+                    self.assertLess(time.monotonic(), limit)
+                    time.sleep(0.01)
+                process.send_signal(told)
+                self.assertEqual(process.communicate(timeout=30)[0], "")
+                self.assertNotEqual(process.returncode, 0)
                 self.assertEqual(list((self.root / "memory").iterdir()), [])
 
     def test_only_the_beginnings_given(self):

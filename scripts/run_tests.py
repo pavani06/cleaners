@@ -12,7 +12,7 @@ One run of every test goes on at a time for one user of a computer, from whateve
 because one alone keeps the whole computer busy. A run of a part does not wait.
 
 The temporary files of the tests go to memory where the computer has a folder for that, because they are many and forced to the
-disk one by one. They are gone at the end, but for those of a run that was killed outright.
+disk one by one. They are gone at the end, but for those of a run that was killed outright or whose terminal was closed.
 
 Prints the output of each test that did not pass, then a count. Exits 0 only when every test ran and passed or was skipped.
 """
@@ -88,14 +88,20 @@ def turn():
 def main(beginnings):
     if not beginnings:
         turn()
-    signal.signal(signal.SIGTERM, signal.default_int_handler)  # it ends as with Ctrl-C, so that nothing stays in memory
-    with tempfile.TemporaryDirectory(prefix="cleaners-tests-", dir=MEMORY if os.access(MEMORY, os.W_OK) else None) as folder:
-        os.environ["TMPDIR"] = tempfile.tempdir = folder
-        return run_all(beginnings)
-
-
-def run_all(beginnings):
+    interrupt = signal.getsignal(signal.SIGINT)
+    if interrupt is signal.default_int_handler:  # unittest takes a KeyboardInterrupt for a module that cannot be imported
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
     tests = [(number, name) for number, (name, _) in enumerate(find()) if name.startswith(tuple(beginnings) or "")]
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)  # it ends as with Ctrl-C, so that nothing stays in memory
+    # Some tests run a program from their folder.
+    memory = os.access(MEMORY, os.W_OK) and not os.statvfs(MEMORY).f_flag & os.ST_NOEXEC
+    with tempfile.TemporaryDirectory(prefix="cleaners-tests-", dir=MEMORY if memory else None) as folder:
+        os.environ["TMPDIR"] = tempfile.tempdir = folder
+        return run_all(tests)
+
+
+def run_all(tests):
     counts = {"passed": 0, "skipped": 0, "failed": 0}
     with ThreadPoolExecutor(JOBS) as pool:
         running = {pool.submit(run, *test): test[1] for test in tests}
