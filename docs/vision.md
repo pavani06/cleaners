@@ -23,6 +23,11 @@ não aprova missões, promoções nem merges.
 | M4 · `merge-delayed` | Para uma classe restrita de correções, quando é seguro integrar após uma espera? | Demonstrar que a espera permite veto, que uma verificação reprovada bloqueia o merge e que a alteração final ainda atende às regras. |
 | M5 · `merge-silent` | O dono pode deixar de acompanhar cada caso autorizado? | Observar uma correção real integrada sem intervenção por caso, verificar o resultado no destino e localizar a mudança no resumo. Uma falha chega ao dono e permite recuperação. |
 
+As missões M4 e M5 estão congeladas por decisão do dono em 2026-12-29. A linha de
+chegada do projeto para em `propose` (ver `AGENTS.md`, Project). As duas linhas da
+tabela ficam como registro do caminho e só voltam ao planejamento depois que essa
+linha de chegada for atingida e o dono decidir de novo.
+
 ## Seis capacidades essenciais
 
 1. **Motor de correção.** Produzir a menor mudança que resolve o achado. Se dois guias puderem ser o destino, deixar a escolha para uma pessoa.

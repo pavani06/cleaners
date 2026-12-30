@@ -67,15 +67,10 @@ the writer's runs the default review of `review-ladder` against `origin/main`. T
 "Done when". A rule that prints what it should not is a must-fix. A rarer case the reviewer imagines and the card does
 not promise is a case for the next version, listed in the PR, never a fix round. Two fix rounds at most.
 
-## The batch
-A batch is a set of cleaner PRs that merge together. Each PR stays in draft, with `Lands: with catalog batch <n>` in
-its body, after its review too. The batch merges in the window, which is any time when no engine mission PR is open:
-between missions, or at a mission's end, when its coordinator announces the window. An engine mission PR is a pull
-request of an item of an engine mission's contract: no other pull request closes the window. A mission's end is the
-end of its build: its last build item merged and verified, before the version of its live gate is approved. The
-catalog's own session merges the batch, one PR after another; a mission's coordinator never does, because a mission's
-grant covers its own items only. Each PR merges on its own checks and reviews at its head and a current test merge,
-so the next one repeats its checks on the new base.
+## Merging
+Each catalog PR merges on its own once its checks and reviews pass at its head and GitHub's test merge is current
+(`AGENTS.md`, Merge). There is no batch and no window, so a catalog PR never waits for an engine mission to end.
+When `main` moves under an open PR, its checks run again on the new base before it merges.
 
 ## After `main`
 Nothing runs yet. The owner approves a revision that holds the cleaner and merges the target's rules PR at `shadow`.
