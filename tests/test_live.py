@@ -3615,19 +3615,26 @@ class Commands(Rows):
                                     for state in ("created", "reused")])
             self.assertEqual(sum(request[0] == "POST" for request in host.hub.read()["log"]), 1)
 
-    def test_q_a_page_that_has_only_rows_of_another_pair(self):
-        for command, tables in (("run", ("slots", "starts")), ("settle", ("starts",)), ("remove", ("slots",)),
-                                ("retire", ("slots",))):
+    def test_q_a_table_of_several_pages(self):
+        """Its first page has only rows of another pair, and only some commands read those. The last one has or gets this pair's."""
+        for command, spares, reads in (("run", ("slots", "starts"), ()), ("settle", ("starts",), ("slots",)),
+                                       ("remove", ("slots",), ()), ("retire", ("slots",), ()), ("status", (), ("slots",))):
             def prepare(host):
                 earlier(host.state / "routine.db", host.first)
                 return self.prepares(host, command)
             with contextlib.closing(Commanding(prepare)) as stage:
                 whole, _ = self.harmed(stage.host, stage.acting)
                 self.assertEqual(whole["exit"], ["returned", 0])
-                for table in tables:
-                    with self.subTest(command, table=table):
+                for table, which in (*((table, 0) for table in spares + reads), *((table, -1) for table in spares)):
+                    with self.subTest(command, table=table, which=which):
                         stage.reset()
-                        self.same(self.harmed(stage.host, stage.acting, table, 0)[0], whole)
+                        look, names = self.harmed(stage.host, stage.acting, table, which)
+                        if table in spares and which == 0:
+                            self.same(look, whole)
+                        else:
+                            self.assertEqual((look["exit"], look["out"], look["err"]), (
+                                ["returned", 1], [], ["DatabaseError; read `status` before you go on"]))
+                            self.assertNotIn(f"home/state/{stage.host.version}/routine.db", names)
 
     def test_q13_a_page_that_has_only_old_rows_of_the_pair(self):
         with contextlib.closing(Host(name="look")) as host:
