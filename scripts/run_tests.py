@@ -4,6 +4,9 @@ It runs what `python3 -m unittest discover -s tests` finds. Run from anywhere:
 python3 scripts/run_tests.py             every test
 python3 scripts/run_tests.py test_live   the tests whose id begins with test_live; more than one beginning is fine
 
+It is for the tests that this project has, methods of a TestCase class. It does not support a FunctionTestCase, or a TestSuite
+with a run() of its own. Like the serial command, it does not see that a module ended the process while it was imported.
+
 Prints the output of each test that did not pass, then a count. Exits 0 only when every test ran and passed or was skipped.
 """
 
@@ -40,8 +43,10 @@ def one(number, name, ending):
     """In a process of its own: run the test with that place and that id, and write how it ended when it is over."""
     found, test = find()[int(number)]
     assert found == name, f"{found} is in the place of {name}"
+    me = os.getpid()
     result = unittest.TextTestRunner(warnings="default").run(unittest.TestSuite([test]))
-    if result.wasSuccessful() and (result.testsRun or result.skipped):
+    # A child that the test forked, and that came back from it, gets here too.
+    if os.getpid() == me and result.wasSuccessful() and (result.testsRun or result.skipped):
         Path(ending).write_text("skipped" if result.skipped else "passed", encoding="utf-8")
 
 

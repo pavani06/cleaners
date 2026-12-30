@@ -79,6 +79,14 @@ class RunTests(unittest.TestCase):
         self.assertEqual((code, out.splitlines()[-1]), (1, "2 tests: 1 passed, 0 skipped, 1 failed"))
         self.assertIn("FAILED test_inner.C.test_d", out)
 
+    def test_a_forked_child_does_not_speak_for_its_test(self):
+        """The child returns from the test, as if it had passed. Then its parent fails, or ends the process."""
+        forks = "import os, unittest\nclass D(unittest.TestCase):\n" + "".join(
+            f"    def test_{name}(self):\n        if pid := os.fork():\n            os.waitpid(pid, 0)\n            {end}\n"
+            for name, end in (("fails", "self.fail('told')"), ("gone", "os._exit(0)"), ("passes", "pass")))
+        code, out = self.run_tests(test_forks=forks)
+        self.assertEqual((code, out.splitlines()[-1]), (1, "3 tests: 1 passed, 0 skipped, 2 failed"))
+
     def test_a_class_that_skips_itself_is_skipped(self):
         skips = "import unittest\nclass S(unittest.TestCase):\n    def test_s(self): pass\n    @classmethod\n" \
                 "    def setUpClass(cls): raise unittest.SkipTest('not here')\n"
