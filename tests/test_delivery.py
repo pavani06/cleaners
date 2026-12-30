@@ -1,3 +1,4 @@
+import base64
 import copy
 import http.client
 import json
@@ -10,13 +11,14 @@ import unittest
 from collections import namedtuple
 from contextlib import ExitStack
 from unittest import mock
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from test_cleaner import PASSES, RULES, Base  # noqa: E402
 import cleaner  # noqa: E402
 import delivery  # noqa: E402
 import proposal  # noqa: E402
+import routine  # noqa: E402
 
 REPO = "/repos/team/project"
 URL = "https://github.com/team/project/issues/"
@@ -872,6 +874,7 @@ TARGET = f"github.com/{SLUG}"
 API, WEB = f"https://api.github.com/repos/{SLUG}", f"https://github.com/{SLUG}"
 FIRST, SECOND = "src/a.py: import `os` is never used", "src/b.py: import `re` is never used"
 REVISION = "e" * 40
+WRITES = ["/git/blobs", "/git/trees", "/git/commits", "/git/refs", "/pulls"]  # one file's whole proposal, in order
 File = namedtuple("File", "data mode protected")  # these two have the fields of fix.py's
 Change = namedtuple("Change", "finding commit files before after")
 
@@ -957,6 +960,10 @@ class Lab:
     def change(self, **fields):
         self.file.write_text(json.dumps(self.read() | fields))
 
+    def move(self):
+        """The default branch goes on to another commit."""
+        self.change(refs=self.read()["refs"] | {"main": self.tips[1]})
+
     def writes(self):
         return [path.removeprefix(f"/repos/{SLUG}") for method, path, _ in self.read()["log"] if method != "GET"]
 
@@ -966,14 +973,76 @@ class Lab:
 
     def answer(self, method, path, body):
         url, data = urlsplit(path), self.read()
-        self.change(log=data["log"] + [[method, path, None]])
-        rest, query = url.path.removeprefix(f"/repos/{SLUG}"), parse_qs(url.query)
+        self.change(log=data["log"] + [[method, path, self.saved() is not None]])
+        rest, query = unquote(url.path.removeprefix(f"/repos/{SLUG}")), parse_qs(url.query)
+
+        def ref(name):
+            return {"ref": f"refs/heads/{name}", "url": f"{API}/git/refs/heads/{name}",
+                    "object": {"type": "commit", "sha": data["refs"][name]}}
+
+        if method == "POST":
+            return self.made(rest, body, data, ref)
+        if rest == "":
+            return 200, {"full_name": SLUG, "url": API, "html_url": WEB, "default_branch": "main"}
+        if rest.startswith("/git/matching-refs/heads/"):
+            return 200, [ref(name) for name in sorted(data["refs"]) if name.startswith(rest[25:])]
+        if rest.startswith("/git/ref/heads/"):
+            return (200, ref(rest[15:])) if rest[15:] in data["refs"] else (404, {})
+        if rest.startswith("/pulls/"):
+            return next(((200, one) for one in data["pulls"] if one["number"] == int(rest[7:])), (404, {}))
         assert (rest, query.pop("state"), query.pop("sort")) == ("/pulls", ["all"], ["created"]), path
         if query == {"direction": ["desc"], "per_page": ["1"]}:
             return 200, data["pulls"][-1:]
         page = int(query.pop("page")[0])
         assert query == {"direction": ["asc"], "per_page": ["100"]}, path
         return 200, data["pulls"][(page - 1) * 100:page * 100]
+
+    def made(self, rest, body, data, ref):
+        if rest == "/git/blobs":
+            sha = git(self.bare, "hash-object", "-w", "--stdin", data=base64.b64decode(body["content"])).decode().strip()
+            return 201, {"sha": sha, "url": f"{API}/git/blobs/{sha}"}
+        if rest == "/git/trees":
+            index = {"GIT_INDEX_FILE": str(self.folder / "index")}
+            git(self.bare, "read-tree", body["base_tree"], **index)
+            for one in body["tree"]:
+                git(self.bare, "update-index", "--add", "--cacheinfo", f"{one['mode']},{one['sha']},{one['path']}", **index)
+            sha = git(self.bare, "write-tree", **index).decode().strip()
+            return 201, {"sha": sha, "url": f"{API}/git/trees/{sha}"}
+        if rest == "/git/commits":
+            who = {f"GIT_{side}_{field}": body[side.lower()][field.lower()]
+                   for side in ("AUTHOR", "COMMITTER") for field in ("NAME", "EMAIL", "DATE")}
+            parents = [arg for parent in body["parents"] for arg in ("-p", parent)]
+            sha = git(self.bare, "commit-tree", body["tree"], *parents, data=body["message"].encode(), **who).decode().strip()
+            return 201, {"sha": sha, "url": f"{API}/git/commits/{sha}", "html_url": f"{WEB}/commit/{sha}",
+                         "tree": {"sha": body["tree"]}, "parents": [{"sha": parent} for parent in body["parents"]]}
+        if rest == "/git/refs":
+            name = body["ref"].removeprefix("refs/heads/")
+            if name in data["refs"]:
+                return 422, {}
+            data["refs"][name] = body["sha"]
+            self.change(refs=data["refs"])
+            return 201, ref(name)
+        assert rest == "/pulls", rest
+        if any(one["state"] == "open" and one["head"]["ref"] == body["head"] and one["head"]["repo"] == {"full_name": SLUG}
+               for one in data["pulls"]):
+            return 422, {}
+        number = max((one["number"] for one in data["pulls"]), default=0) + 1
+        pull = remote_pull(number, body["head"], sha=data["refs"][body["head"]], base=body["base"])
+        self.change(pulls=[*data["pulls"], pull | {"title": body["title"], "body": body["body"]}])
+        return 201, pull
+
+    def saved(self):
+        try:
+            return json.loads((self.state / "x.proposal").read_bytes())
+        except FileNotFoundError:
+            return None
+
+    def record(self, data):
+        folder = os.open(self.state, os.O_RDONLY)
+        try:
+            routine._save(folder, "x.proposal", data)
+        finally:
+            os.close(folder)
 
     def fix(self, line=FIRST, files=None):
         """The change of a fixer that answered these files."""
@@ -988,9 +1057,15 @@ class Lab:
     def request(self, method, path, payload=None):
         return cleaner.github(method, path, "inert", payload)
 
-    def run_once(self, found=(FIRST,)):
-        """(the receipt or None, what may be proposed)."""
-        return proposal.look("look", TARGET, found, self.request)
+    def run_once(self, found=(FIRST,), fix=None, version=REVISION):
+        """What a run does from its history on, with a fixer that always answers: (the receipt, whether it started)."""
+        end, left = proposal.look("look", TARGET, found, self.request)
+        if end:
+            assert left == {}, left
+            return end, False
+        line = next(iter(left))
+        change = (fix or self.fix)(line)
+        return proposal.send(self.repo, "look", TARGET, left[line], change, version, self.request, self.record), True
 
 
 class Connection:
@@ -1032,14 +1107,20 @@ class Proposing(unittest.TestCase):
         self.lab = Lab()
         self.addCleanup(self.lab.close)
 
-    def ends(self, disposition, writes=(), fixer=True, found=(FIRST,)):
-        got, left = self.lab.run_once(found)
-        self.assertEqual((got["disposition"], got["transmission"], self.lab.writes(), left), (disposition, "not_sent", [], {}))
+    def ends(self, disposition, writes=(), fixer=True, **how):
+        """One run ends so, after exactly these writes, and its fixer started or not."""
+        before = len(self.lab.writes())
+        got, started = self.lab.run_once(**how)
+        self.assertEqual(
+            (got["disposition"], got["transmission"], self.lab.writes()[before:], started, got["number"] is not None),
+            (disposition, "attempted" if disposition in ("created", "uncertain") else "not_sent", list(writes), fixer,
+             disposition in ("created", "reused")), got)
         return got
 
-    def goes_on(self, name=None, found=(FIRST,)):
-        end, left = self.lab.run_once(found)
-        self.assertEqual((end, next(iter(left.values())), self.lab.writes()), (None, name or branch(), []))
+    def goes_on(self, name=None, **how):
+        """The run ends as G1, on this branch."""
+        self.ends("created", WRITES, **how)
+        self.assertEqual({*self.lab.read()["refs"]}, {"main", "other", name or branch()})
 
     def pages(self, *pages, newest=None):
         """The history is these pages, each a list or a (status, data), and then empty ones. The newest is by default the
@@ -1062,6 +1143,33 @@ class Proposal(Proposing):
         self.assertEqual(len(keys), 8)
         for one in keys:
             self.assertRegex(one, r"\A[0-9a-f]{32}\Z")
+
+    def test_g01_with_nothing_there_the_content_the_branch_and_the_pull_request_go_out_in_order_and_a_read_confirms(self):
+        got = self.ends("created", WRITES)
+        data, objects = self.lab.read(), proposal.prepare(self.lab.repo, "look", self.lab.fix())
+        self.assertEqual((got["number"], got["url"]), (1, "https://github.com/Team/One/pull/1"))
+        self.assertEqual(data["refs"], {"main": self.lab.base, "other": self.lab.base, branch(): objects["commit"][0]})
+        root, listed = "/repos/Team/One", "/repos/Team/One/pulls?state=all&sort=created&direction="
+        reads = [f"{listed}desc&per_page=1", f"{listed}asc&per_page=100&page=1", root,
+                 f"{root}/git/matching-refs/heads/{branch()}", f"{root}/git/ref/heads/main"]
+        # From the first write on the intent is on disk.
+        self.assertEqual(data["log"], [*(["GET", path, False] for path in reads),
+                                       *(["POST", root + path, True] for path in WRITES), ["GET", f"{root}/pulls/1", True]])
+        self.assertEqual(self.lab.saved(), {
+            "repository": TARGET, "base": "main", "base_commit": self.lab.base, "branch": branch(),
+            "tree": objects["tree"][0], "commit": objects["commit"][0], "step": "pull", "number": 1})
+        self.lab.start()  # two files that get the same bytes: a request for each
+        both = {"src/a.py": b"", "src/b.py": b""}
+        self.ends("created", ["/git/blobs", *WRITES], fix=lambda line: self.lab.fix(line, both))
+        odd = "rel/\xe9 #1"  # a default branch whose name needs its escapes in an address
+        self.lab.start(refs={odd: self.lab.base}, twist=replying("", lambda data: data | {"default_branch": odd}))
+        self.ends("created", WRITES)
+
+    def test_g02_g03_a_branch_at_its_commit_is_used_and_one_at_another_commit_blocks_and_is_named(self):
+        self.lab.start(refs={branch(): self.lab.proposed(), branch(n=12): self.lab.tips[1]})
+        self.ends("created", ["/pulls"])
+        self.lab.start(refs={branch(): self.lab.base})
+        self.assertIn(branch(), self.ends("blocked")["reason"])
 
     def test_g04_g05_h8_an_open_proposal_of_the_pair_is_pointed_at_and_no_fixer_starts(self):
         for row, one, found in (("G4", remote_pull(3, branch()), [FIRST]),
@@ -1160,12 +1268,37 @@ class Proposal(Proposing):
         with self.subTest("G14 alike"):
             self.goes_on(branch(n=2))
 
+    def test_g15_g16_the_default_branch_may_move_after_its_last_read_and_not_before(self):
+        def moves(where):  # just after this request was answered
+            def twist(rest, status, data):
+                if rest == where:
+                    self.lab.move()
+                return status, data
+            return twist
+
+        with self.subTest("G15"):
+            self.lab.start(twist=moves(f"/git/matching-refs/heads/{branch()}"))
+            self.ends("blocked")
+        for where in ("/git/ref/heads/main", *WRITES):
+            with self.subTest("G16", where=where):
+                self.lab.start(twist=moves(where))
+                self.ends("created", WRITES)
+                refs = self.lab.read()["refs"]
+                parents = git(self.lab.bare, "rev-parse", f"{refs[branch()]}^@").decode().split()
+                self.assertEqual((refs["main"], parents), (self.lab.tips[1], [self.lab.tips[0]]))
+
     def test_g17_g18_one_answer_gives_one_commit_and_another_answer_another_commit_on_the_same_branch(self):
         one, again, other = (proposal.prepare(self.lab.repo, "look", self.lab.fix(files={"src/a.py": data}))
                              for data in (b"print(1)\n", b"print(1)\n", b"\nprint(1)\n"))
         self.assertEqual(one, again)
         self.assertNotEqual(one["tree"][0], other["tree"][0])
         self.assertNotEqual(one["commit"][0], other["commit"][0])
+        made = []
+        for data, version in ((b"print(1)\n", REVISION), (b"print(1)\n", "f" * 40), (b"\nprint(1)\n", "f" * 40)):
+            self.lab.start()
+            self.ends("created", WRITES, fix=lambda line: self.lab.fix(line, {"src/a.py": data}), version=version)
+            made.append(self.lab.read()["refs"][branch()])
+        self.assertEqual(made, [one["commit"][0], one["commit"][0], other["commit"][0]])
 
     def test_g19_only_the_named_files_bytes_differ_and_a_path_that_is_no_regular_file_is_refused(self):
         (self.lab.repo / "many").mkdir()
@@ -1174,15 +1307,16 @@ class Proposal(Proposing):
         (self.lab.repo / "src/\xe9 x.py").write_bytes(b"import os\n")
         base = self.lab.commit()
         files = {"src/a.py": b"print(1)\r\n", "src/sub/c.sh": b"x", "many/f7": b"", "src/\xe9 x.py": b"y"}
+        git(self.lab.bare, "fetch", "-q", str(self.lab.repo), "main")
+        self.lab.start(refs={"main": base})
         self.lab.base = base
-        objects = proposal.prepare(self.lab.repo, "look", self.lab.fix(files=files))
-        index = {"GIT_INDEX_FILE": str(self.lab.folder / "index")}
-        git(self.lab.repo, "read-tree", base, **index)
+        self.ends("created", ["/git/blobs"] * 3 + WRITES, fix=lambda line: self.lab.fix(line, files))
+        made = self.lab.read()["refs"][branch()]
+        changed = git(self.lab.bare, "diff-tree", "-r", "--no-renames", "-z", base, made).decode().split("\0")[:-1]
+        self.assertEqual({path: info.split()[:2] for info, path in zip(changed[::2], changed[1::2])},
+                         {path: [":100755", "100755"] if path.endswith(".sh") else [":100644", "100644"] for path in files})
         for path, data in files.items():
-            sha = git(self.lab.repo, "hash-object", "-w", "--stdin", data=data).decode().strip()
-            mode = "100755" if path.endswith(".sh") else "100644"
-            git(self.lab.repo, "update-index", "--cacheinfo", f"{mode},{sha},{path}", **index)
-        self.assertEqual(objects["tree"][0], git(self.lab.repo, "write-tree", **index).decode().strip())
+            self.assertEqual(git(self.lab.bare, "cat-file", "blob", f"{made}:{path}"), data)
         for path, mode in (("src/link", "120000"), ("src/link", "100644"), ("src/mod", "100644"), ("src", "100644"),
                            ("no.py", "100644"), ("src/a.py/x", "100644"), ("src/a.py", "100755")):
             with self.subTest(path, mode=mode), self.assertRaises(cleaner.Refused):
@@ -1224,6 +1358,23 @@ Merge it to accept the correction. Close it without merging to refuse it: this f
         self.assertIn("\n\nThis repository protects none of them.\n\nBefore", body)
         with self.assertRaises(cleaner.Refused):
             proposal.text("look", self.lab.fix("x" * 65536), "c" * 40, REVISION)
+        got = self.ends("failed", fix=lambda line: self.lab.fix("x" * 65536))
+        self.assertEqual(got["reason"], proposal.PREPARING)  # no error but GitHub's is quoted
+
+    def test_g21_g22_the_later_read_takes_any_state_and_no_other_base_branch(self):
+        for state in ("closed", "merged"):
+            ended = less(remote_pull(1, "x", state), "head", "base")
+            with self.subTest("G21", state=state):
+                self.lab.start(twist=replying("/pulls/1", lambda data: data | ended))
+                self.ends("created", WRITES)
+
+        def other(data):
+            return data | {"base": data["base"] | {"ref": "other"}}
+
+        self.lab.start(twist=lambda rest, status, data: (status, other(data) if rest in ("/pulls", "/pulls/1") else data))
+        self.ends("uncertain", WRITES)  # the reply and the read agree with each other, not with what was asked
+        self.lab.start(twist=replying("/pulls/1", other))
+        self.ends("uncertain", WRITES)
 
     def test_h11_h12_h14_the_reading_must_reach_the_newest_pull_request(self):
         full, no = self.ORDINARY, remote_pull(101, branch(), "closed")
@@ -1255,6 +1406,7 @@ Merge it to accept the correction. Close it without merging to refuse it: this f
         self.lab.start(full[0], twist=then(full[0], remote_pull(2, "p")))
         with self.subTest("H14 opens one"):
             self.goes_on()
+            self.assertEqual(self.lab.read()["pulls"][-1]["number"], 3)
         self.lab.start(full[0], twist=then(full[0], remote_pull(2, branch())))
         with self.subTest("H14 the one that opens is read"):
             self.assertEqual(self.ends("reused", fixer=False)["number"], 2)

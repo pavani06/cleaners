@@ -15,6 +15,7 @@ import os
 import re
 from collections import Counter
 from datetime import datetime, timezone
+from urllib.parse import quote
 
 import cleaner
 
@@ -23,6 +24,13 @@ AUTHOR = {"name": "cleaners", "email": "cleaners@noreply.invalid"}  # .invalid i
 HISTORY = "the history of pull requests could not be read whole, so nothing was sent"
 OPEN = "a proposal of this cleaner is open"
 REFUSED = "the owner closed the proposal of every finding"
+PREPARING = "the proposal could not be prepared, and nothing was sent"
+MOVED = "the default branch moved, and nothing was sent"
+UNSAVED = "the proposal could not be saved first, so nothing was sent"
+CONTENT = "GitHub did not take the proposal's content; no branch and no pull request was asked for"
+BRANCH = "the proposal's branch may exist; the slot is held until a person looks"
+PULL = "the pull request may exist; the slot is held until a person looks"
+CREATED = "a later read shows the pull request"
 
 
 def receipt(disposition, transmission, reason, number=None, repository=None):
@@ -85,6 +93,32 @@ def standing(entry):
             or at is not None and (state == "open" or datetime.strptime(at, TIME).strftime(TIME) != at)):
         raise cleaner.Undelivered("GitHub returned a pull request in no readable state")
     return state if at is None else "merged"
+
+
+def named(answer, wanted, repository):
+    """Raises unless the answer has this hash and is of this repository."""
+    placed(answer, repository)
+    if answer["sha"] != wanted:
+        raise cleaner.Undelivered("GitHub answered with another object than the one computed here")
+
+
+def points(answer, branch, repository):
+    """The commit that this branch is at, as the answer says."""
+    placed(answer, repository)
+    if answer["ref"] != f"refs/heads/{branch}" or answer["object"]["type"] != "commit":
+        raise cleaner.Undelivered("GitHub answered with another branch")
+    if not re.fullmatch(r"[0-9a-f]{40}", answer["object"]["sha"]):
+        raise cleaner.Undelivered("GitHub answered with a branch at no readable commit")
+    return answer["object"]["sha"]
+
+
+def agrees(answer, intent):
+    """The number of the pull request in this answer. Raises unless all else in it is what the intent says, in any state."""
+    number, base, head = numbered(answer, intent["repository"]), answer["base"], answer["head"]
+    if not (here(base, intent["repository"]) and here(head, intent["repository"]) and base["ref"] == intent["base"]
+            and head["ref"] == intent["branch"] and head["sha"] == intent["commit"]):
+        raise cleaner.Undelivered(f"GitHub shows pull request {number} otherwise than it was asked for")
+    return number
 
 
 # The history
@@ -235,3 +269,66 @@ def text(name, change, commit, version):
     if len(body) > cleaner.ISSUE_LIMIT:
         raise cleaner.Refused(f"the text takes {len(body)} characters and the limit is {cleaner.ISSUE_LIMIT}")
     return f"Cleaner {name}: correct one finding", body
+
+
+def send(repo, name, repository, branch, change, version, request, record):
+    """The receipt of this change's one pull request, on the branch that look gave.
+
+    record(data) saves the intent before the first write, and again with `step` after the branch and after the pull request
+    was confirmed. When it raises, nothing more is sent. No request that failed is sent again.
+    """
+    end = "failed", "not_sent", PREPARING  # what an error means from here on
+    try:
+        root, objects = api(repository), prepare(repo, name, change)
+        (tree, tree_payload), (commit, commit_payload) = objects["tree"], objects["commit"]
+        title, body = text(name, change, commit, version)
+        about = request("GET", root)
+        base = about["default_branch"]
+        placed(about, repository)
+        if f"github.com/{about['full_name']}".lower() != repository.lower():
+            raise cleaner.Undelivered("GitHub answered with another repository")
+        refs = request("GET", f"{root}/git/matching-refs/heads/{branch}")
+        if not isinstance(refs, list):
+            raise cleaner.Undelivered("GitHub's list of branches is malformed")
+        for ref in refs:
+            placed(ref, repository)
+            if not ref["ref"].startswith(f"refs/heads/{branch}"):
+                raise cleaner.Undelivered("GitHub listed a branch that was not asked for")
+        at = [points(ref, branch, repository) for ref in refs if ref["ref"] == f"refs/heads/{branch}"]
+        if at and at != [commit]:
+            return receipt("blocked", "not_sent", f"the branch {branch} holds another commit; delete it to go on")
+        if points(request("GET", f"{root}/git/ref/heads/{quote(base)}"), base, repository) != change.commit:
+            return receipt("blocked", "not_sent", MOVED)
+        intent = {"repository": repository, "base": base, "base_commit": change.commit, "branch": branch, "tree": tree,
+                  "commit": commit, "step": "intent"}
+        end = "blocked", "not_sent", UNSAVED
+        record(intent)
+        end = "failed", "not_sent", CONTENT
+        if not at:
+            for blob, payload in objects["blobs"]:
+                named(request("POST", f"{root}/git/blobs", payload), blob, repository)
+            named(request("POST", f"{root}/git/trees", tree_payload), tree, repository)
+            made = request("POST", f"{root}/git/commits", commit_payload)
+            named(made, commit, repository)
+            if ("tree" in made and made["tree"]["sha"] != tree
+                    or "parents" in made and [parent["sha"] for parent in made["parents"]] != [change.commit]):
+                raise cleaner.Undelivered("GitHub answered with a commit of another tree or parent")
+            end = "uncertain", "attempted", BRANCH
+            made = request("POST", f"{root}/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit})
+            if points(made, branch, repository) != commit:
+                raise cleaner.Undelivered("GitHub answered with another commit")
+            record(intent | {"step": "branch"})
+        end = "uncertain", "attempted", PULL
+        made = request("POST", f"{root}/pulls", {"title": title, "head": branch, "base": base, "body": body})
+        number = agrees(made, intent)
+        record(intent | {"step": "pull", "number": number})
+        if agrees(request("GET", f"{root}/pulls/{number}"), intent) != number:
+            raise cleaner.Undelivered("GitHub shows another pull request")
+        return receipt("created", "attempted", CREATED, number, repository)
+    except Exception as error:
+        disposition, transmission, words = end
+        try:
+            words = because(words, error)
+        except Exception:  # the receipt matters more than its words
+            pass
+        return {"disposition": disposition, "transmission": transmission, "reason": words, "number": None, "url": None}
