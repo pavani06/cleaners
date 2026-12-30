@@ -555,8 +555,8 @@ class Hub:
         self.note = lambda *what: None
 
     def __call__(self, host, timeout=None):
-        if host != "api.github.com":
-            self.wrong.append(host)
+        if (host, timeout) != ("api.github.com", 30):  # the seconds GitHub may stay silent
+            self.wrong.append((host, timeout))
         self.tries += 1
         self.before(self.tries)
         return Connection(self, self.fail.get(self.tries))
@@ -765,6 +765,8 @@ class Inputs(Base):
         self.folder = self.folder.resolve()
         self.targets, self.noted, self.found, self.started, self.real_run = 0, 0, None, [], subprocess.run
         self.patch(mock.patch.object(subprocess, "run", self.running))
+        (self.folder / "temp").mkdir()
+        self.patch(mock.patch.object(tempfile, "tempdir", str(self.folder / "temp")))
         self.git("remote", "add", "origin", "git@github.com:Team/project.git")
         self.patch(mock.patch.dict(os.environ, GH_TOKEN=TOKEN, GITHUB_TOKEN=""))
         self.fresh()
@@ -848,8 +850,8 @@ class Inputs(Base):
 
     def left(self, run):
         """All that one run leaves: how it ended (the exit code, or the error that left the command), the lines it printed, on
-        each of the two streams, the ledger, the log, the other files in runs/, and what changed in the target's folder, .git
-        included.
+        each of the two streams, the ledger, the log, the other files in runs/, what is new in the temporary folder, and what
+        changed in the target's folder, .git included. In a printed line a note is NOTE only when its file is there.
 
         The log has, in one order and each with its turn, every request, reads and the destination's too, with a word when its
         token is not the hub's, and every detector that started on the target, with its whole file. Not looked at here:
@@ -863,22 +865,26 @@ class Inputs(Base):
             return {path: (info.st_mode, info.st_size, info.st_mtime_ns) for folder, folders, files in os.walk(self.repo)
                     for path in (folder, *(os.path.join(folder, name) for name in folders + files))
                     for info in (os.lstat(path),)}
-        here, before = cleaner.RUNS.parent, state()
+        here, before, temporary = cleaner.RUNS.parent, state(), {*os.listdir(tempfile.gettempdir())}
         (here / "log").write_text("")
         self.noted = 0
         with open(here / "printed", "w", buffering=1) as out, open(here / "told", "w", buffering=1) as err, \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 ended = run()
+            except AssertionError:  # run's own check, whose words say what was wrong
+                raise
             except Exception as error:
                 ended = type(error)
-        printed = re.sub(re.escape(str(cleaner.RUNS)) + r"/\S+\.txt", "NOTE", (here / "printed").read_text())
+        printed = re.sub(re.escape(str(cleaner.RUNS)) + r"/\S+\.txt", lambda path: "NOTE" if os.path.isfile(path[0]) else path[0],
+                         (here / "printed").read_text())
         files = sorted(cleaner.RUNS.iterdir()) if cleaner.RUNS.exists() else []
         after = state()
         return {"ended": ended, "printed": printed.splitlines(), "told": (here / "told").read_text().splitlines(),
                 "ledger": [{key: entry[key] for key in entry if key not in ("ts", "version")} for entry in self.ledger()],
                 "log": [json.loads(line) for line in (here / "log").read_text().splitlines()],
                 "notes": [[file.stem.split("-")[-1], file.read_text()] for file in files if file.name != "ledger.jsonl"],
+                "temporary": [] if ended == -signal.SIGKILL else sorted({*os.listdir(tempfile.gettempdir())} - temporary),
                 "target": sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))}
 
     maxDiff = None
@@ -923,7 +929,7 @@ class Inputs(Base):
         left = self.left(run or self.command)
         self.assertEqual(left, {
             "ended": ended, "printed": [] if printed is None else lines + [*printed], "told": [*told], "ledger": ledger,
-            "log": log, "notes": notes, "target": []})
+            "log": log, "notes": notes, "temporary": [], "target": []})
         self.assertEqual(self.hub.wrong, [])
         return left
 
@@ -1624,12 +1630,21 @@ class Inputs(Base):
                     with self.failing(lambda: error(f"with {TOKEN} in it"), *place):
                         self.assertLeft(Turn("needs", "failed", begun, why=told), level=level, *[
                             Turn("other", "noop", [*([] if begun else ["START"]), *ASKS["issues"]], ["issues"])])
+        # Near miss: without inputs the text stays as before them.
+        self.look("plain")
+        for level, place in (("shadow", listing), ("report", reading)):
+            with self.subTest("plain", level=level):
+                self.fresh()
+                self.enable("plain", level=level)
+                with self.failing(lambda: OSError(f"with {TOKEN} in it"), *place):
+                    self.assertLeft(Turn("plain", "failed", why=f"with {TOKEN} in it"), level=level)
 
     def test_t1_t2_the_token(self):
         self.look("needs", ["github.pulls"])
         self.look("plain")
         self.enable("needs", "plain")
         for first, second, sent in ((None, None, None), ("", "", None), ("a\nb", "", None), ("", "a\nb", None), ("a b", "", None),
+                                    ("a\n", "", None), ("", "a\n", None),
                                     ("one", "two", "one"), ("", "two", "two"), (None, "two", "two")):
             with self.subTest(first=first, second=second), mock.patch.dict(os.environ):
                 for name, value in (("GH_TOKEN", first), ("GITHUB_TOKEN", second)):
@@ -1727,7 +1742,7 @@ class Inputs(Base):
                 self.enable(*why, "look", level=level)
                 self.assertLeft(*(Turn(name, "failed", why=reason) for name, reason in why.items()), look, level=level)
             # One error at a reading of a card that never tells the kind of its cleaner. The second gives nothing but the kind.
-            for name, number, error in itertools.product(("broken", "wrong"), (1, 2), self.ERRORS):
+            for name, number, error in itertools.product(why, (1, 2), self.ERRORS):
                 with self.subTest(name, level=level, number=number, error=error()):
                     self.fresh()
                     self.enable(name, "look", level=level)
@@ -1892,8 +1907,11 @@ class Inputs(Base):
         transport = delivery.recording(lambda *args: through.append(args), through.append)
         rules = (self.repo / ".cleaners.toml").read_text()
         rule = tomllib.loads(rules)["cleaners"]["look"]
-        self.assertLeft(Turn("look", "noop", FIRST, ["pulls"]), level="report", ended=(None, "not_sent", []), run=lambda: (
-            cleaner.run_one("look", self.repo, lambda path: False, rule, rules, {}, transport)[1], transport.transmission, through))
+
+        def run():
+            entry, url = cleaner.run_one("look", self.repo, lambda path: False, rule, rules, {}, transport)
+            return entry["outcome"], url, transport.transmission, through
+        self.assertLeft(Turn("look", "noop", FIRST, ["pulls"]), level="report", ended=("noop", None, "not_sent", []), run=run)
 
     def test_f1_the_file_cannot_be_written(self):
         self.look("first", ["github.pulls"])
@@ -1986,8 +2004,11 @@ class Inputs(Base):
                         end = "failed" if str(error) else "reported" if found else "noop"
                         self.assertLeft(Turn(name, end, gets=[], found=found, why="" if found else str(error)), level=level)
 
+    HUNG = 600  # seconds, far above what a busy machine needs for one run
+
     def killed(self, wanted):
-        """The exit code of a run in a process of its own, killed when it reaches the wanted request or, with None, the detector."""
+        """The exit code of a run in a process of its own, killed when it reaches the wanted request or, with None, the detector.
+        Words instead when the run does not end."""
         def child():
             detect, reply = cleaner.detect, self.hub.reply
 
@@ -2003,10 +2024,13 @@ class Inputs(Base):
             cleaner.detect, self.hub.reply = dying, noted
             tempfile.tempdir, os.environ["TMPDIR"] = None, str(self.folder / "temp")
             self.command()
-        (self.folder / "temp").mkdir(exist_ok=True)
         process = multiprocessing.get_context("fork").Process(target=child)
         process.start()
-        process.join()
+        process.join(self.HUNG)
+        if process.exitcode is None:
+            process.kill()
+            process.join()
+            return f"still going after {self.HUNG} seconds"
         return process.exitcode
 
     def test_f3_a_killed_run_leaves_no_word(self):
@@ -2160,7 +2184,8 @@ class Inputs(Base):
             ended = act(lambda: routine.tick(state, id, now))
             pair, = routine.status(state, now)
             row = pair["slots"][-1]
-            self.assertEqual((row["state"], row["slot"]), (ended["state"], ended["slot"]))
+            slot = now().replace(second=0).isoformat()
+            self.assertEqual((row["state"], row["slot"], ended["slot"]), (ended["state"], slot, slot))
             return row["state"], bool(row["hold"]), row["transmission"]
         self.assertLeft(end, run=run, ended=(end.end or "failed", False, "not_sent"), printed=None)
 
@@ -2597,7 +2622,8 @@ class Inputs(Base):
         for listed, end, reason, turns, planted in (
                 (None, "blocked", general, [refused], []),
                 (NEEDS, "failed", "the check or the delivery failed and nothing was sent", [Turn("look", "failed")], ["look"]),
-                ([], "blocked", general, [refused], []), (["github.checks"], "blocked", "invalid rules file", [], [])):
+                ([], "blocked", general, [refused], []), (["github.checks"], "blocked", "invalid rules file", [], []),
+                (NEEDS, "failed", "the check or the delivery failed and nothing was sent", [Turn("look", "failed")], ["look"])):
             with self.subTest(listed=listed):
                 self.fresh()
                 self.schedule("look", lists={"look": listed})
@@ -2617,7 +2643,8 @@ class Inputs(Base):
                     1, f"{slot} {end}: {reason}\n", slot, end, "not_sent", False, False))
 
     def test_k9_one_error_at_each_call_of_a_refused_turn(self):
-        """This row looks at less: the end, the outcomes, the requests, the detectors, the temporary folders, whose the notes are."""
+        """This row looks at less: the end, the outcomes, the requests and whose turn made them, the detectors, the temporary
+        folders, whose the notes are."""
         self.found = "found it\n"
         self.patch(mock.patch.dict(os.environ, {"PATH": os.environ["PATH"], "GH_TOKEN": TOKEN}, clear=True))
         self.look("refused", self.PAIR)
@@ -2637,6 +2664,7 @@ class Inputs(Base):
                  [name for name, _ in self.started[first:]], len(made), [name for name, _ in left["notes"]]),
                 (ended, [*zip(("refused", "next"), outcomes)], (FIRST + report * (level == "report")) * goes_on,
                  ["next"] * 3 * goes_on, 3 * goes_on, ["next"] * goes_on))
+            self.assertEqual({line[0] for line in left["log"]}, {1} if goes_on else set())  # nothing in the refused turn
         for level in ("shadow", "report"):
             self.fresh_repo()
             self.enable("refused", "next", level=level, lists={"refused": None})
