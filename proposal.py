@@ -63,7 +63,7 @@ def placed(answer, repository, number=None):
     for field, start, kind in (("url", f"https://api.github.com{api(repository)}", "pulls"),
                                ("html_url", f"https://{repository}", "pull")):
         rest = f"/{kind}/{number}" if number else "(/.*)?"
-        if field in answer and not re.fullmatch(f"(?i:{re.escape(start)}){rest}", answer[field]):
+        if field in answer and not re.fullmatch(f"(?i:{re.escape(start)}){rest}", answer[field], re.ASCII):
             raise cleaner.Undelivered("an address in GitHub's answer names another place")
 
 
@@ -221,7 +221,7 @@ def prepare(repo, name, change):
             mode, called = data[at:end - 21].split(b" ", 1)
             path, oid = folder + called, data[end - 20:end].hex()
             inside = {one for one in left if one.startswith(path + b"/")}
-            if inside:  # git refuses to read what is no folder as one
+            if inside and mode == b"40000":  # git would read a submodule's commit as a folder too
                 oid = replaced(oid, path + b"/")
                 left -= inside
             elif path in left:
@@ -285,7 +285,7 @@ def send(repo, name, repository, branch, change, version, request, record):
         about = request("GET", root)
         base = about["default_branch"]
         placed(about, repository)
-        if f"github.com/{about['full_name']}".lower() != repository.lower():
+        if not re.fullmatch(f"(?i:{re.escape(repository)})", f"github.com/{about['full_name']}", re.ASCII):
             raise cleaner.Undelivered("GitHub answered with another repository")
         refs = request("GET", f"{root}/git/matching-refs/heads/{branch}")
         if not isinstance(refs, list):

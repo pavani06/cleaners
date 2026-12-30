@@ -1105,6 +1105,8 @@ def misplaced(number):
         yield f"{field} of another number", {field: right.removesuffix(str(number)) + "72"}
         yield f"{field} that only starts like the right one", {field: right + "2"}
         yield f"{field} null", {field: None}
+        # In Unicode the long s is an s of another letter case.
+        yield f"{field} with a letter of no address", {field: right.replace("https", "http" + chr(0x17F))}
 
 
 class Proposing(unittest.TestCase):
@@ -1322,8 +1324,13 @@ class Proposal(Proposing):
                          {path: [":100755", "100755"] if path.endswith(".sh") else [":100644", "100644"] for path in files})
         for path, data in files.items():
             self.assertEqual(git(self.lab.bare, "cat-file", "blob", f"{made}:{path}"), data)
+        # A submodule at a commit that is in the repository itself, and has src/a.py.
+        git(self.lab.repo, "update-index", "--add", "--cacheinfo", f"160000,{base},src/own")
+        git(self.lab.repo, "commit", "-qm", "x")
+        self.lab.base = git(self.lab.repo, "rev-parse", "HEAD").decode().strip()
         for path, mode in (("src/link", "120000"), ("src/link", "100644"), ("src/mod", "100644"), ("src", "100644"),
-                           ("no.py", "100644"), ("src/a.py/x", "100644"), ("src/a.py", "100755")):
+                           ("no.py", "100644"), ("src/a.py/x", "100644"), ("src/a.py", "100755"),
+                           ("src/own/src/a.py", "100644")):
             with self.subTest(path, mode=mode), self.assertRaises(cleaner.Refused):
                 proposal.prepare(self.lab.repo, "look", self.lab.fix()._replace(files={path: File(b"x", mode, False)}))
         with self.assertRaisesRegex(cleaner.Refused, "SHA-1"):
@@ -1512,6 +1519,22 @@ class ProposalSweepAnswers(Proposing):
         self.answers("X13", "/pulls", (201, another), "uncertain", WRITES)
         self.step("pull")
         self.answers("X14 another number", "/pulls/1", (200, another), "uncertain", WRITES)
+
+    def test_x9_x17_a_letter_that_only_unicode_takes_for_one_of_the_name_names_another_repository(self):
+        name = "Team/Site-Kit"  # Team/One has no letter with such a twin
+
+        def request(method, path, payload=None):
+            answer = cleaner.github(method, path.replace(name, SLUG), "inert", payload)
+            return json.loads(json.dumps(answer).replace(SLUG, name))
+
+        self.enterContext(mock.patch.object(self.lab, "request", request))
+        self.enterContext(mock.patch(f"{__name__}.TARGET", f"github.com/{name}"))
+        self.ends("created", WRITES)
+        dotless, kelvin = name.replace("i", chr(0x131)), name.replace("K", chr(0x212A))
+        for where in ("/pulls", "/pulls/1"):
+            self.answers("X17", where, lambda data: data | {"html_url": data["html_url"].replace(SLUG, dotless)},
+                         "uncertain", WRITES)
+        self.answers("X9", "", lambda data: data | {"full_name": kelvin}, "failed")
 
     def test_x18_a_commit_of_the_right_hash_and_another_tree_or_parent_asks_for_no_branch(self):
         base, other = {"sha": self.lab.base}, {"sha": "8" * 40}
