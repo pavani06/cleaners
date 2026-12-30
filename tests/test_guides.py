@@ -120,6 +120,26 @@ class Guides(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual([phrase for phrase in says if phrase not in inspect], [])
 
+    def test_both_guides_say_what_the_clock_does_not_mend(self):
+        """Another folder in the place of a copy, and a state that cannot be read, with what the owner does about each."""
+        guides = {
+            "README.md": (
+                ("### Undo", ("`clock add` refuses until you move that folder away",)),
+                ("What to know before you start:", (
+                    "no command mends it, and `clock remove` refuses too", "with the `systemctl` line of Undo", "Keep the folder",
+                    "look on GitHub for a report that may have gone out", "install in a new `<home>`"))),
+            "README.pt-BR.md": (
+                ("### Desfazer", ("o `clock add` recusa até você tirar essa pasta dali",)),
+                ("O que saber antes de começar:", (
+                    "nenhum comando conserta, e o `clock remove` também recusa", "com a linha do `systemctl` de Desfazer",
+                    "Guarde a pasta", "procure no GitHub um relatório que possa ter saído", "instale em um `<home>` novo")))}
+        for name, says in guides.items():
+            section = (ROOT / name).read_text(encoding="utf-8").split(f"\n## {CLOCK[name][0]}\n")[1].split("\n## ")[0]
+            for start, phrases in says:
+                with self.subTest(name, start=start):
+                    part = section.split(f"\n{start}")[1].split("\n### ")[0]
+                    self.assertEqual([phrase for phrase in phrases if phrase not in part], [])
+
     def test_the_lab_page_lists_the_clock_s_tool_and_what_is_proved_about_inputs(self):
         def lacks(text):
             runner, = re.findall(r"^- runner tests · .*$", text, re.M)

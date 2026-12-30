@@ -252,8 +252,8 @@ class Host(pilot.Base):
 
     def refresh(self):
         """The clock's own step, outside a run."""
-        with routine._opened(self.copy.parent / "lock", os.O_RDWR) as lock:
-            assert not routine._refresh(str(self.copy), SLUG, pilot.TOKEN, lock)
+        with routine._opened(self.copy.parent / "lock", os.O_RDWR) as lock, routine._opened(self.copy, os.O_RDONLY) as copy:
+            assert not routine._refresh(str(self.copy), SLUG, pilot.TOKEN, lock, routine._identity(copy))
 
     def hash(self):
         """The hash of the rules file at the tip."""
@@ -702,14 +702,20 @@ class Host(pilot.Base):
         return self.ends(before, "reused", "reported", note=True, requests=self.reads(shown))
 
     def replaced(self, how):
-        """Another folder stands at the path of the copy, and the enrolled one is aside. how: a clone with the refs of the
-        engine and a changed file, a repository without them, or a link to the enrolled one. A git left a lock file in each."""
+        """Another folder stands at the path of the copy, and the engine's is aside. how: a copy of it, git's files too, or a
+        clone with the same refs, each with a changed file, a repository without them, or a link to the engine's. A git left a
+        lock file in each."""
         aside = self.book / "aside"
         self.copy.rename(aside)
         if how == "a link":
             self.copy.symlink_to(aside)
         elif how == "the right refs":
             shutil.copytree(aside, self.copy)
+            (self.copy / "README.md").write_text("mine\n", encoding="utf-8")
+        elif how == "a clone":
+            self.git(self.folder, "clone", "-q", str(aside), str(self.copy))
+            for ref in ("tip", "next"):
+                self.git(self.copy, "update-ref", f"refs/cleaners/{ref}", "HEAD")
             (self.copy / "README.md").write_text("mine\n", encoding="utf-8")
         else:
             self.git(self.folder, "init", "-q", str(self.copy))
@@ -2279,10 +2285,9 @@ class Proof(Rows):
     # A second enrollment of pair 3, by `clock remove` and `clock add`.
 
     def spare(self):
-        """The commands get another folder as the copy of pair 3. The one that its enrollment knows is back after the test."""
+        """The copy of pair 3 is aside, so `clock add` makes another. The one that its enrollment knows is back after the test."""
         copy, aside = self.host.copy, self.host.book / "aside"
         copy.rename(aside)
-        shutil.copytree(aside, copy)
 
         def back():
             shutil.rmtree(copy)
@@ -2294,7 +2299,8 @@ class Proof(Rows):
         """The rules, and the copy, have pair 3 at this time from now on."""
         self.host.push({".cleaners.toml": self.rules.replace(self.host.daily("18:00"), self.host.daily(at))})
         self.host.pin()
-        self.host.refresh()
+        if self.host.copy.exists():
+            self.host.refresh()
         self.host.at = at
         if at != "18:00":
             self.addCleanup(self.moved, "18:00")
@@ -3431,6 +3437,133 @@ class Commands(Rows):
                     self.same(host.plainly(self.works(host, act)), end)
                     self.assertEqual(list(map(changed, map(pilot.tree, folders), before)), [[], []])
 
+    def test_e9_clock_add_where_another_folder_is_and_no_active_id_has_it(self):
+        for how in ("the right refs", "a clone", "no refs", "a link"):
+            for enrolled in (True, False):
+                with self.subTest(how, enrolled=enrolled), contextlib.closing(Installs()) as host:
+                    id = host.installed() if enrolled else None
+                    if not enrolled:  # the lookup of the hash leaves a copy that no id has
+                        self.assertEqual(host.left(host.add(pin="0" * 64))["exit"], ["returned", 1])
+                    host.replaced(how)
+                    folders = host.copy, host.book / "aside"
+                    before = list(map(pilot.tree, folders))
+                    if enrolled:
+                        self.refuses(host, host.add(), routine.MOVED)
+                        self.works(host, host.remove(id, day=4, time="20:00"))
+                    ends = []
+                    for pin in ("0" * 64, None):
+                        look = host.left(host.add(pin=pin, day=4, time="20:01"))
+                        ends.append([look["exit"], look["err"], list(map(changed, map(pilot.tree, folders), before))])
+                    self.assertEqual(ends, [[["returned", 1], [routine.NOT_OURS], [[], []]]] * 2)
+                    # A person moves that folder away, and may put the engine's own back.
+                    host.copy.rename(host.book / "theirs")
+                    if how != "no refs":
+                        folders[1].rename(host.copy)
+                    self.works(host, host.add(day=4, time="20:02"))
+                    self.assertEqual(host.far(), (True, 1 + enrolled, int(enrolled), 2))
+
+    def test_e9_a_mark_that_does_not_count(self):
+        with contextlib.closing(Installs()) as host:
+            self.assertEqual(host.left(host.add(pin="0" * 64))["exit"], ["returned", 1])
+            aside, git = host.book / "aside", host.copy / ".git"
+            mark = git / routine.MARK
+            (host.copy / "README.md").write_text("mine\n", encoding="utf-8")
+            (git / "index.lock").touch()
+            for name, change, moved in (
+                    ("none", lambda: None, mark), ("empty", mark.touch, mark), ("a folder", mark.mkdir, mark),
+                    ("a pipe", lambda: os.mkfifo(mark), mark), ("a link to it", lambda: mark.symlink_to(aside), mark),
+                    ("more text", lambda: mark.write_text(aside.read_text(encoding="utf-8") + "0", encoding="utf-8"), mark),
+                    ("git's folder is a link", lambda: git.symlink_to(aside), git)):
+                with self.subTest(name):
+                    moved.rename(aside)
+                    change()
+                    self.refuses(host, host.add(), routine.NOT_OURS)
+                    if moved.is_dir() and not moved.is_symlink():
+                        moved.rmdir()
+                    else:
+                        moved.unlink(missing_ok=True)
+                    aside.rename(moved)
+            with self.subTest("it cannot be read"):
+                mark.chmod(0)
+                self.refuses(host, host.add(), routine.NOT_OURS)
+                mark.chmod(0o600)
+            self.works(host, host.add())  # near miss: as the engine left it
+
+    def test_e9_the_copy_of_another_pair_is_at_the_path(self):
+        with contextlib.closing(Installs()) as host:
+            id = host.installed()
+            two, place = host.target("two", "team/two"), host.place.with_name("two") / host.version
+            host.commit(two, {".cleaners.toml": (host.remote / ".cleaners.toml").read_text(encoding="utf-8"), "b.md": "fine\n"})
+            (host.book / "github.com/team/two.git").symlink_to(two)
+            place.parent.mkdir()
+            host.copy.rename(place)
+            before = pilot.tree(place)
+            for pin in ("0" * 64, None):
+                look = host.left(host.add(target="team/two", pin=pin))
+                self.assertEqual((look["exit"], look["err"]), (["returned", 1], [routine.NOT_OURS]))
+                self.assertEqual(changed(pilot.tree(place), before), [])
+            place.rename(host.copy)
+            self.works(host, host.add())
+            self.works(host, host.add(target="team/two"))
+            self.assertEqual(host.ids()[0], id)
+
+    def test_e9_a_file_system_that_does_not_tell_the_birth_time(self):
+        with contextlib.closing(Installs()) as host:
+            def add():
+                routine._identity = lambda handle: None
+                return host.add()()
+            for _ in range(2):
+                look = host.left(add)
+                self.assertEqual((look["exit"], len(look["err"])), (["returned", 1], 1))
+                self.assertRegex(look["err"][0], "does not tell the birth time of a folder$")
+            self.assertEqual(host.far(), (False, 0, 0, 0))
+
+    def test_e10_clock_add_of_a_new_pair_where_a_state_cannot_be_read(self):
+        with contextlib.closing(Installs()) as host:
+            another = host.home / "state" / ("a" * 40)
+            another.mkdir()
+            whole = (host.state / "routine.db").read_bytes()
+            for state in (host.state, another):
+                file = state / "routine.db"
+                for name, data in (("empty", b""), ("damaged", b"no database"), ("cut", whole[:len(whole) // 2])):
+                    with self.subTest(name, own=state == host.state):
+                        file.write_bytes(data)
+                        before = pilot.tree(host.home)
+                        end, out, err = self.said(host, host.add())
+                        self.assertEqual((end, out, len(err)), (("returned", 1), [], 1))
+                        if name == "empty":
+                            self.assertEqual(err, ["the routine state in this folder is empty, so nothing is known of it"])
+                        self.assertEqual(changed(pilot.tree(host.home), before), [])
+                        self.assertFalse(host.units.exists())
+                file.unlink()
+                if state == host.state:
+                    file.write_bytes(whole)
+            self.works(host, host.add())  # near miss: the other state folder has no file
+
+    def test_e10_a_new_home_takes_the_place_of_one_whose_state_cannot_be_read(self):
+        """The way out that the guide gives: the old home stays as it is, and its units too."""
+        with contextlib.closing(Installs()) as host:
+            old = host.installed()
+            (host.state / "routine.db").write_bytes(b"")
+            before = pilot.tree(host.home)
+            source, host.home = host.tool, host.folder / "new"
+            for act in (host.command("engine", host.home, source, host.version),
+                        host.command("token", host.home, text=pilot.TOKEN)):
+                self.assertEqual(self.said(host, act), (("returned", 0), [], []))
+            end, (id,), err = self.said(host, host.add(revision=host.version))
+            self.assertEqual((end, err), (("returned", 0), []))
+            self.assertEqual(sorted(os.listdir(host.units)), sorted(
+                f"cleaners-{one}.{kind}" for one in (old, id) for kind in ("service", "timer")))
+            self.assertEqual(self.said(host, host.command("run", host.home, id, time="19:00", revision=host.version)),
+                             (("returned", 0), ["2026-12-02T19:00:00+00:00 noop: nothing to report"], []))
+            self.assertEqual(changed(pilot.tree(source.parent.parent), before), [])
+
+    @staticmethod
+    def said(host, act):
+        """(how it ended, its output, its errors), for a home that a look cannot read."""
+        end = sweeping.apart(lambda: host.apart(act), host.out)
+        return end, *((host.book / name).read_text(encoding="utf-8").splitlines() for name in ("stdout", "stderr"))
+
     def test_h5_the_units_on_weekdays_and_with_an_odd_path(self):
         units = routine._units(pathlib.Path('/a b/50%/"c"\\$HOME'), "r", "id", "7 18 * * 1-5")
         self.assertIn("\nOnCalendar=Mon..Fri *-*-* 18:07:00 UTC\n", units["timer"])
@@ -3526,6 +3659,50 @@ class Commands(Rows):
             self.works(host, act)
             before = host.look()
             self.same(host.left(host.run(5)), host.noop(before))
+
+    def cut(self, host, step):
+        """`clock remove` dies once it has done this step: Z1, Z2 or Z3. Returns the old id."""
+        act, old = self.removal(host), host.id
+        at, rows = {1: f"{old}.timer", 2: f"{old}.service", 3: str(host.copy)}[step], host.removes(host.look())
+
+        def dies():
+            def dying(real):
+                def call(path, *args, **more):
+                    if str(path).endswith(at):
+                        os.kill(os.getpid(), signal.SIGKILL)
+                    return real(path, *args, **more)
+                return call
+            os.unlink, os.rename = dying(os.unlink), dying(os.rename)
+            return act()
+        look = host.left(dies)
+        self.assertEqual(look["exit"], ["killed"])
+        self.same(host.plainly(look), rows[step])
+        return old
+
+    def good_day(self, host):
+        """The next run of the pair, on day 5, ends as noop."""
+        host.words |= {host.first: "<earlier id>", host.id: "<id>"}
+        before = host.look()
+        self.same(host.left(host.run(5)), host.noop(before))
+
+    def test_e9_clock_add_after_a_clock_remove_that_was_cut(self):
+        for step in (1, 2, 3):
+            with self.subTest(step=step), contextlib.closing(Installs()) as host:
+                old = self.cut(host, step)
+                self.assertNotEqual(host.installed(day=4, time="20:01"), old)
+                self.assertEqual(host.far(), (True, 2, 1, 5 - step))
+                self.good_day(host)
+
+    def test_e11_an_old_id_whose_removal_was_cut_is_removed_after_the_pair_has_a_new_one(self):
+        with contextlib.closing(Installs()) as host:
+            old = self.cut(host, 1)
+            host.installed(day=4, time="20:01")
+            end = host.plainly(host.look())
+            for kind in ("service", "timer"):
+                del end["files"][f"<root>/units/cleaners-<look 1>.{kind}"]
+            for _ in range(2):
+                self.same(host.plainly(self.works(host, host.remove(old, day=5))), end)
+            self.good_day(host)
 
     # clock settle
 
