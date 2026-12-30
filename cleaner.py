@@ -140,8 +140,8 @@ def detect(cleaner, folder, paths):
     return done.stdout.splitlines()
 
 
-def caged(name):
-    """Become the detector of this cleaner in a cage around the working folder. Returns its exit code; an error starts none.
+def caged(name, program="detect.py"):
+    """Become this program of the cleaner in a cage around the working folder. Returns its exit code; an error starts none.
 
     It sees that folder, the cleaners, Python and the system's programs, and may write in the folder alone. It has no network
     and no other process in sight. All that it starts dies with it, and it dies with the process that called this one.
@@ -190,7 +190,7 @@ def caged(name):
     read_only(b"/", 1, 0, 0x8000)  # AT_RECURSIVE
     read_only(os.fsencode(copy), 0, 1, 0)
     os.chdir(copy)
-    os.execv(python, [python, str(CLEANERS / name / "detect.py")])
+    os.execv(python, [python, str(CLEANERS / name / program)])
 
 
 def new(name):
