@@ -24,7 +24,7 @@ Keep the maintainer's repositories healthy with little work from them.
 - Lint / typecheck: none
 - Docs check: `python3 scripts/check_docs.py`
 - Lab: [docs/lab.md](docs/lab.md) lists the verification tools; a PR that adds, renames or retires one updates it.
-- CI: no required checks configured
+- CI: `.github/workflows/checks.yml` runs the docs check, the planted cases and the tests above on Python 3.11 and 3.12 for every pull request and push to `main`; which checks are required is branch protection, the owner's to set
 
 ## Catalog
 The cleaners in `cleaners/<id>/`. Before you create or change one, read [docs/catalog.md](docs/catalog.md): the done criteria, the line format and the snapshot.
