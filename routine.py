@@ -50,7 +50,7 @@ One attempt end to end, over the calls above:
   destination has exactly one open issue with this report's text; who opened it stays unknown. So look there before you trust
   it.
 - value(state, id, clock, repo, records) sums up what the cleaner was worth, from status, the attempts and the person's
-  records. A held slot counts as uncertain, and so does an attempt at shadow that somebody resolved as created or reused.
+  records. How an attempt counts, and which ends never support a higher level, is in outcomes.counts_as.
 - Two private files per id stay in the state folder: <id>.attempts, a row for each attempt that got far enough to be
   counted, and <id>.report, the last report about to be sent and what the reply to it said. Only a running tick writes them.
 - Four accepted limits, where that created can be wrong:
@@ -1479,27 +1479,34 @@ def value(state, id, clock, repo, records):
     if not isinstance(records, dict) or records.keys() != {"observations", "judgments", "minutes"}:
         raise Refused("the records need exactly observations, judgments and minutes")
     with _state(state) as folder:
-        pair = _shown(folder, id, clock)  # before the attempts, so one that starts later is left out
-        rows = _attempts(folder, id)
-        with contextlib.closing(_load(folder)) as db:
-            at_tip = {row["slot"] for row in db.execute("SELECT slot FROM starts WHERE pair = ? AND at_tip", (id,))}
-    slots = {row["slot"]: row for row in pair["slots"] if row["state"] != "due"}
+        cleaner, tried, simulated, without, _ = _tried(folder, id, clock)
+    return {"cleaner": cleaner, "repo": repo, "summary": outcomes.summarize(cleaner, repo, **records, attempts=tried),
+            "simulated": repo in simulated, "other_repositories": sum(row["repo"] != repo for row in tried),
+            "without_attempt": dict(without)}
 
-    def disposition(slot, level):
-        known = slots[slot]["resolution"] or slots[slot]["state"]
-        # A shadow attempt sends nothing, so no report can be its own, whatever a person resolved.
-        return "uncertain" if slots[slot]["hold"] or level == "shadow" and known in ("created", "reused") else known
 
-    tried = [{"cleaner": pair["cleaner"], "id": f"{id} {slot}", "disposition": disposition(slot, row["level"]),
-              **{field: row[field] for field in ("repo", "level", "version")},
-              # Nothing found in a copy that nobody compared with the default branch's tip supports nothing.
-              "evidence": row["evidence"] and (slot in at_tip or disposition(slot, row["level"]) != "noop")}
-             for slot, row in rows.items() if slot in slots]
+def _tried(folder, id, clock):
+    """(the cleaner of this id, its attempts as outcomes takes them, the repositories of the simulated ones, its slots without
+    an attempt by state, how many of its slots a person settled)."""
+    import outcomes
+    pair = _shown(folder, id, clock)  # before the attempts, so one that starts later is left out
+    rows = _attempts(folder, id)
+    with contextlib.closing(_load(folder)) as db:
+        starts = {row["slot"]: dict(row) for row in
+                  db.execute("SELECT slot, at_tip, known_by FROM starts WHERE pair = ?", (id,))}
+    slots = {row["slot"]: {"at_tip": None, "known_by": None} | starts.get(row["slot"], {}) | row
+             for row in pair["slots"] if row["state"] != "due"}
+    rows = {slot: row for slot, row in rows.items() if slot in slots}
+    tried = []
+    for slot, row in rows.items():
+        disposition = outcomes.counts_as(slots[slot], row["level"])
+        tried.append({"cleaner": pair["cleaner"], "id": f"{id} {slot}", "disposition": disposition,
+                      **{field: row[field] for field in ("repo", "level", "version")},
+                      # Nothing found in a copy that nobody compared with the default branch's tip supports nothing.
+                      "evidence": row["evidence"] and (bool(slots[slot]["at_tip"]) or disposition != "noop")})
     without = Counter(row["state"] for slot, row in slots.items() if slot not in rows)
-    return {"cleaner": pair["cleaner"], "repo": repo,
-            "summary": outcomes.summarize(pair["cleaner"], repo, **records, attempts=tried),
-            "simulated": any(rows[slot]["simulated"] for slot in slots if slot in rows and rows[slot]["repo"] == repo),
-            "other_repositories": sum(row["repo"] != repo for row in tried), "without_attempt": dict(without)}
+    return (pair["cleaner"], tried, {row["repo"] for row in rows.values() if row["simulated"]}, without,
+            sum(map(outcomes.by_person, slots.values())))
 
 
 UNREAD = "a state of this home could not be read"
