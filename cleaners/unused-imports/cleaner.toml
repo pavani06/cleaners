@@ -65,6 +65,32 @@ expected = ["alias.py: \u03BCm is imported and never used", "direct.py: \u03BCm 
 "direct_whole.py" = "from units import \u00B5m\n# \u00B5m\u0301\n"
 "alias_whole.py" = "from units import factor as \u00B5m\n# \u00B5m\u0301\n"
 
+# One statement writes a name twice, with U+00B5 and with U+03BC, one name to Python: it is judged once, so one line.
+# Near misses: the name stands elsewhere in the first spelling alone, before a combining accent, where only the item
+# written that way finds it: in a comment, with the two items in the other order, and after the file's name in another
+# file.
+[cases.two_spellings_in_one_statement]
+expected = ["unused.py: \u03BCm is imported and never used"]
+[cases.two_spellings_in_one_statement.files]
+"unused.py" = "import \u00B5m.tools, \u03BCm.utils\n"
+"comment.py" = "import \u00B5m.tools, \u03BCm.utils\n# \u00B5m\u0301\n"
+"reversed.py" = "import \u03BCm.utils, \u00B5m.tools\n# \u00B5m\u0301\n"
+"app.py" = "import \u00B5m.tools, \u03BCm.utils\n"
+"uses_app.py" = "# app.\u00B5m\u0301\n"
+
+# An item that exports a name (`x as x`) is never judged, and it still writes the name. Here it writes U+00B5, the plain
+# item writes U+03BC, and nothing else mentions the name: one line. Near misses: the export's spelling stands elsewhere,
+# before a combining accent: in a comment, with the two items in the other order, and after the file's name in another
+# file.
+[cases.spelling_written_by_an_export]
+expected = ["unused.py: \u03BCm is imported and never used"]
+[cases.spelling_written_by_an_export.files]
+"unused.py" = "from units import \u00B5m as \u00B5m, \u03BCm\n"
+"comment.py" = "from units import \u00B5m as \u00B5m, \u03BCm\n# \u00B5m\u0301\n"
+"reversed.py" = "from units import \u03BCm, \u00B5m as \u00B5m\n# \u00B5m\u0301\n"
+"app.py" = "from units import \u00B5m as \u00B5m, \u03BCm\n"
+"uses_app.py" = "# app.\u00B5m\u0301\n"
+
 # One line per file, in path order. Near miss: c.py, which uses the same name.
 [cases.two_files]
 expected = ["a.py: json is imported and never used", "b.py: json is imported and never used"]
@@ -95,6 +121,17 @@ expected = ["app/tools.py: helper is imported and never used", "kit.py: helper i
 "app/tools.py" = "from lib.tools import helper\n"
 "lib/tools.py" = "from base import helper\n"
 "kit.py" = "from kit.helper import helper\n"
+
+# A known limit, kept for the next version: the other file writes this file's name in a third spelling (e and U+0301,
+# where the file and Python have U+00E9) and the name before a combining accent. No view of that text holds both, so the
+# name is printed although it is mentioned. Near miss: the second pair of files, with no accent after the name.
+[cases.module_in_a_third_spelling]
+expected = ["caf\u00E9.py: helper is imported and never used"]
+[cases.module_in_a_third_spelling.files]
+"caf\u00E9.py" = "from lib import helper\n"
+"uses_cafe.py" = "# cafe\u0301.helper\u0301\n"
+"th\u00E9.py" = "from lib import helper\n"
+"uses_the.py" = "# the\u0301.helper\n"
 
 # A mark holds for its own statement only. Near miss: os, which has it.
 [cases.mark_on_another_line]
