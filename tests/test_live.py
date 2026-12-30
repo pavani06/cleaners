@@ -255,6 +255,11 @@ class Host(pilot.Base):
         self.push(self.broken)
         self.finds = True
 
+    def cut(self):
+        """A checkout of the copy was killed: its lock file is there, and a file is empty."""
+        (self.copy / ".git/index.lock").touch()
+        (self.copy / "a.md").write_text("", encoding="utf-8")
+
     def refresh(self):
         """The clock's own step, outside a run."""
         with routine._opened(self.copy.parent / "lock", os.O_RDWR) as lock, routine._opened(self.copy, os.O_RDONLY) as copy:
@@ -2518,7 +2523,7 @@ class Failing(sweeping.Stage):
 
 
 class Refreshing(Failing):
-    """The same run on C1, with a lock file that a killed git left, from its start until the slot is taken."""
+    """The same run on C1, with what a killed checkout left, from its start until the slot is taken."""
 
     def __init__(self):
         super().__init__(last=("routine.run_due", "_record"), broken=False)
@@ -2526,7 +2531,7 @@ class Refreshing(Failing):
 
     def prepare(self):
         self.host.behind()
-        self.host.copy.joinpath(".git/index.lock").touch()
+        self.host.cut()
         shutil.copytree(self.host.copy, self.host.book / "copy")
 
     def begin(self, function, called):
@@ -3133,7 +3138,8 @@ class Commanding(Failing):
     def note(self):
         signal.alarm(120)
         return {"within": self.within(), "far": self.host.far(), "engine": sorted(os.listdir(self.host.home / "engine")),
-                "token": routine._token(self.host.home), "locked": any((self.host.copy / ".git").rglob("*.lock"))}
+                "token": routine._token(self.host.home), "locked": any((self.host.copy / ".git").rglob("*.lock")),
+                "empty": sum(not file.stat().st_size for file in self.host.copy.glob("*.md"))}
 
     def reset(self):
         """A folder that is still there stays, because an enrollment knows it by its birth time. A copy that a trial removed is
@@ -3246,9 +3252,10 @@ class Commands(Rows):
             for number, how, (first, then) in trials:
                 call, note = calls[number]
                 at, done = ends[key(note)], first["exit"] == ["returned", 0]
-                if how != KILL and call[1] == "communicate" and at["copy"] and killed(
-                        note["within"][1], at["copy"], at["copy"], first["copy"]):
-                    at = at | {"copy": first["copy"]}
+                if how != KILL and call[1] == "communicate" and at["copy"]:
+                    began = next(one for (_, name, _), one in calls[number::-1] if name == "Popen")
+                    if killed(note["within"][1], ends[key(began)]["copy"], at["copy"], first["copy"]):
+                        at = at | {"copy": first["copy"]}
                 right = (first["exit"] == ["killed"] if how == KILL else
                          (how is FileNotFoundError or call[:2] == ("routine._opened", "flock"))
                          and first["out"] == whole["out"] and not first["half"] if done else
@@ -3477,14 +3484,18 @@ class Commands(Rows):
     def test_h11_clock_add_on_a_pair_with_an_uncertain_slot(self):
         def prepare(host):
             act = self.uncertain(host)
-            (host.copy / ".git/index.lock").touch()  # a killed git left it
+            host.cut()
             return act
 
         def rows(host, before):
             row = host.plainly(before)
-            return {(self.KEYS[4], True): row, (self.KEYS[4], False): row | {"copy": row["copy"] | {"locks": []}}}
-        self.assertEqual(self.sweep(prepare, rows, lambda note: (note["far"], note["locked"]), hows=(FileNotFoundError, KILL)),
-                         [("routine._refresh", "unlink")])
+            unlocked = row["copy"] | {"locks": []}
+            whole = unlocked | {"files": unlocked["files"] | {"a.md": "bad\n"}}
+            return {(self.KEYS[4], True, 1): row, (self.KEYS[4], False, 1): row | {"copy": unlocked},
+                    (self.KEYS[4], False, 0): row | {"copy": whole}}
+        self.assertEqual(self.sweep(prepare, rows, lambda note: (note["far"], note["locked"], note["empty"]),
+                                    hows=(FileNotFoundError, KILL)),
+                         [("routine._refresh", "unlink"), ("routine._copy_git", "Popen")])
 
     def test_h11_a_state_is_made_anew_only_when_there_is_none(self):
         with contextlib.closing(Installs()) as host:
