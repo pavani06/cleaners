@@ -13,18 +13,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  checks:
+  checks-311:
+    name: checks (3.11)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ["3.11", "3.12"]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.11"
       # cleaner.py caged() unshares a user namespace and writes uid_map; the
       # runner image restricts that through AppArmor, so lift it for this run.
       - name: Let the cage tests use user namespaces
@@ -36,3 +33,82 @@ jobs:
       - run: python3 scripts/check_docs.py
       - run: python3 cleaner.py test
       - run: python3 scripts/run_tests.py
+
+  # One hosted run of the whole 3.12 suite took 62 minutes, and the merge
+  # tool waits for every pending check, so the suite runs in parts, one
+  # runner per part. The coverage job below proves the parts are the whole.
+  suite-312:
+    name: suite 3.12 (${{ matrix.part.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - name: live-commands
+            tests: "test_live.Commands test_live.Proof"
+          - name: live-rest
+            tests: "test_live.Approved test_live.Cage test_live.Collected test_live.Copies test_live.Failures test_live.Guide test_live.Minutes test_live.Slots test_live.Together test_live.Tokens test_live.Told"
+          - name: cleaner-inputs
+            tests: "test_cleaner.Inputs"
+          - name: cleaner-delivery
+            tests: "test_cleaner.Factory test_cleaner.Init test_cleaner.Report test_cleaner.Run test_cleaner.Shipped test_delivery"
+          - name: routine
+            tests: "test_routine"
+          - name: sweep
+            tests: "test_sweep"
+          - name: pilot
+            tests: "test_pilot"
+          - name: rest
+            tests: "test_guides test_onboarding test_outcomes test_run_tests test_validate test_value"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Let the cage tests use user namespaces
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || echo "no AppArmor user-namespace knob to lift"
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          unshare -Ur sh -c 'echo "user namespace ok: $(id)"' || echo "user namespace refused"
+      - run: python3 scripts/run_tests.py ${{ matrix.part.tests }}
+
+  coverage-312:
+    name: coverage (3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 scripts/check_docs.py
+      - run: python3 cleaner.py test
+      # Every test the runner finds must begin with exactly one part prefix
+      # above; keep this list word for word with the matrix.
+      - name: Prove the parts are the whole suite
+        run: |
+          python3 - <<'PY'
+          import importlib.util
+          spec = importlib.util.spec_from_file_location("run_tests", "scripts/run_tests.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          ids = [name for name, _ in mod.find()]
+          parts = {
+              "live-commands": "test_live.Commands test_live.Proof",
+              "live-rest": "test_live.Approved test_live.Cage test_live.Collected test_live.Copies test_live.Failures test_live.Guide test_live.Minutes test_live.Slots test_live.Together test_live.Tokens test_live.Told",
+              "cleaner-inputs": "test_cleaner.Inputs",
+              "cleaner-delivery": "test_cleaner.Factory test_cleaner.Init test_cleaner.Report test_cleaner.Run test_cleaner.Shipped test_delivery",
+              "routine": "test_routine",
+              "sweep": "test_sweep",
+              "pilot": "test_pilot",
+              "rest": "test_guides test_onboarding test_outcomes test_run_tests test_validate test_value",
+          }
+          flat = [p for tests in parts.values() for p in tests.split()]
+          bad = [i for i in ids if sum(i.startswith(p) for p in flat) != 1]
+          assert not bad, bad[:10]
+          for name, tests in parts.items():
+              print(name, sum(i.startswith(tuple(tests.split())) for i in ids))
+          print("total", len(ids))
+          PY
