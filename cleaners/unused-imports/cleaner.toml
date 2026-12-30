@@ -1,0 +1,315 @@
+# What this cleaner looks for, in one sentence.
+problem = "A name that an import at the top level of a Python file binds and that stands nowhere else in that file."
+
+# Near miss: os, imported on the next line and used.
+[cases.never_used]
+expected = ["app.py: shutil is imported and never used"]
+[cases.never_used.files]
+"app.py" = """
+import shutil
+import os
+print(os.getcwd())
+"""
+
+# Each name of a statement is judged on its own. Near miss: c, from the same statement.
+[cases.one_name_of_two]
+expected = ["app.py: b is imported and never used"]
+[cases.one_name_of_two.files]
+"app.py" = """
+from a import b, c
+c()
+"""
+
+# `import a.b` binds a, and an alias binds only itself. Near misses: the same two forms, used.
+[cases.the_name_it_binds]
+expected = ["alias.py: ab is imported and never used", "dotted.py: a is imported and never used"]
+[cases.the_name_it_binds.files]
+"dotted.py" = "import a.b\n"
+"alias.py" = "import a.b as ab\n"
+"dotted_used.py" = "import a.b\na.b.run()\n"
+"alias_used.py" = "import a.b as ab\nab.run()\n"
+
+# A comment inside the statement is part of it, so it is no mention. Near miss: kept, two lines below.
+[cases.several_lines]
+expected = ["app.py: dropped is imported and never used"]
+[cases.several_lines.files]
+"app.py" = """
+from a import (
+    dropped,  # dropped was used by the old page
+    kept,
+)
+kept()
+"""
+
+# The edge of a word. Near misses: os.path and self.os, where os is a whole word.
+[cases.edge_of_a_word]
+expected = ["inside.py: os is imported and never used"]
+[cases.edge_of_a_word.files]
+"inside.py" = "import os\nmacos = os_path = 1\n"
+"dot_after.py" = "import os\nprint(os.path)\n"
+"dot_before.py" = "import os\nprint(self.os)\n"
+
+# A name may end in a combining sign, which is no word character. Near miss: संधि, from the same statement and used.
+[cases.ends_in_a_combining_sign]
+expected = ["app.py: नमस्ते is imported and never used"]
+[cases.ends_in_a_combining_sign.files]
+"app.py" = "from greetings import नमस्ते, संधि\nसंधि()\n"
+
+# The name as the file writes it (U+00B5, where Python has U+03BC), inside a longer word. Near misses: the same comments
+# with a combining accent in place of the x, which is no word character.
+[cases.written_name_in_a_longer_word]
+expected = ["alias.py: \u03BCm is imported and never used", "direct.py: \u03BCm is imported and never used"]
+[cases.written_name_in_a_longer_word.files]
+"direct.py" = "from units import \u00B5m\n# \u00B5mx\n"
+"alias.py" = "from units import factor as \u00B5m\n# \u00B5mx\n"
+"direct_whole.py" = "from units import \u00B5m\n# \u00B5m\u0301\n"
+"alias_whole.py" = "from units import factor as \u00B5m\n# \u00B5m\u0301\n"
+
+# One line per file, in path order. Near miss: c.py, which uses the same name.
+[cases.two_files]
+expected = ["a.py: json is imported and never used", "b.py: json is imported and never used"]
+[cases.two_files.files]
+"b.py" = "import json\n"
+"a.py" = "import json\n"
+"c.py" = "import json\njson.dumps(1)\n"
+
+# Near miss: helper, bound beside json, which the other file takes from here.
+[cases.another_name_is_taken]
+expected = ["tools.py: json is imported and never used"]
+[cases.another_name_is_taken.files]
+"tools.py" = "import json\nfrom lib import helper\n"
+"app.py" = "from tools import helper\nhelper()\n"
+
+# A module that only ends alike takes nothing from gear.py. Near miss: wheel.py, whose own name stands before the dot.
+[cases.module_that_ends_alike]
+expected = ["gear.py: helper is imported and never used"]
+[cases.module_that_ends_alike.files]
+"gear.py" = "from lib import helper\n"
+"wheel.py" = "from lib import spin\n"
+"app.py" = "import mygear, wheel\nmygear.helper()\nwheel.spin()\n"
+
+# A file that imports from a namesake takes nothing from itself. Near miss: lib/tools.py, the namesake it takes it from.
+[cases.namesake]
+expected = ["app/tools.py: helper is imported and never used", "kit.py: helper is imported and never used"]
+[cases.namesake.files]
+"app/tools.py" = "from lib.tools import helper\n"
+"lib/tools.py" = "from base import helper\n"
+"kit.py" = "from kit.helper import helper\n"
+
+# A mark holds for its own statement only. Near miss: os, which has it.
+[cases.mark_on_another_line]
+expected = ["app.py: shutil is imported and never used"]
+[cases.mark_on_another_line.files]
+"app.py" = "import os  # noqa\nimport shutil\n"
+
+# Only the exact file names are left out. Near miss: conftest.py, which is one of them.
+[cases.name_that_ends_like_conftest]
+expected = ["my_conftest.py: shutil is imported and never used"]
+[cases.name_that_ends_like_conftest.files]
+"my_conftest.py" = "import shutil\n"
+"conftest.py" = "import shutil\n"
+
+# Where a statement starts is counted in bytes, and accents take two. Near miss: os, after the same accents and used.
+[cases.after_accents]
+expected = ["app.py: shutil is imported and never used"]
+[cases.after_accents.files]
+"app.py" = "a = 'éééééééé'; import shutil\nb = 'éééééééé'; import os; os.getcwd()\n"
+
+# A relative import takes from a module that has that name. Near miss: the absolute one, which switches a feature on.
+[cases.relative_future]
+expected = ["pkg/main.py: helper is imported and never used"]
+[cases.relative_future.files]
+"pkg/__future__.py" = "def helper(): pass\n"
+"pkg/main.py" = "from __future__ import annotations\nfrom .__future__ import helper\n"
+
+# Near misses: an import kept on purpose, by each mark, in any letter case, and by each spelling that says "exported".
+[cases.kept_on_purpose]
+expected = []
+[cases.kept_on_purpose.files]
+"bare.py" = "import a  # noqa\n"
+"code.py" = "import b  # noqa: F401\n"
+"capitals.py" = "import i  # NOQA\n"
+"mixed.py" = "import j  # NoQA: F401\n"
+"pylint.py" = "import c  # pylint: disable=unused-import\n"
+"last_line.py" = "from d import (\n    e,\n)  # noqa: F401\n"
+"alias.py" = "import f as f\n"
+"from_alias.py" = "from g import h as h\n"
+
+# Near miss: a form feed is no new line for Python, so the mark is still on the import's line.
+[cases.mark_after_a_form_feed]
+expected = []
+[cases.mark_after_a_form_feed.files]
+"app.py" = "x = 1\n\f\nimport a  # noqa\n"
+
+# Near misses for a reader of code alone: the name stands only in a string, a comment or a docstring.
+[cases.only_in_text]
+expected = []
+[cases.only_in_text.files]
+"exported.py" = "from a import b\n__all__ = ['b']\n"
+"annotation.py" = "from pathlib import Path\ndef f(p: 'Path'): pass\n"
+"comment.py" = "import json\n# json is loaded early\n"
+"docstring.py" = "'''Example: shutil.copy(a, b)'''\nimport shutil\n"
+
+# Near miss: the use is on the import's own line, but outside its statement.
+[cases.used_on_the_same_line]
+expected = []
+[cases.used_on_the_same_line.files]
+"app.py" = "import os; os.getcwd()\n"
+
+# Near misses: an import that is not a direct child of the module.
+[cases.not_at_the_top_level]
+expected = []
+[cases.not_at_the_top_level.files]
+"optional.py" = "try:\n    import yaml\nexcept ImportError:\n    pass\n"
+"typing_only.py" = "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from a import B\n"
+"late.py" = "def f():\n    import json\n"
+
+# Near misses: a __future__ import changes the file itself, and a star binds no name that can be told.
+[cases.binds_no_name]
+expected = []
+[cases.binds_no_name.files]
+"future.py" = "from __future__ import annotations\n"
+"star.py" = "from x import *\n"
+
+# Near misses: files that import for others to use.
+[cases.imports_for_others]
+expected = []
+[cases.imports_for_others.files]
+"pkg/__init__.py" = "from .a import run\n"
+"tests/conftest.py" = "from fixtures import client\n"
+
+# Near misses: another file takes the name, in each way. Each module has its own name, so no way hides another.
+[cases.another_file_takes_it]
+expected = []
+[cases.another_file_takes_it.files]
+"tools.py" = "from lib import helper\n"
+"uses_tools.py" = "def f():\n    from tools import helper as h\n    h()\n"
+"pkg/kit.py" = "from lib import helper\n"
+"pkg/__init__.py" = "from .kit import helper\n"
+"gear.py" = "from lib import helper\n"
+"uses_gear.py" = "import gear\ngear.helper()\n"
+"star.py" = "from lib import helper\n"
+"uses_star.py" = "from star import *\n"
+
+# Near miss: two statements bind the name, and each counts as a mention of the other.
+[cases.bound_twice]
+expected = []
+[cases.bound_twice.files]
+"app.py" = "import json\nimport json\n"
+
+# Near misses: names that only look like Python files. Neither parses, and neither is read.
+[cases.looks_like_python]
+expected = []
+[cases.looks_like_python.files]
+"notes.py.txt" = "import shutil\nnot python (\n"
+"stub.pyi" = "import shutil\nnot python (\n"
+
+# Near miss: Python reads the micro sign (U+00B5) as the Greek letter (U+03BC), so the parser's name is spelled otherwise.
+[cases.name_python_respells]
+expected = []
+[cases.name_python_respells.files]
+"app.py" = "from units import µm\nprint(3 * µm)\n"
+
+# Near misses: NFKC turns the sign after the name into letters, so the word ends only in the text as it is written. In
+# micro.py and accent.py the import is in another spelling than Python's, and in other_spelling.py the comment is.
+# Near miss of the other kind: inside_a_sign.py, where one sign is the whole name, but only once NFKC spells it.
+[cases.sign_after_the_name]
+expected = []
+[cases.sign_after_the_name.files]
+"app.py" = "import os\n# os™\n"
+"micro.py" = "from units import µm\n# µm™\n"
+"accent.py" = "from menu import café\n# café™\n"
+"other_spelling.py" = "from menu import caf\u00E9\n# cafe\u0301\u2122\n"
+"inside_a_sign.py" = "from maths import log\n# \u33D2\n"
+
+# Near misses: another file takes the name from a file whose own name has a combining accent, and
+# writes that letter and its accent as one, as Python does.
+[cases.accented_file_by_import]
+expected = []
+[cases.accented_file_by_import.files]
+"cafe\u0301.py" = "from lib import helper\n"
+"other.py" = "from caf\u00E9 import helper\nhelper()\n"
+
+[cases.accented_file_by_text]
+expected = []
+[cases.accented_file_by_text.files]
+"cafe\u0301.py" = "from lib import helper\n"
+"other.py" = "# caf\u00E9.helper\n"
+
+# Near misses: the name as the file writes it, before what an NFKC view joins to it, a combining accent or a sign.
+[cases.written_name_beside_a_mark]
+expected = []
+[cases.written_name_beside_a_mark.files]
+"accent.py" = "from units import \u00B5m\n# \u00B5m\u0301\n"
+"accent_alias.py" = "from units import factor as \u00B5m\n# \u00B5m\u0301\n"
+"accent_lines.py" = "from units import (\n    factor as  # in metres\n    \u00B5m,\n)\n# \u00B5m\u0301\n"
+"accent_dotted.py" = "import \u00B5m . sub\n# \u00B5m\u0301\n"
+"sign.py" = "from units import \u00B5m\n# \u00B5m\u2122\n"
+"sign_alias.py" = "from units import factor as \u00B5m\n# \u00B5m\u2122\n"
+
+# Near misses: the other file writes the module as Python does and the name as the first file does, alone and before a
+# combining accent, where only the text as written holds both.
+[cases.written_name_in_another_file]
+expected = []
+[cases.written_name_in_another_file.files]
+"cafe\u0301.py" = "from units import \u00B5m\n"
+"uses_cafe.py" = "# caf\u00E9.\u00B5m\n"
+"the\u0301.py" = "from units import \u00B5m\n"
+"uses_the.py" = "# th\u00E9.\u00B5m\u0301\n"
+
+# Near miss for a reader that looks for a word edge, as \b does: none stands between a combining sign and "(".
+[cases.combining_sign_used]
+expected = []
+[cases.combining_sign_used.files]
+"app.py" = "from greetings import नमस्ते\nनमस्ते()\n"
+
+# Near miss: the import writes the micro sign (U+00B5) and the code the Greek letter (U+03BC), one name to Python.
+[cases.used_in_pythons_spelling]
+expected = []
+[cases.used_in_pythons_spelling.files]
+"app.py" = "from units import \u00B5m\nprint(3 * \u03BCm)\n"
+
+# Near miss: a name may start with a character that is no word character, as U+2118 does, so \b finds no edge before it.
+[cases.starts_with_no_word_character]
+expected = []
+[cases.starts_with_no_word_character.files]
+"app.py" = "from curves import \u2118\nprint(\u2118(1))\n"
+
+[cases.clean]
+expected = []
+[cases.clean.files]
+"app.py" = """
+import os
+from pathlib import Path
+print(os.getcwd(), Path("."))
+"""
+
+# The unused import of the file that does parse stays unprinted too.
+[cases.does_not_parse]
+refuses = true
+[cases.does_not_parse.files]
+"app.py" = "import shutil\n"
+"broken.py" = "def f(:\n"
+
+[cases.wrong_encoding]
+refuses = true
+[cases.wrong_encoding.files]
+"app.py" = "# -*- coding: ascii -*-\nname = 'é'\n"
+
+# A file that is not judged is still read, for what it takes from the others.
+[cases.conftest_does_not_parse]
+refuses = true
+[cases.conftest_does_not_parse.files]
+"conftest.py" = "def f(:\n"
+
+[cases.init_with_a_wrong_encoding]
+refuses = true
+[cases.init_with_a_wrong_encoding.files]
+"pkg/__init__.py" = "# -*- coding: ascii -*-\nname = 'é'\n"
+
+# Python warns on stderr about the "\d" of the first file, and the reason must stay one line.
+[cases.warning_before_the_reason]
+refuses = true
+[cases.warning_before_the_reason.files]
+"app.py" = 'digits = "\d"'
+"broken.py" = "def f(:\n"
