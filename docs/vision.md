@@ -9,6 +9,24 @@ O ganho é o [tempo poupado com manutenção confiável](../README.pt-BR.md#o-qu
 Se revisar alertas e desfazer correções custar mais do que corrigir os links à mão,
 aumentar a autonomia perdeu o sentido.
 
+## Como a fábrica aprende
+
+Queremos separar a detecção da investigação. O detector descreve uma condição verificável.
+Outro agente investiga o contexto e explica o que justificaria agir ou preservar o estado atual.
+O dono continua responsável pelos julgamentos e pelas autorizações que lhe cabem.
+Quem propõe a mudança precisa demonstrar seu efeito, e uma verificação independente o confere.
+
+Um documento sem link pode ser um guia difícil de encontrar ou um registro histórico usado
+por um programa. Os dois podem satisfazer a mesma regra. A proposta é guardar a razão
+para distingui-los e procurar também o erro inverso, como um guia esquecido que o detector
+deixou passar. Uma execução sem alertas, por si só, não mede quantos problemas escaparam.
+
+A fábrica pode aprender em qualquer nível, inclusive em `shadow`. A ideia é testar uma
+melhoria por vez (*hill climbing*) e comparar cada candidata com a versão em uso.
+Usamos casos conhecidos para ajustar a regra e casos inéditos para verificar se ela
+reduz alertas desnecessários sem perder detecções úteis. Um precedente pode orientar
+a investigação. Sozinho, ele não apaga um achado, não autoriza mudanças e não promove o cleaner.
+
 ## Cinco missões propostas
 
 Cada missão responde a uma pergunta. As evidências abaixo orientam o planejamento.
@@ -28,7 +46,23 @@ chegada do projeto para em `propose` (ver `AGENTS.md`, Project). As duas linhas 
 tabela ficam como registro do caminho e só voltam ao planejamento depois que essa
 linha de chegada for atingida e o dono decidir de novo.
 
-## Seis capacidades essenciais
+### Como o aprendizado entra nas missões
+
+Estas são propostas para os próximos contratos. Cada missão mantém os critérios que o dono
+aprovou. A prova de suspensão automática e retomada autorizada continua pendente. Está fora
+do [contrato aprovado da M2](https://github.com/pavani06/cleaners/issues/40#issuecomment-8171318752)
+e a decisão sobre como demonstrá-la cabe ao contrato da M3.
+
+- **M1 e M2.** Distinguir o que executou, o que o detector observou e o que o dono julgou.
+  Preservar a forma de medir cada missão. Uma recomendação do investigador não vale como
+  julgamento do dono.
+- **M3.** A investigação por outro agente foi adiada. Na M3, um precedente não apaga achados,
+  não substitui o julgamento do dono e não autoriza mudanças. Comparar
+  um caso que exige mudança com outro que se deve preservar. Procurar omissões em uma
+  amostra escolhida sem consultar os alertas. A [preparação da M3](https://github.com/pavani06/cleaners/issues/56)
+  reúne as decisões sobre o piloto, o custo da investigação e o que fica para depois.
+
+## Nove capacidades essenciais
 
 1. **Motor de correção.** Produzir a menor mudança que resolve o achado. Se dois guias puderem ser o destino, deixar a escolha para uma pessoa.
 2. **Controle de permissões.** Conferir o nível, os caminhos e as ações permitidas antes de agir. Um link quebrado em arquivo protegido continua protegido.
@@ -36,6 +70,9 @@ linha de chegada for atingida e o dono decidir de novo.
 4. **Histórico de competência.** Relacionar propostas, julgamentos, falhas e reversões ao cleaner e ao repositório. Acertar em um projeto não concede autonomia em outro.
 5. **Suspensão e recuperação.** Interromper uma tentativa indevida, identificar o que mudou e permitir a reversão. Seguir as regras de retomada antes de voltar a operar.
 6. **Comunicação consolidada.** Mostrar no resumo o que mudou, o que falhou e o que exige decisão, com um caminho até a evidência de cada caso.
+7. **Investigação independente.** Conferir o fato e a utilidade de intervir antes de propor uma mudança. Registrar a dúvida quando faltar contexto.
+8. **Biblioteca de evidências.** Guardar a justificativa, a decisão e o resultado por cleaner, versão e repositório. Compartilhar apenas exemplos sintéticos autorizados e sem dados do projeto de origem.
+9. **Busca de omissões.** Confrontar a detecção com problemas plantados, revisões independentes e correções descobertas por outras vias. Separar uma falha de execução de uma omissão da regra.
 
 ## Quando rever o caminho
 
