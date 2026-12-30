@@ -22,12 +22,17 @@ pull request disagree, the live record wins and this page is stale.
   outcomes. A mission joins its milestone when that milestone exists, and
   each mission's epic issue holds its approved contract;
   [open pull requests](https://github.com/pavani06/cleaners/pulls) show work in
-  flight. At the check above, the mission in progress is
+  flight. At the check above,
   [mission 2](https://github.com/pavani06/cleaners/issues/40) (scheduled
-  cleaners at `report`);
-  [mission 3](https://github.com/pavani06/cleaners/issues/60) is approved,
-  not started: nothing in it starts before mission 2's build is on `main`,
-  and it has no milestone yet. Re-read both before citing their state.
+  cleaners at `report`) has its build on `main` since 2026-12-30
+  ([#81](https://github.com/pavani06/cleaners/pull/81)); what remains of it
+  is the owner's live gate and seven real days
+  ([#46](https://github.com/pavani06/cleaners/issues/46)).
+  [Mission 3](https://github.com/pavani06/cleaners/issues/60) is approved
+  and now being built in slices, in
+  [milestone 5](https://github.com/pavani06/cleaners/milestone/5) (A cleaner
+  proposes a real fix that the owner merges, and a second cleaner needs no
+  engine change). Re-read both before citing their state.
 
 ## How we know it is working
 
@@ -47,7 +52,8 @@ into a private, maintainer-only archive; see
 are dated and never sources. Everything a fresh clone needs to find its
 bearings is public, on this page's links. For a front whose slice is in the
 archive, its snapshot can restore that front's working state; a restore from
-a fresh clone was tested for the slices shipped by 2026-12-29.
+a fresh clone was tested on 2026-12-30 for the slices of the first archive
+batch, completed that day.
 
 ## Keeping this page true
 
