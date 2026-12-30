@@ -931,8 +931,8 @@ class Slots(Rows):
         for end, function, called, when in (
                 (check, "cleaner.run_one", "detect", None), (intent, "delivery.transport", "github", Host.saved),
                 (post, "cleaner.open_issue", "issue_number", saved), (replied, "delivery.settle", "held", None)):
-            for resolution in ("settle", "a person"):
-                for host in self.shapes():
+            for resolution, shapes in (("settle", (False, True)), ("clock settle", (False,)), ("a person", (False, True))):
+                for host in self.shapes(shapes):
                     with self.subTest(end.__name__, resolution=resolution):
                         before, fault = host.look(), [KILL, function, called]
                         first = host.left(host.run(2, None, (*fault, *([lambda: when(host)] if when else []))))
@@ -944,14 +944,19 @@ class Slots(Rows):
                         if resolution == "a person":
                             self.same(host.left(host.resolve("failed")),
                                              host.freed(second, "failed", told=["returned", None]))
-                        elif end is check:
-                            words = second | {"exit": ["raised", "Refused"], "out": []}
-                            self.same(host.left(host.settle()), words)
+                            continue
+                        act, state = host.settle(), "uncertain" if end is intent else "created"
+                        if end is check:
+                            settled = second | {"exit": ["raised", "Refused"], "out": []}
                         elif end is intent:
-                            self.same(host.left(host.settle()), host.settled(second, []))
+                            settled = host.settled(second, [])
                         else:
-                            known = "reply" if end is replied else "text"
-                            self.same(host.left(host.settle()), host.settled(second, [host.issue()], known))
+                            settled = host.settled(second, [host.issue()], "reply" if end is replied else "text")
+                        if resolution == "clock settle":
+                            act = host.command("settle", host.home, host.id, time="18:15")
+                            settled |= {"exit": ["returned", 1], "err": [routine.NO_REPORT]} if end is check else {
+                                "exit": ["returned", int(end is intent)], "out": [f"{host.slot()} {state}: {SAID[state]}"]}
+                        self.same(host.left(act), settled)
 
 
 REFUSED = {"revision": routine.NOT_APPROVED, "copy": routine.NOT_OURS, "pin": routine.UNPINNED}
@@ -2364,6 +2369,22 @@ class Proof(Rows):
             self.proves(1, self.lines({(3, 8): [self.told(3, 8, whole=False), self.missed(3, 8, "19:00")]}),
                         self.last(reused=2, missed=1))
         self.moved("18:00")
+        self.back(self.almost)
+        vars(self.host).update(self.pairs[2])
+        self.removed(self.ids[2], 8, "17:40")
+        self.host.id = id = self.added(8, "17:45")
+        self.assertEqual(self.host.left(self.host.run(8))["slots"][self.at(8)]["state"], "reused")
+        said = self.lines({(3, 8): self.told(3, 8, whole=False)}), self.last(reused=2)
+        with self.subTest("the one slot of a day is good, and of another id"):
+            self.proves(1, *said)
+        with self.subTest("the one slot of a day is good, and of another revision"):
+            other = self.elsewhere()
+            shutil.copyfile(self.host.state / "routine.db", other / "routine.db")
+            (self.host.state / f"{id}.attempts").rename(other / f"{id}.attempts")
+            for state, which in ((self.host.state, "="), (other, "!=")):
+                self.sql(*(f"DELETE FROM {table} WHERE {key} {which} '{id}'" for table, key in (
+                    ("pairs", "id"), ("clocks", "pair"), ("slots", "pair"), ("starts", "pair"))), state=state)
+            self.proves(1, *said)
         self.back(self.others)
         vars(self.host).update(self.pairs[2])
         old = self.host.home / "state" / self.another
@@ -3496,6 +3517,20 @@ class Commands(Rows):
         "Q11": ("proof", 1, None, "", "days unread unread unread unread unread unread unread"),
         "Q12": ("proof --daily", 1, None, "", "days unread unread unread unread unread unread unread")}
 
+    @staticmethod
+    def listed():
+        """All that Q7 lists on a whole state, on day 3 at 18:00: docs-refs ran on day 2, and no run took look's slot of that day."""
+        def pair(id, name, schedule, observed, *slots):
+            slots = [{"slot": slot, "state": state, "reason": SAID.get(state, ""), "hold": False,
+                      "transmission": "not_sent" if state == "noop" else None, "resolution": None, "evidence": None}
+                     for slot, state in slots]
+            return {"id": id, "repo": f"<root>/home/pairs/{name}/{SLUG}/<version>", "cleaner": name, "schedule": schedule,
+                    "retired": None, "paused": False, "held": False, "last_expected": slots[-1],
+                    "last_observed": slots[0] if observed else None, "slots": slots}
+        return [pair("<id>", "docs-refs", "0 18 * * *", True, ("2026-12-02T18:00:00+00:00", "noop"),
+                     ("2026-12-03T18:00:00+00:00", "due")),
+                pair("<look 1>", "look", "0 19 * * *", False, ("2026-12-02T19:00:00+00:00", "missed"))]
+
     def prepares(self, host, command):
         """The act of this command of table Q, on a home that is ready for it."""
         def main(*args):
@@ -3568,6 +3603,8 @@ class Commands(Rows):
                 self.assertEqual((whole["exit"], asked), (["returned", code], asks.split()), row)
                 if out is not None:
                     self.assertEqual(whole["out"], out, row)
+                if command == "status":
+                    self.same(json.loads("\n".join(whole["out"])), self.listed())
                 more = whole | {key: whole[key][len(before[key]):] for key in ("requests", "detectors")}
                 for state, end in zip(self.STATES, ends.split()):
                     if end == "-":  # in test_q3_the_pair_itself_beside_a_state_that_is_absent
@@ -3580,6 +3617,9 @@ class Commands(Rows):
                             self.same(host.plainly(look), host.installs(none, 2)[4])
                             self.assertEqual((look["exit"], look["out"], look["requests"]), (
                                 ["returned", 0], ["<look 2>"], [*before["requests"], host.fetch()]))
+                            if command == "another pin":  # what the old id's timer does
+                                self.same(host.left(host.run()), look | {
+                                    "exit": ["returned", 1], "out": [], "err": ["'<look 1>' is not enrolled"]})
                             continue
                         look, names = self.harmed(host, act, state)
                         if end == "done":
