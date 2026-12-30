@@ -4,17 +4,21 @@ This is the engine's module. A cleaner's own fixer is cleaners/<id>/fix.py, a pr
 and nothing imports. It gets one JSON object on stdin and prints one: the whole new text of files, or why it abstains. Nothing
 it does to its own copy counts.
 """
+import contextlib
 import json
 import os
 import posixpath
 import re
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import typing
 import unicodedata
+from collections import Counter
+from pathlib import Path
 
 import cleaner
 
@@ -36,6 +40,7 @@ finally:
     except Exception:
         sys.exit({CAGE_FAILED})
 """
+FORBIDDEN = "the fixer named a path that the rules do not let it write"
 # <path>:<number>: at the start of a line. A ": " ends the path, so "a.md: at 10:30: x" has no line number.
 NUMBERED = re.compile(r"(?:(?!: ).)+?:[0-9]+:")
 
@@ -53,6 +58,37 @@ class Rights(typing.NamedTuple):
     may: typing.Callable  # whether a fixer may name this path
     protected: typing.Callable
     hidden: typing.Callable
+
+
+class Run(typing.NamedTuple):
+    name: str
+    rights: Rights
+    commit: str
+    folder: str  # a clean copy that no program is started in
+    paths: list  # what the detector gets on stdin
+    modes: dict  # the mode of each regular file of the commit that is not hidden
+    found: list  # the lines of the first look, sorted
+
+
+class File(typing.NamedTuple):
+    data: bytes
+    mode: str
+    protected: bool
+
+
+class Change(typing.NamedTuple):
+    finding: str
+    commit: str
+    files: dict  # path: File
+    before: list  # the detector's lines without the change
+    after: list  # and with it
+
+
+class End(typing.NamedTuple):
+    state: str  # change, abstained, failed, or blocked: the last only for a forbidden answer
+    reason: str
+    change: Change | None
+    abstained: list  # (finding, reason) of each abstention, in the order they were tried
 
 
 def plain(path):
@@ -127,6 +163,28 @@ def check_card(card, fixer):
             return f"a cleaner with a ceiling above report prints no line number: {wrong[0]!r}"
 
 
+def _write(folder, files):
+    for path, data in files.items():
+        file = Path(folder, path)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(data)
+
+
+@contextlib.contextmanager
+def _copy(run, files):
+    """A copy of the clean one, for one program, with these bytes in the place of what it has."""
+    with tempfile.TemporaryDirectory() as folder:
+        shutil.copytree(run.folder, folder, dirs_exist_ok=True)
+        _write(folder, files)
+        yield folder
+
+
+def look(run, files={}):
+    """What the detector prints for the commit with these new bytes, sorted."""
+    with _copy(run, files) as folder:
+        return sorted(cleaner.detect(run.name, folder, run.paths))
+
+
 def _start(name, folder, asked):
     """The bytes this cleaner's fixer prints. Raises Failed when it is known that the fixer did not end well; any other error
     is the engine's."""
@@ -195,3 +253,62 @@ def _answer(said):
         if cleaner.one_line(answer.get("abstain")):
             return answer["abstain"]
     raise Failed("the fixer's answer is neither files with their text nor one line that says why it abstains")
+
+
+def propose(run, findings, starting, judged):
+    """Try these findings of run.found in sorted order until one gives a change. Returns an End, also after an error.
+
+    starting() is called just before each start of the fixer; when it raises, no fixer starts. judged(forbidden) is called once
+    the paths of the answer are judged, or once the fixer itself failed. After any other error it is not called.
+    """
+    abstained, state, reason, change = [], "failed", "", None
+    try:
+        for finding in sorted(set(findings)):
+            try:
+                with _copy(run, {}) as folder:
+                    starting()
+                    said = _start(run.name, folder, {"finding": finding, "allow": run.rights.allow})
+                answer = _answer(said)
+            except Failed:
+                judged(False)
+                raise
+            if isinstance(answer, dict) and not all([run.rights.may(path) for path in answer]):
+                state, reason = "blocked", FORBIDDEN  # from here on, whatever becomes of its record
+                judged(True)
+                break
+            judged(False)
+            if isinstance(answer, dict):
+                change = _change(run, finding, answer)
+                state = "change"
+                break
+            abstained.append((finding, answer))
+        else:
+            state = "abstained"
+    except Exception as error:  # no call here: it would be outside every guard
+        if state == "failed":
+            reason = f"{error}" or error.__class__.__name__
+    try:
+        return End(state, reason, change, abstained)
+    except Exception:  # the end is known, so it is only told once more
+        return End(state, reason, change, abstained)
+
+
+def _change(run, finding, answer):
+    files = {}
+    for path, text in answer.items():
+        if path not in run.modes:
+            raise Failed("the fixer named a path that is no regular file of the commit")
+        old, new = Path(run.folder, path).read_bytes(), text.encode()
+        try:
+            old.decode("utf-8")
+        except UnicodeDecodeError:
+            raise Failed("the fixer named a file that is not UTF-8") from None
+        if new == old:
+            raise Failed("the fixer gave a file the text it already has")
+        files[path] = File(new, run.modes[path], run.rights.protected(path))
+    after = look(run, {path: file.data for path, file in files.items()})
+    if finding in after:
+        raise Failed("the finding is still there after the change")
+    if Counter(after) - Counter(run.found):
+        raise Failed("the change brings a new finding")
+    return Change(finding, run.commit, files, run.found, after)
