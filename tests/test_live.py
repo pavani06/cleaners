@@ -186,6 +186,11 @@ class Host(pilot.Base):
     def daily(at):
         return f"{int(at[3:])} {int(at[:2])} * * *"
 
+    def git(self, repo, *args):
+        """No maintenance after a commit: it goes on in the background, packs what a look compares, and its lock file gets into
+        a clone. git starts one by chance, when two of the first objects have a name that begins with 17."""
+        return super().git(repo, "-c", "maintenance.auto=false", *args)
+
     def copy_tool(self, tool):
         super().copy_tool(tool)
         for name, texts in OWN.items():
