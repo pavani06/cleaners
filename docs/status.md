@@ -25,9 +25,10 @@ pull request disagree, the live record wins and this page is stale.
   flight. At the check above,
   [mission 2](https://github.com/pavani06/cleaners/issues/40) (scheduled
   cleaners at `report`) has its build on `main` since 2026-12-30
-  ([#81](https://github.com/pavani06/cleaners/pull/81)); what remains of it
-  is the owner's live gate and seven real days
-  ([#46](https://github.com/pavani06/cleaners/issues/46)).
+  ([#81](https://github.com/pavani06/cleaners/pull/81)); its live acceptance
+  ([#46](https://github.com/pavani06/cleaners/issues/46)) is next: the owner
+  answered the gate on 2026-12-30 and the clock is being turned on, so the
+  seven real days have not begun.
   [Mission 3](https://github.com/pavani06/cleaners/issues/60) is approved
   and now being built in slices, in
   [milestone 5](https://github.com/pavani06/cleaners/milestone/5) (A cleaner
