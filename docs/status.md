@@ -52,8 +52,8 @@ into a private, maintainer-only archive; see
 are dated and never sources. Everything a fresh clone needs to find its
 bearings is public, on this page's links. For a front whose slice is in the
 archive, its snapshot can restore that front's working state; a restore from
-a fresh clone was tested on 2026-12-30, when the first archive batch
-completed.
+a fresh clone was tested on 2026-12-30 for the slices of the first archive
+batch, completed that day.
 
 ## Keeping this page true
 
