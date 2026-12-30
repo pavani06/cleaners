@@ -140,6 +140,13 @@ class L(unittest.TestCase):
         go.touch()
         self.assertEqual((second.communicate(timeout=30)[0], second.returncode), ("1 tests: 1 passed, 0 skipped, 0 failed\n", 0))
 
+    def test_a_run_that_cannot_take_a_turn_says_so_and_goes_on(self):
+        (self.root / "lock").symlink_to("elsewhere")  # as a /tmp that is read-only, or a file of somebody else
+        code, out = self.run_tests(test_good=GOOD)
+        self.assertEqual((code, out.splitlines()[-1]), (0, "2 tests: 1 passed, 1 skipped, 0 failed"))
+        self.assertIn("without a turn", out.splitlines()[0])
+        self.assertFalse((self.root / "elsewhere").exists())
+
     def test_only_the_beginnings_given(self):
         self.assertEqual(self.run_tests("test_good", test_good=GOOD, test_bad=BAD),
                          (0, "2 tests: 1 passed, 1 skipped, 0 failed\n"))

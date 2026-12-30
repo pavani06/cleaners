@@ -9,7 +9,7 @@ time. A failure may not show in a load_tests that gives tests in no fixed order,
 its own, or a module that forks while it is imported. Nor, as with the serial command, when a module ends the process there.
 
 One run of every test goes on at a time for one user of a computer, from whatever folder, and the next one waits for its turn,
-because two together take as long as one after the other. A run of a part does not wait.
+because one alone keeps the whole computer busy. A run of a part does not wait.
 
 Prints the output of each test that did not pass, then a count. Exits 0 only when every test ran and passed or was skipped.
 """
@@ -69,7 +69,10 @@ def run(number, name):
 
 def turn():
     """Wait until no other run of every test goes on. The turn ends with this process, however it ends, and no test inherits it."""
-    lock = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        lock = os.open(LOCK, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as error:
+        return print(f"without a turn, so another run of every test may go on too: {error}", flush=True)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
