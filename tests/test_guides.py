@@ -121,17 +121,28 @@ class Guides(unittest.TestCase):
                 self.assertEqual([phrase for phrase in says if phrase not in inspect], [])
 
     def test_both_guides_say_what_the_clock_does_not_mend(self):
-        """Another folder in the place of a copy, and a state that cannot be read, with what the owner does about each."""
+        """Another folder in the place of a copy, damaged records and a lost one, with what the owner does about each."""
         guides = {
             "README.md": (
-                ("### Undo", ("`clock add` refuses until you move that folder away",)),
+                ("### Install", (
+                    "It ends with exit code 1, because the seven days are not complete yet.", "another id than the one you kept")),
+                ("### Undo", (
+                    "`clock add` refuses until you move that folder away", "`clock add` can take that one again, also when it only looks "
+                    "up the hash, and the changes made to its files are lost.")),
                 ("What to know before you start:", (
-                    "no command mends it, and `clock remove` refuses its pairs too", "with the `systemctl` line of Undo", "keep the folder",
+                    "**When the clock's own records are damaged.**", "sends no report and changes no record",
+                    "only `proof` reads all of these records", "with the `systemctl` line of Undo", "keep the folder",
                     "look on GitHub for a report that may have gone out", "install in a new `<home>`"))),
             "README.pt-BR.md": (
-                ("### Desfazer", ("o `clock add` recusa até você tirar essa pasta dali",)),
+                ("### Instalar", (
+                    "Ele termina com código de saída 1, porque os sete dias ainda não estão completos.",
+                    "um id diferente do que você guardou")),
+                ("### Desfazer", (
+                    "o `clock add` recusa até você tirar essa pasta dali", "O `clock add` pode usar essa cópia de novo, mesmo quando só "
+                    "procura o hash, e as mudanças feitas nos arquivos dela se perdem.")),
                 ("O que saber antes de começar:", (
-                    "nenhum comando conserta, e o `clock remove` também recusa as duplas dele", "com a linha do `systemctl` de Desfazer",
+                    "**Quando os registros do próprio relógio estão danificados.**", "não envia relatório e não muda nenhum registro",
+                    "só o `proof` lê todos esses registros", "com a linha do `systemctl` de Desfazer",
                     "guarde a pasta", "procure no GitHub um relatório que possa ter saído", "instale em um `<home>` novo")))}
         for name, says in guides.items():
             section = (ROOT / name).read_text(encoding="utf-8").split(f"\n## {CLOCK[name][0]}\n")[1].split("\n## ")[0]

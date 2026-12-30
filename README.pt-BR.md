@@ -172,7 +172,8 @@ Uma recusa é uma linha que diz o motivo. Depois de qualquer outro erro, leia o 
 O que saber antes de começar:
 
 - **O computador precisa estar acordado no minuto marcado,** com a sua sessão aberta: o systemd para os seus timers quando você sai da sessão, a não ser que o `loginctl enable-linger` esteja ligado para o seu usuário. Um minuto que passou fica como `missed` e nunca é refeito.
-- **O que para as rodadas de uma dupla até alguém agir.** O `status` mostra qual foi o caso. O `pause` para a dupla até o `resume`. Se o arquivo de regras tiver qualquer byte diferente do que você aprovou, param todas as duplas daquele repositório, até você aprovar o novo (passo 4 de Instalar, uma vez para cada dupla) ou até os bytes aprovados voltarem. Se uma rodada for interrompida, ou não souber se o relatório dela existe, a dupla para até você resolver (passo 2 de Desfazer). Se alguém mudar a pasta do programa, fizer um commit na cópia do relógio ou puser outra pasta no lugar dela, as rodadas param até essa pasta voltar a ser como era. Se o registro das rodadas da dupla não puder ser lido, ou tiver algo em dobro, elas param até você desfazer a dupla e instalar de novo. Se um estado do próprio `<home>` estiver vazio ou não puder ser lido, nenhum comando conserta, e o `clock remove` também recusa as duplas dele. Pare os timers desse `<home>` com a linha do `systemctl` de Desfazer (o `systemctl --user list-timers` mostra quais são), guarde a pasta, procure no GitHub um relatório que possa ter saído e instale em um `<home>` novo.
+- **O que para as rodadas de uma dupla até alguém agir.** O `status` mostra qual foi o caso. O `pause` para a dupla até o `resume`. Se o arquivo de regras tiver qualquer byte diferente do que você aprovou, param todas as duplas daquele repositório, até você aprovar o novo (passo 4 de Instalar, uma vez para cada dupla) ou até os bytes aprovados voltarem. Se uma rodada for interrompida, ou não souber se o relatório dela existe, a dupla para até você resolver (passo 2 de Desfazer). Se alguém mudar a pasta do programa, fizer um commit na cópia do relógio ou puser outra pasta no lugar dela, as rodadas param até essa pasta voltar a ser como era. Se o registro das rodadas da dupla não puder ser lido, ou tiver algo em dobro, elas param até você desfazer a dupla e instalar de novo.
+- **Quando os registros do próprio relógio estão danificados.** O relógio guarda as duplas e os horários delas em um arquivo para cada versão. Um comando que não consegue ler ali o que precisa para com um erro: não envia relatório e não muda nenhum registro. Um comando que não encontra o dano ainda funciona, então o `pause` pode funcionar onde o `clock run` não funciona. Nenhum comando conserta o arquivo, e só o `proof` lê todos esses registros (veja Conferir). Quando o `proof` mostrar `a state of this home could not be read`, pare os timers desse `<home>` com a linha do `systemctl` de Desfazer (o `systemctl --user list-timers` mostra quais são), guarde a pasta, procure no GitHub um relatório que possa ter saído e instale em um `<home>` novo.
 - **As rodadas do relógio são isoladas.** O detector enxerga a cópia, os cleaners e os scripts deste projeto, o Python e os programas do sistema. Só escreve na cópia e fica sem rede, sem token e sem os seus outros arquivos. Isso vale só para o relógio, não para uma rodada manual, um ensaio ou o `cleaner.py test`.
 - **Não mova nem copie a pasta `<home>` depois de instalar.** Os registros dela guardam caminhos completos, então um comando dado no lugar novo pode mexer no antigo.
 
@@ -206,7 +207,7 @@ O que saber antes de começar:
    python3 <home>/engine/<revision>/routine.py clock add <home> <units> <owner/repo> docs-refs "0 18 * * *" <rules-hash>
    ```
 
-   Ele mostra o id da dupla. Guarde. Antes de instalar, o comando testa o cleaner no isolamento e recusa se o computador não permitir isolar. Repetido com os mesmos valores, ele termina uma instalação que foi interrompida. Repetido com o hash de um novo arquivo de regras, o que está na ponta da branch padrão, ele aprova esse arquivo e mantém o id.
+   Ele mostra o id da dupla. Guarde. Antes de instalar, o comando testa o cleaner no isolamento e recusa se o computador não permitir isolar. Repetido com os mesmos valores, ele termina uma instalação que foi interrompida. Repetido com o hash de um novo arquivo de regras, o que está na ponta da branch padrão, ele aprova esse arquivo e mantém o id enquanto essa instalação estiver ativa. Compare o id que ele mostra com o que você guardou. Se ele mostrar um id diferente do que você guardou e você não removeu a dupla, o relógio pode ter perdido o registro daquela instalação. Pare o timer antigo com a linha do `systemctl` de Desfazer e o id que você guardou, e procure no GitHub um relatório que possa ter saído.
 
 5. Ligue o timer. Este é um comando do sistema, e quem dá é você:
 
@@ -217,6 +218,8 @@ O que saber antes de começar:
    Depois disso, `systemctl --user list-timers` mostra a próxima rodada da dupla.
 
 Para outra dupla, repita os passos 1, 4 e 5. O token precisa de acesso ao repositório dela também.
+
+Depois de uma instalação, confira uma vez os registros do relógio. Dê o último comando de Conferir, o `proof`, com a data de hoje em UTC como `<first-day>`. Ele termina com código de saída 1, porque os sete dias ainda não estão completos. Procure só a linha `a state of this home could not be read`. Se ela aparecer, faça o que diz o ponto "Quando os registros do próprio relógio estão danificados", acima.
 
 ### Pausar
 
@@ -297,7 +300,7 @@ Faça isto para cada dupla. Para trocar o horário ou a versão aprovada, desfa�
    python3 <home>/engine/<revision>/routine.py clock remove <home> <units> <id>
    ```
 
-Os arquivos do timer e a cópia do relógio somem. Se havia outra pasta no lugar dessa cópia, ela fica onde está, e o `clock add` recusa até você tirar essa pasta dali. O histórico, o programa e o token continuam em `<home>`. Quando não sobrar nenhuma dupla, revogue o token no GitHub.
+Os arquivos do timer e a cópia do relógio somem, com qualquer mudança que alguém tenha feito nessa cópia. Se havia outra pasta no lugar dessa cópia, ela fica onde está, e o `clock add` recusa até você tirar essa pasta dali. Há uma exceção: uma cópia que o próprio relógio fez antes, para essa dupla ou para outra, e que alguém guardou e pôs ali. O `clock add` pode usar essa cópia de novo, mesmo quando só procura o hash, e as mudanças feitas nos arquivos dela se perdem. O histórico, o programa e o token continuam em `<home>`. Quando não sobrar nenhuma dupla, revogue o token no GitHub.
 
 ## Criar o seu cleaner
 

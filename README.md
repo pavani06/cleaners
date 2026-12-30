@@ -172,7 +172,8 @@ A refusal is one line that says why. After any other error, read `status` before
 What to know before you start:
 
 - **The machine must be awake at the minute,** with you signed in: systemd stops your timers when you sign out, unless `loginctl enable-linger` is on for your user. A minute that passed is `missed` and is never replayed.
-- **What stops the runs of a pair until somebody acts.** `status` shows which one it is. `pause` stops them until `resume`. A rules file that differs in any byte from the one you approved stops every pair of that repository, until you approve the new one (step 4 of Install, once for each pair) or the approved bytes are back. A run that was cut short, or that does not know whether its report exists, stops them until you settle it (step 2 of Undo). A change in the program's folder, a commit in the clock's copy or another folder in its place stops them until that folder is as it was. A record of the pair's runs that cannot be read, or that has something twice, stops them until you undo the pair and install it again. When a state of `<home>` itself is empty or cannot be read, no command mends it, and `clock remove` refuses its pairs too. Stop the timers of this `<home>` with the `systemctl` line of Undo (`systemctl --user list-timers` shows them), keep the folder, look on GitHub for a report that may have gone out, and install in a new `<home>`.
+- **What stops the runs of a pair until somebody acts.** `status` shows which one it is. `pause` stops them until `resume`. A rules file that differs in any byte from the one you approved stops every pair of that repository, until you approve the new one (step 4 of Install, once for each pair) or the approved bytes are back. A run that was cut short, or that does not know whether its report exists, stops them until you settle it (step 2 of Undo). A change in the program's folder, a commit in the clock's copy or another folder in its place stops them until that folder is as it was. A record of the pair's runs that cannot be read, or that has something twice, stops them until you undo the pair and install it again.
+- **When the clock's own records are damaged.** The clock keeps its pairs and their slots in one file for each version. A command that cannot read what it needs there stops with an error: it sends no report and changes no record. A command that does not meet the damage still works, so `pause` can work where `clock run` does not. No command mends the file, and only `proof` reads all of these records (see Inspect). When `proof` prints `a state of this home could not be read`, stop the timers of this `<home>` with the `systemctl` line of Undo (`systemctl --user list-timers` shows them), keep the folder, look on GitHub for a report that may have gone out, and install in a new `<home>`.
 - **The clock's runs are caged.** The detector sees the copy, this project's cleaners and scripts, Python and the system's programs. It writes in the copy alone and has no network, no token and none of your other files. This holds for the clock alone, not for a run by hand, a rehearsal or `cleaner.py test`.
 - **Do not move or copy `<home>` after an install.** Its records hold full paths, so a command in the new place could act on the old one.
 
@@ -206,7 +207,7 @@ What to know before you start:
    python3 <home>/engine/<revision>/routine.py clock add <home> <units> <owner/repo> docs-refs "0 18 * * *" <rules-hash>
    ```
 
-   It prints the id of the pair. Keep it. The command first tries the cleaner in the cage, and refuses on a machine that does not allow one. Given again with the same values, it finishes an install that was cut short. Given again with the hash of a new rules file, the one at the tip of the default branch, it approves that file and keeps the id.
+   It prints the id of the pair. Keep it. The command first tries the cleaner in the cage, and refuses on a machine that does not allow one. Given again with the same values, it finishes an install that was cut short. Given again with the hash of a new rules file, the one at the tip of the default branch, it approves that file, and it keeps the id while that install is still active. Compare the id it prints with the one you kept. If it prints another id than the one you kept and you did not remove the pair, the clock may have lost the record of that install. Stop the old timer with the `systemctl` line of Undo and the id you kept, and look on GitHub for a report that may have gone out.
 
 5. Turn the timer on. This is a command of the system, and yours to give:
 
@@ -217,6 +218,8 @@ What to know before you start:
    `systemctl --user list-timers` then shows the pair's next run.
 
 For another pair, repeat steps 1, 4 and 5. The token needs access to its repository too.
+
+After an install, check the clock's records once. Give the last command of Inspect, `proof`, with today's date in UTC as `<first-day>`. It ends with exit code 1, because the seven days are not complete yet. Look only for the line `a state of this home could not be read`. If it is there, do what "When the clock's own records are damaged" says above.
 
 ### Pause
 
@@ -297,7 +300,7 @@ Do this for each pair. To change the schedule or the approved version, undo the 
    python3 <home>/engine/<revision>/routine.py clock remove <home> <units> <id>
    ```
 
-The timer's files and the clock's copy are gone. If another folder was in the place of that copy, it stays there, and `clock add` refuses until you move that folder away. The history, the program and the token stay in `<home>`. When no pair is left, revoke the token on GitHub.
+The timer's files and the clock's copy are gone, with any change somebody made in that copy. If another folder was in the place of that copy, it stays there, and `clock add` refuses until you move that folder away. There is one exception: a copy that the clock itself made earlier, for this pair or for another, which somebody set aside and put there. `clock add` can take that one again, also when it only looks up the hash, and the changes made to its files are lost. The history, the program and the token stay in `<home>`. When no pair is left, revoke the token on GitHub.
 
 ## Make your own cleaner
 
