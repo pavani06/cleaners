@@ -1,3 +1,4 @@
+import itertools
 import pathlib
 import subprocess
 import sys
@@ -55,12 +56,12 @@ class Rules(unittest.TestCase):
     def test_v2_inputs_refuses_anything_else(self):
         fault = ("cleaners.a.inputs: must be a list from "
                  "('github.pulls', 'github.issues', 'github.milestones', 'github.branches')")
-        for enabled in ("true", "false"):
+        for level, enabled in itertools.product(("shadow", "report", "propose", "merge-delayed", "merge-silent"), ("true", "false")):
             for bad in (["github.checks"], ["github.pull"], ["pulls"], ["GitHub.pulls"], ["github.*"], [""], [1],
                         [["github.pulls"]], ["github.pulls", "github.checks"], "'github.pulls'", "true", "1",
                         "{ pulls = true }"):
-                with self.subTest(enabled=enabled, bad=bad):
-                    self.assertEqual(rules(self.ALONE.format(enabled, "shadow", bad)), [fault])
+                with self.subTest(level=level, enabled=enabled, bad=bad):
+                    self.assertEqual(rules(self.ALONE.format(enabled, level, bad)), [fault])
 
     def test_v3_a_file_without_inputs_stays_valid_and_lists_nothing(self):
         base = EXAMPLE.split("\n[cleaners.stale-pr]")[0]

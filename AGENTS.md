@@ -18,7 +18,7 @@ Keep the maintainer's repositories healthy with little work from them.
 
 ## Build and test
 - Setup: nothing to install.
-- Test: `python3 -m unittest discover -s tests` (exit 0 before any PR leaves draft)
+- Test: `python3 scripts/run_tests.py` (exit 0 before any PR leaves draft). It runs what `python3 -m unittest discover -s tests` finds, side by side, within the limits that [docs/lab.md](docs/lab.md) names; where a contract names that serial command, run that one.
 - Cleaners' planted cases: `python3 cleaner.py test`
 - Lint / typecheck: none
 - Docs check: `python3 scripts/check_docs.py`
