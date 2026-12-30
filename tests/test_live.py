@@ -101,6 +101,7 @@ class Popen(subprocess.Popen):
     host = None  # the one whose act this process runs
 
     def __init__(self, args, **more):
+        self.killed = "process_group" in more  # by the program, when its call is cut
         self.fetches = "fetch" in args
         if self.fetches:
             env = more["env"]
@@ -125,7 +126,7 @@ class Popen(subprocess.Popen):
         return done
 
     def __exit__(self, kind, *error):
-        if kind:  # the program has killed it. One that it left alive stays here, and the trial hangs
+        if kind and self.killed:  # it is dead by now. One that the program left alive stays here, and the trial hangs
             self.send_signal(signal.SIGSTOP)
         super().__exit__(kind, *error)
 
