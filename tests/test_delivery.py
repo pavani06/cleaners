@@ -1,9 +1,12 @@
 import copy
+import http.client
 import json
 import os
 import pathlib
 import sys
+import tempfile
 import unittest
+from contextlib import ExitStack
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
@@ -11,6 +14,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from test_cleaner import PASSES, RULES, Base  # noqa: E402
 import cleaner  # noqa: E402
 import delivery  # noqa: E402
+import proposal  # noqa: E402
 
 REPO = "/repos/team/project"
 URL = "https://github.com/team/project/issues/"
@@ -857,6 +861,326 @@ class Delivery(Base):
         with self.assertRaises(cleaner.Refused):
             transport("POST", f"{REPO}/issues", "t", {"title": "a", "body": "c"})
         self.assertEqual((github.call_count, len(saved), transport.claimed), (1, 1, {"id": 1001}))
+
+
+# Proposals: proposal.py against a make-believe GitHub behind the real cleaner.github
+
+SLUG = "Team/One"
+TARGET = f"github.com/{SLUG}"
+API, WEB = f"https://api.github.com/repos/{SLUG}", f"https://github.com/{SLUG}"
+FIRST, SECOND = "src/a.py: import `os` is never used", "src/b.py: import `re` is never used"
+
+
+def branch(line=FIRST, n=1):
+    return f"cleaners/look/{proposal.key('look', TARGET, line)}-{n}"
+
+
+def remote_pull(number, name, state="open", repo=SLUG, sha="1" * 40, base="main"):
+    """A pull request of Team/One with the fields GitHub gives. state may be merged; repo is None for a deleted fork's."""
+    return {"number": number, "url": f"{API}/pulls/{number}", "html_url": f"{WEB}/pull/{number}",
+            "state": "open" if state == "open" else "closed",
+            "merged_at": "2026-01-01T00:00:00Z" if state == "merged" else None,
+            "head": {"ref": name, "sha": sha, "repo": repo and {"full_name": repo}},
+            "base": {"ref": base, "sha": "2" * 40, "repo": {"full_name": SLUG}}}
+
+
+def less(answer, *fields):
+    return {name: value for name, value in answer.items() if name not in fields}
+
+
+def replying(where, reply):
+    """A twist: the request to where gets this (status, data), or what reply, a function, makes of the data."""
+    def twist(rest, status, data):
+        if rest != where:
+            return status, data
+        return reply if isinstance(reply, tuple) else (status, reply(data))
+    return twist
+
+
+class Lab:
+    """GitHub in a file: pull requests, and the log of every request."""
+
+    def __init__(self):
+        self.stack = ExitStack()
+        self.folder = pathlib.Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        # cleaner.git makes one call for each variable of the environment.
+        self.stack.enter_context(mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True))
+        self.stack.enter_context(mock.patch.object(http.client, "HTTPSConnection", self.connection))
+        self.file = self.folder / "hub.json"
+        self.start()
+
+    def close(self):
+        self.stack.close()
+
+    def start(self, *pulls, twist=None):
+        self.twist = twist or (lambda rest, status, data: (status, data))
+        self.file.write_text(json.dumps({"pulls": pulls, "log": []}))
+
+    def read(self):
+        return json.loads(self.file.read_text())
+
+    def change(self, **fields):
+        self.file.write_text(json.dumps(self.read() | fields))
+
+    def writes(self):
+        return [path.removeprefix(f"/repos/{SLUG}") for method, path, _ in self.read()["log"] if method != "GET"]
+
+    def connection(self, host, timeout):
+        assert host == "api.github.com", host
+        return Connection(self)
+
+    def answer(self, method, path, body):
+        url, data = urlsplit(path), self.read()
+        self.change(log=data["log"] + [[method, path, None]])
+        rest, query = url.path.removeprefix(f"/repos/{SLUG}"), parse_qs(url.query)
+        assert (rest, query.pop("state"), query.pop("sort")) == ("/pulls", ["all"], ["created"]), path
+        if query == {"direction": ["desc"], "per_page": ["1"]}:
+            return 200, data["pulls"][-1:]
+        page = int(query.pop("page")[0])
+        assert query == {"direction": ["asc"], "per_page": ["100"]}, path
+        return 200, data["pulls"][(page - 1) * 100:page * 100]
+
+    def request(self, method, path, payload=None):
+        return cleaner.github(method, path, "inert", payload)
+
+    def run_once(self, found=(FIRST,)):
+        """(the receipt or None, what may be proposed)."""
+        return proposal.look("look", TARGET, found, self.request)
+
+
+class Connection:
+    """http.client's connection to the lab. A status of None is a reply that never comes."""
+
+    def __init__(self, lab):
+        self.lab = lab
+
+    def request(self, method, path, body, headers):
+        status, data = self.lab.answer(method, path, json.loads(body) if body else None)
+        rest = ("newest" if "&direction=desc" in path else "page" if "&direction=asc" in path
+                else path.removeprefix(f"/repos/{SLUG}"))
+        self.status, self.data = self.lab.twist(rest, status, data)
+
+    def getresponse(self):
+        if self.status is None:
+            raise TimeoutError("no reply")
+        return self
+
+    def read(self):
+        return json.dumps(self.data).encode()
+
+    def close(self):
+        pass
+
+
+def misplaced(number):
+    """(what is wrong, a field, a value) for the addresses of pull request number of Team/One that are not its own."""
+    for field, right in (("url", f"{API}/pulls/{number}"), ("html_url", f"{WEB}/pull/{number}")):
+        yield f"{field} of another repository", {field: right.replace(SLUG, "Else/Where")}
+        yield f"{field} of a longer name", {field: right.replace(SLUG, SLUG + "x")}
+        yield f"{field} of another number", {field: right.removesuffix(str(number)) + "72"}
+        yield f"{field} that only starts like the right one", {field: right + "2"}
+        yield f"{field} null", {field: None}
+
+
+class Proposing(unittest.TestCase):
+    def setUp(self):
+        self.lab = Lab()
+        self.addCleanup(self.lab.close)
+
+    def ends(self, disposition, writes=(), fixer=True, found=(FIRST,)):
+        got, left = self.lab.run_once(found)
+        self.assertEqual((got["disposition"], got["transmission"], self.lab.writes(), left), (disposition, "not_sent", [], {}))
+        return got
+
+    def goes_on(self, name=None, found=(FIRST,)):
+        end, left = self.lab.run_once(found)
+        self.assertEqual((end, next(iter(left.values())), self.lab.writes()), (None, name or branch(), []))
+
+    def pages(self, *pages, newest=None):
+        """The history is these pages, each a list or a (status, data), and then empty ones. The newest is by default the
+        highest number in them."""
+        pages = [page if isinstance(page, tuple) else (200, page) for page in pages]
+        held = [one for _, page in pages if isinstance(page, list) for one in page
+                if isinstance(one, dict) and type(one.get("number")) is int]
+        newest, left = newest or (200, sorted(held, key=lambda one: one["number"])[-1:]), iter(pages)
+        self.lab.start(twist=lambda rest, status, data: (
+            newest if rest == "newest" else next(left, (200, [])) if rest == "page" else (status, data)))
+
+
+class Proposal(Proposing):
+    ORDINARY = [remote_pull(n, f"p{n}", "closed") for n in range(1, 101)]  # a full page of a person's
+
+    def test_k1_k2_a_key_is_of_one_cleaner_repository_and_line_and_ignores_only_the_repositorys_letter_case(self):
+        self.assertEqual(proposal.key("look", TARGET, FIRST), proposal.key("look", TARGET.upper(), FIRST))
+        others = [("look", TARGET, line) for line in (FIRST, SECOND, FIRST + " ", FIRST.upper(), "\udcff", "\xff")]
+        keys = {proposal.key(*one) for one in [*others, ("look-2", TARGET, FIRST), ("look", TARGET + "x", FIRST)]}
+        self.assertEqual(len(keys), 8)
+        for one in keys:
+            self.assertRegex(one, r"\A[0-9a-f]{32}\Z")
+
+    def test_g04_g05_h8_an_open_proposal_of_the_pair_is_pointed_at_and_no_fixer_starts(self):
+        for row, one, found in (("G4", remote_pull(3, branch()), [FIRST]),
+                                ("G5", remote_pull(3, branch(SECOND)), [FIRST, SECOND]),
+                                ("H8", remote_pull(3, branch(), repo="team/One"), [FIRST])):
+            with self.subTest(row):
+                self.lab.start(remote_pull(2, "p"), one)
+                got = self.ends("reused", fixer=False, found=found)
+                self.assertEqual((got["number"], got["url"]), (3, "https://github.com/Team/One/pull/3"))
+
+    def test_g06_g07_h7_only_a_branch_of_this_cleaner_in_this_repository_is_its_proposal(self):
+        for row, one in (("G6", remote_pull(3, "person")), ("G7", remote_pull(3, branch(), repo="fork/One")),
+                         ("H7 another cleaner", remote_pull(3, branch().replace("/look/", "/look-2/"))),
+                         ("H7 a deleted fork", remote_pull(3, branch(), repo=None)),
+                         ("H7 a refusal in a fork", remote_pull(3, branch(), "closed", repo="fork/One"))):
+            with self.subTest(row):
+                self.lab.start(one)
+                self.goes_on(found=[SECOND, FIRST])  # the first in sorted order is chosen
+
+    def test_g08_g09_g10_h3_h9_h10_a_refused_finding_is_not_proposed_again_and_another_one_is(self):
+        for row, one in (("G8", remote_pull(3, branch(), "closed")),
+                         ("G9 base", remote_pull(3, branch(), "closed", base="old")),
+                         ("G9 answer", remote_pull(3, branch(), "closed", sha="9" * 40))):
+            with self.subTest(row):
+                self.lab.start(one)
+                self.ends("local_only", fixer=False)
+        for row, *pulls in (("G10", *self.ORDINARY, remote_pull(101, branch(), "closed")),
+                            ("H3", *self.ORDINARY[:99], remote_pull(100, branch(), "closed"))):
+            with self.subTest(row):
+                self.lab.start(*pulls)
+                self.ends("local_only", fixer=False)
+        refusals = remote_pull(3, branch(), "closed"), remote_pull(4, branch(SECOND), "closed")
+        self.lab.start(refusals[0])
+        with self.subTest("H9"):
+            self.goes_on(branch(SECOND), found=[FIRST, SECOND])
+        self.lab.start(*refusals)
+        with self.subTest("H10"):
+            self.ends("local_only", fixer=False, found=[FIRST, SECOND])
+
+    def test_g11_h1_h2_h4_a_history_that_fails_repeats_goes_on_or_cannot_be_read_sends_nothing(self):
+        full, one = self.ORDINARY, remote_pull(101, "p", "closed")
+        head, base = one["head"], one["base"]
+        for row, page in {
+                "G11 fails": (500, {}), "G11 no reply": (None, None), "G11 repeats": full,
+                "G11 no branch": [one | {"head": less(head, "ref")}],
+                "G11 branch null": [one | {"head": head | {"ref": None}}],
+                "G11 branch empty": [one | {"head": head | {"ref": ""}}],
+                "G11 a fork's branch no text": [one | {"head": head | {"ref": 5, "repo": None}}],
+                "G11 no state": [less(one, "state")], "G11 no number": [less(one, "number")],
+                "H4 no list": {}, "H4 no object": ["x"], "H4 state odd": [one | {"state": "odd"}],
+                "H4 no merged_at": [less(one, "merged_at")], "H4 number true": [less(full[0], "url", "html_url") | {"number": True}],
+                "H4 number 0": [less(one, "url", "html_url") | {"number": 0}],
+                "H4 another base repository": [one | {"base": base | {"repo": {"full_name": "x/y"}}}],
+                "H4 open and merged": [one | {"state": "open", "merged_at": "2026-01-01T00:00:00Z"}]}.items():
+            with self.subTest(row):
+                self.pages(full, page, newest=(200, [full[-1]]))
+                self.ends("failed", fixer=False)
+        for row, page in (("H1 repeats", full[:3]), ("H1 brings others", [one])):
+            with self.subTest(row):
+                self.pages(full[:3], page)
+                self.ends("failed", fixer=False)
+        with self.subTest("G11 without words"), mock.patch.object(proposal, "because", side_effect=OSError):
+            self.pages({})
+            try:
+                self.assertEqual(self.ends("failed", fixer=False)["reason"], proposal.HISTORY)
+            except OSError:
+                self.fail("look raised")
+        with self.subTest("H2"):
+            self.pages(full, [full[99]])
+            self.goes_on()
+
+    def test_g12_h5_h6_a_merged_proposal_raises_n_unless_a_later_one_was_refused_or_the_branch_is_taken(self):
+        merged = remote_pull(3, branch(), "merged")
+        self.lab.start(merged)
+        with self.subTest("G12"):
+            self.goes_on(branch(n=2))
+        self.lab.start(merged, remote_pull(4, branch(n=2), "closed"))
+        with self.subTest("H6"):
+            self.ends("local_only", fixer=False)
+        self.lab.start(remote_pull(3, branch(n=2), "merged"))
+        with self.subTest("H5"):
+            self.ends("failed", fixer=False)
+
+    def test_g13_g14_two_open_proposals_or_one_number_in_two_states_send_nothing(self):
+        for other in (branch(SECOND), branch(n=2)):
+            with self.subTest("G13", other=other):
+                self.lab.start(remote_pull(3, branch()), remote_pull(4, other))
+                self.ends("failed", fixer=False)
+        merged = remote_pull(3, branch(), "merged")
+        for state in ("open", "closed"):
+            with self.subTest("G14", state=state):
+                self.lab.start(merged, remote_pull(3, branch(), state))
+                self.ends("failed", fixer=False)
+        self.lab.start(merged, merged)
+        with self.subTest("G14 alike"):
+            self.goes_on(branch(n=2))
+
+
+    def test_h11_h12_h14_the_reading_must_reach_the_newest_pull_request(self):
+        full, no = self.ORDINARY, remote_pull(101, branch(), "closed")
+        for row, page, newest in (("H11 a full page", full, no), ("H11 a short page", full[:99], no),
+                                  ("H11 no page", [], full[0])):
+            with self.subTest(row):
+                self.pages(page, newest=(200, [newest]))
+                self.ends("failed", fixer=False)
+        for row, newest in {"500": (500, {}), "no reply": (None, None), "no list": (200, {}), "two entries": (200, full[1:3]),
+                            "no object": (200, ["x"]), "no number": (200, [less(full[2], "number")]),
+                            "empty": (200, [])}.items():
+            with self.subTest("H12", newest=row):
+                self.pages(full[:3], newest=newest)
+                self.ends("failed", fixer=False)
+        self.pages(newest=(200, {}))
+        with self.subTest("H12", newest="no list, and no page"):
+            self.ends("failed", fixer=False)
+        self.lab.start()
+        with self.subTest("H12 both empty"):
+            self.goes_on()
+
+        def then(*pulls):  # what a person does once the newest was read
+            def twist(rest, status, data):
+                if rest == "newest":
+                    self.lab.change(pulls=pulls)
+                return status, data
+            return twist
+
+        self.lab.start(full[0], twist=then(full[0], remote_pull(2, "p")))
+        with self.subTest("H14 opens one"):
+            self.goes_on()
+        self.lab.start(full[0], twist=then(full[0], remote_pull(2, branch())))
+        with self.subTest("H14 the one that opens is read"):
+            self.assertEqual(self.ends("reused", fixer=False)["number"], 2)
+        self.lab.start(full[0], remote_pull(2, branch()), twist=then(full[0], remote_pull(2, branch(), "closed")))
+        with self.subTest("H14 closes the newest"):
+            self.ends("local_only", fixer=False)
+
+    def test_h13_a_refusal_with_one_unreadable_field_is_no_other_persons_pull_request(self):
+        no = remote_pull(3, branch(), "closed")
+
+        def of(repo):
+            return no | {"head": no["head"] | {"repo": repo}}
+
+        for row, entry in {
+                "name empty": of({"full_name": ""}), "name null": of({"full_name": None}), "no name": of({}),
+                "name One": of({"full_name": "One"}), "name Team/One?": of({"full_name": "Team/One?"}), "repo []": of([]),
+                **{f"merged_at {at!r}": no | {"merged_at": at} for at in (
+                    False, "", 0, "x", "2026-01-01", "2026-13-01T00:00:00Z", "2026-1-1T0:0:0Z")}}.items():
+            with self.subTest("H13", entry=row):
+                self.pages([entry], newest=(200, [no]))
+                self.ends("failed", fixer=False)
+        self.pages([no])
+        with self.subTest("H13 no field changed"):
+            self.ends("local_only", fixer=False)
+        for repo in (None, {"full_name": "a_b/x.y"}):
+            with self.subTest("H13 a fork", repo=repo):
+                self.pages([of(repo)])
+                self.goes_on()
+
+    def test_h15_an_entry_whose_address_names_another_place_sends_nothing(self):
+        one = remote_pull(1, "p", "closed")
+        for wrong, fields in misplaced(1):
+            for row, page, newest in (("an entry", one | fields, one), ("the newest", one, one | fields)):
+                with self.subTest(f"H15 {row}", wrong=wrong):
+                    self.pages([page], newest=(200, [newest]))
+                    self.ends("failed", fixer=False)
 
 
 if __name__ == "__main__":
