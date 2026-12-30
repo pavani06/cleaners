@@ -9,7 +9,7 @@ The project has two parts:
 - **the factory**, which makes a new cleaner and tests whether it gets things right;
 - **the runner**, which runs cleaners on a repository of yours.
 
-Script-only cleaners run in `shadow` (local notes) or `report` (GitHub issues). Neither edits the target checkout. Cleaners do not use AI models, send digests, open fix PRs, merge or run on a schedule yet. A scheduled run can only be [rehearsed](#rehearse-a-scheduled-run).
+Script-only cleaners run in `shadow` (local notes) or `report` (GitHub issues). Neither edits the target checkout. Cleaners do not use AI models, send digests, open fix PRs or merge yet. On Linux you can [rehearse](#rehearse-a-scheduled-run) a scheduled run and put a cleaner [on a schedule](#run-on-a-schedule).
 
 You need Python 3.11 or newer and git. There is nothing to install.
 
@@ -75,7 +75,7 @@ outputs = { issue = 1 }
 
 Run `python3 cleaner.py run ../your-repo` with the target checked out at the tip of its default branch on GitHub.com. Its `origin` determines where the issue goes. Set `GH_TOKEN` or `GITHUB_TOKEN` in the environment with access to that repository only, with Contents read and Issues read/write. Never put the token in the rules file.
 
-The runner checks committed files, ignoring local edits. Local rules must match the commit. With no findings the runner makes no GitHub request, unless a cleaner names `inputs`. Otherwise it confirms the commit against GitHub and sends **all the lines the detector prints** to one issue. Use only trusted detectors whose output everyone with access to the issues may see. File names covered by `never_read` still reach the detector.
+The runner checks committed files, ignoring local edits. Local rules must match the commit. With no findings a run by hand makes no GitHub request, unless a cleaner names `inputs`. Otherwise it confirms the commit against GitHub and sends **all the lines the detector prints** to one issue. Use only trusted detectors whose output everyone with access to the issues may see. File names covered by `never_read` still reach the detector.
 
 A repository can add an `issue_note` before the findings and request one existing `issue_label` on creation. Review the note as GitHub Markdown. To request a label, set `outputs = { issue = 1, label = 1 }` and use a token belonging to a user with push access. Keep the token's permissions as above. The runner checks access, the exact label name and that the label is active before creating the issue, then checks the returned label. See the [example rules](schema/example.cleaners.toml).
 
@@ -85,7 +85,7 @@ Use a clone with the needed files already downloaded. Missing Git objects fail t
 
 ## Rehearse a scheduled run
 
-`routine.py` runs one enrolled cleaner at its scheduled minute, at most once per slot. **Nothing calls it for you:** this project installs no timer. **It has no live destination either:** the command line never sends anything, so a check in `report` that succeeded with findings ends as `blocked`. When the check itself failed, the slot ends as `failed`. It needs Linux. Use a practice repository.
+`routine.py` runs one enrolled cleaner at its scheduled minute, at most once per slot. In a rehearsal **nothing calls it for you,** and **there is no live destination either:** `tick` never sends anything, so a check in `report` that succeeded with findings ends as `blocked`. When the check itself failed, the slot ends as `failed`. It needs Linux. Use a practice repository. For runs that start by themselves and reach GitHub, see [Run on a schedule](#run-on-a-schedule).
 
 The whole path, seven simulated days included, runs offline against a make-believe GitHub:
 
@@ -102,7 +102,7 @@ level = "shadow"
 schedule = "0 18 * * 1-5"
 ```
 
-Enroll it with the same schedule and the repository's full path. The state folder must be outside every enrolled repository, and so must this project and its `runs/`, also when that is a link. `enroll` prints an id, which every other command takes:
+Enroll it with the same schedule and the repository's full path. The state folder must be outside every enrolled repository, and so must this project and its `runs/`, also when that is a link. `enroll` prints an id, which `tick` and the commands about one enrollment take:
 
 ```sh
 python3 routine.py enroll ../routine-state /full/path/practice-repo docs-refs "0 18 * * 1-5"
@@ -139,13 +139,168 @@ python3 routine.py resolve ../routine-state <id> 2026-12-28T18:00:00+00:00 faile
 python3 routine.py retire ../routine-state <id>
 ```
 
-What this does not promise: that anything runs by itself, that a report reaches GitHub or that time is saved, because no real run has shown it. After an attempt that was cut short, `created` means that the destination has exactly one open issue with this report's text. Who opened it stays unknown, so look at the destination before you trust it. It can be wrong in three rare cases:
+What neither a rehearsal nor the clock promises yet: that reports reach GitHub day after day or that time is saved, because no real run has shown it. After an attempt that was cut short, or whose send met an error, `created` means that the destination has exactly one open issue with this report's text. Who opened it stays unknown, so look at the destination before you trust it. It can be wrong in four rare cases:
 
+- The report never got there, because its send met an error or the process stopped just before it, and somebody else opened an identical issue. That issue is taken for this report.
 - The process stopped after the destination answered and before that reply was saved. The reply is lost, even one that named another issue.
 - The save of the report failed after its rename, then the removal of the saved report failed, then the routine's own answer could not be stored. Nothing was sent, and somebody else's identical issue is taken for this report.
 - The report was sent, the save of its reply failed, then the removal of the saved report failed, then the routine's own answer could not be stored. The reply is lost, even one that named another issue.
 
 Two copies of one repository, each with its own id, can report the same finding twice. A run that was killed can leave a `tmp` folder in the state folder. Delete it once nothing is running. After an error, read `status` before you try again.
+
+## Run on a schedule
+
+The clock runs a cleaner by itself, at the minute you choose, with no agent in between. It is a timer of systemd, the part of Linux that starts programs, and it calls this project's code directly. Before each run it brings a copy of its own up to the newest version of the repository on GitHub. It never touches the folders you work in. In `report`, what the cleaner finds goes to a real GitHub issue in the repository you name below, by the rules of [Report findings on GitHub](#report-findings-on-github). In `shadow`, it stays in the notes.
+
+One cleaner in one repository is a **pair**. Each pair has its own id and its own timer. Nothing is installed until you give the commands below, and they need Linux with systemd.
+
+In each command, replace every `<...>`, signs included, with its value:
+
+| Value | What it is | Where it comes from |
+|---|---|---|
+| `<home>` | The clock's folder, with the program, the copies, the token and the history. | You choose it: the full path of a new folder, outside every repository. |
+| `<source>` | The folder of this project. | Its full path, which `pwd` prints there. |
+| `<revision>` | The version of this project that you approved, 40 characters. | `git rev-parse HEAD`, in this project's folder, prints the one that is there now. |
+| `<units>` | The units folder, where systemd looks for your timers. | The full path of `.config/systemd/user` in your personal folder. |
+| `<owner/repo>` | The repository to check. | Its address on GitHub, after `github.com/`. |
+| `<rules-hash>` | The fingerprint of the rules file that you approved, 64 characters. | Step 4 of Install looks it up. |
+| `<id>` | The name of one pair, 32 characters. | `clock add` prints it, and `status` shows it again. |
+| `<first-day>` | The first of the seven days to check, such as `2027-01-12`, in UTC. | The first day whose minute came after you turned the timers on. |
+
+A refusal is one line that says why. After any other error, read `status` before you try again.
+
+What to know before you start:
+
+- **The machine must be awake at the minute,** with you signed in: systemd stops your timers when you sign out, unless `loginctl enable-linger` is on for your user. A minute that passed is `missed` and is never replayed.
+- **What stops the runs of a pair until somebody acts.** `status` shows which one it is. `pause` stops them until `resume`. A rules file that differs in any byte from the one you approved stops every pair of that repository, until you approve the new one (step 4 of Install, once for each pair) or the approved bytes are back. A run that was cut short, or that does not know whether its report exists, stops them until you settle it (step 2 of Undo). A change in the program's folder, a commit in the clock's copy or another folder in its place stops them until that folder is as it was. A record of the pair's runs that cannot be read, or that has something twice, stops them until you undo the pair and install it again.
+- **When the clock's own records are damaged.** The clock keeps its pairs and their slots in one file for each version. A command that cannot read what it needs there stops with an error: it sends no report and changes no record. A command that does not meet the damage still works, so `pause` can work where `clock run` does not. No command mends the file, and only `proof` reads all of these records (see Inspect). When `proof` prints `a state of this home could not be read`, stop the timers of this `<home>` with the `systemctl` line of Undo (`systemctl --user list-timers` shows them), keep the folder, look on GitHub for a report that may have gone out, and install in a new `<home>`.
+- **The clock's runs are caged.** The detector sees the copy, this project's cleaners and scripts, Python and the system's programs. It writes in the copy alone and has no network, no token and none of your other files. This holds for the clock alone, not for a run by hand, a rehearsal or `cleaner.py test`.
+- **Do not move or copy `<home>` after an install.** Its records hold full paths, so a command in the new place could act on the old one.
+
+### Install
+
+1. Open a PR in the repository with the schedule in `.cleaners.toml`, and merge it. The time is UTC. Keep the privacy section. A schedule from Monday to Friday (`* * 1-5`) works too, but it never completes the seven days in a row that Inspect checks.
+
+   ```toml
+   [cleaners.docs-refs]
+   enabled = true
+   level = "report"
+   schedule = "0 18 * * *"
+   outputs = { issue = 1 }
+   ```
+
+2. Put the approved version of this project in the clock's folder. Give this command in this project's folder, which must already have that version (`git fetch` brings a new one). It prints nothing when it worked:
+
+   ```sh
+   python3 routine.py clock engine <home> <source> <revision>
+   ```
+
+3. Store the GitHub token. It needs access to the enrolled repositories only, with Contents read and Issues read/write. A cleaner that names `inputs` also needs read access to what it names. The command waits: paste the token, press Enter and then Ctrl+D. It prints nothing when it worked. The token stays in `<home>/token`, which only your user can read. To change it, give the command again:
+
+   ```sh
+   python3 <home>/engine/<revision>/routine.py clock token <home>
+   ```
+
+4. Install the pair. First look up the hash: give the command below with `0` in place of `<rules-hash>`. It refuses, as it should, and says `the rules file is not the approved one: at commit ... its hash is ...`. Open `.cleaners.toml` at that commit on GitHub. If you approve what it says, that hash is the value. Now give the command with it. The cleaner's name and the time in it are the ones of the rules in step 1. For another cleaner or another time, both change: here and in the rules.
+
+   ```sh
+   python3 <home>/engine/<revision>/routine.py clock add <home> <units> <owner/repo> docs-refs "0 18 * * *" <rules-hash>
+   ```
+
+   It prints the id of the pair. Keep it. The command first tries the cleaner in the cage, and refuses on a machine that does not allow one. Given again with the same values, it finishes an install that was cut short. Given again with the hash of a new rules file, the one at the tip of the default branch, it approves that file, and it keeps the id while that install is still active. Compare the id it prints with the one you kept. If it prints another id than the one you kept and you did not remove the pair, the clock may have lost the record of that install. Stop the old timer with the `systemctl` line of Undo and the id you kept, and look on GitHub for a report that may have gone out.
+
+5. Turn the timer on. This is a command of the system, and yours to give:
+
+   ```sh
+   systemctl --user enable --now cleaners-<id>.timer
+   ```
+
+   `systemctl --user list-timers` then shows the pair's next run.
+
+For another pair, repeat steps 1, 4 and 5. The token needs access to its repository too.
+
+After an install, check the clock's records once. Give the last command of Inspect, `proof`, with today's date in UTC as `<first-day>`. It ends with exit code 1, because the seven days are not complete yet. Look only for the line `a state of this home could not be read`. If it is there, do what "When the clock's own records are damaged" says above.
+
+### Pause
+
+To stop the runs of a pair, use `pause`. A run that already started goes on. It prints nothing when it worked:
+
+```sh
+python3 <home>/engine/<revision>/routine.py pause <home>/state/<revision> <id>
+```
+
+To start them again, use `resume`. It also prints nothing, and it replays nothing. A minute that passed during the pause ends as `blocked`, or as `missed` when no run started, and that day does not count for the seven:
+
+```sh
+python3 <home>/engine/<revision>/routine.py resume <home>/state/<revision> <id>
+```
+
+### Inspect
+
+To see every pair of this version, removed ones too, use `status`. It prints each id with `paused`, `held` and its slots, which are its scheduled minutes, each with how it ended and, when a run said one, the reason:
+
+```sh
+python3 <home>/engine/<revision>/routine.py status <home>/state/<revision>
+```
+
+A good slot is `noop` (nothing to report), `created` (a later look at GitHub found the issue of this report) or `reused` (the same issue was already open). `local_only` is a finding of a cleaner in `shadow`, kept in the notes. `missed`, `blocked` and `failed` mean that this minute's check did not run or did not finish, or that its report was not sent. `uncertain` and `interrupted` stop the pair until you settle them. The findings are in `<home>/engine/<revision>/runs/`.
+
+For one line about the last day that had a slot, use `proof --daily`. For several pairs, write their ids one after another at the end:
+
+```sh
+python3 <home>/engine/<revision>/routine.py proof --daily <home> <first-day> <revision> <id>
+```
+
+The line looks like this:
+
+```text
+2027-01-13: 2 of 3 ended with nothing pending, noop 2, missed 1; 1 of 7 days complete
+```
+
+The first number is how many pairs had a complete day, as told below, and the words after it say how the slots of that day ended. The command counts seven days in a row from `<first-day>`. Until all seven are complete the command ends with exit code 1, also on a good day, so whoever passes the line on ignores that code.
+
+For the whole proof, use `proof`. It prints one line for each slot of those days, or one for a day that has none, and then how many days are complete, all pairs together. It ends with exit code 0 only when all seven days are complete for every pair:
+
+```sh
+python3 <home>/engine/<revision>/routine.py proof <home> <first-day> <revision> <id>
+```
+
+The day of a pair is complete when all of this is true:
+
+- It has exactly one slot, the scheduled one. A slot of another install of the same cleaner in the same repository, with another id or version, counts too, also when it was missed.
+- The run started inside that minute, from the version you give and against the real GitHub.
+- The rules had the level `report` and allowed at least one issue.
+- It ended as `noop`, `created` or `reused` by itself. A slot that you or `clock settle` had to settle never completes a day.
+- The number of issues it asked GitHub to open is known: none for `noop` and `reused`, and for `created` at least one and no more than the rules allow. When the send met an error, that number can be unknown, and `writes` shows `-`.
+- Every record of it is there, once, and none contradicts another.
+
+A pair given twice has no complete day. Neither has a pair whose record of runs cannot be read, has something twice or has a run with no slot. When a state of `<home>` is like that, in any version, no pair has one, and both forms add the line `a state of this home could not be read`. After a day that is not complete, count again from a later `<first-day>`.
+
+### Undo
+
+Do this for each pair. To change the schedule or the approved version, undo the pair and install it again: it gets a new id.
+
+1. Pause it:
+
+   ```sh
+   python3 <home>/engine/<revision>/routine.py pause <home>/state/<revision> <id>
+   ```
+
+2. When `status` shows `held` as `true`, settle that slot first. `python3 <home>/engine/<revision>/routine.py clock settle <home> <id>` looks for the report on GitHub and never sends one. When it prints `created`, the slot is settled. When it does not, look at the repository's issues yourself and record what you saw, with the slot as `status` shows it: `python3 <home>/engine/<revision>/routine.py resolve <home>/state/<revision> <id> <slot> failed "no report at the destination"`. When nothing is held, go on.
+
+3. Turn the timer off. This one too is a command of the system, and yours to give:
+
+   ```sh
+   systemctl --user disable --now cleaners-<id>.timer
+   ```
+
+4. Remove the pair. Wait for the minute after its last run, because in that same minute, and while a run goes on, the command refuses. It prints nothing when it worked:
+
+   ```sh
+   python3 <home>/engine/<revision>/routine.py clock remove <home> <units> <id>
+   ```
+
+The timer's files and the clock's copy are gone, with any change somebody made in that copy. If another folder was in the place of that copy, it stays there, and `clock add` refuses until you move that folder away. There is one exception: a copy that the clock itself made earlier, for this pair or for another, which somebody set aside and put there. `clock add` can take that one again, also when it only looks up the hash, and the changes made to its files are lost. The history, the program and the token stay in `<home>`. When no pair is left, revoke the token on GitHub.
 
 ## Make your own cleaner
 
@@ -202,7 +357,7 @@ Example: a cleaner that finds forgotten `FIXME` notes.
    level = "shadow"
    ```
 
-A cleaner can also read GitHub data. Its card names what it needs: `inputs = ["github.pulls"]`, with `github.issues`, `github.milestones` and `github.branches` as the other names. **What the engine owes:** before the detector runs, `cleaner.py run` reads those sections from GitHub, changing nothing there, with the token in `GH_TOKEN` or `GITHUB_TOKEN`, and puts them in `.cleaners-input/github.json` in the temporary copy, in the format `cleaners.github/1`. A section that is there is complete. When one cannot be completed, the run is recorded as `failed`. When the check of such a cleaner fails, no issue is opened, even with findings. The detector never gets the token, the file is not in the list it receives, and a repository that tracks anything named `.cleaners-input` is refused. **What the detector owes:** it opens no network and asks no clock, because "now" is `collected_at`. It refuses a `schema` it does not know and a missing section it needs: a non-zero exit with one line of reason. It skips `.cleaners-input/` in its list, where a test case does show it. It prints a character that would break a line, which a branch name may hold, as its escape. A test case with `refuses = true` in place of `expected` passes only when the detector refuses. A scheduled run collects nothing yet, so there such a cleaner ends as `failed` when every required name is listed in the key below.
+A cleaner can also read GitHub data. Its card names what it needs: `inputs = ["github.pulls"]`, with `github.issues`, `github.milestones` and `github.branches` as the other names. **What the engine owes:** before the detector runs, `cleaner.py run` or a run of the clock reads those sections from GitHub, changing nothing there, and puts them in `.cleaners-input/github.json` in the temporary copy, in the format `cleaners.github/1`. A section that is there is complete. The token is the one in `GH_TOKEN` or `GITHUB_TOKEN`, or in a run of the clock the one you stored for it. When a section cannot be completed, the run is recorded as `failed`. When the check of such a cleaner fails, no issue is opened, even with findings. The detector never gets the token, the file is not in the list it receives, and a repository that tracks anything named `.cleaners-input` is refused. **What the detector owes:** it opens no network and asks no clock, because "now" is `collected_at`. It refuses a `schema` it does not know and a missing section it needs: a non-zero exit with one line of reason. It skips `.cleaners-input/` in its list, where a test case does show it. It prints a character that would break a line, which a branch name may hold, as its escape. A test case with `refuses = true` in place of `expected` passes only when the detector refuses. A rehearsal collects nothing, so there such a cleaner ends as `failed` when every required name is listed in the key below.
 
 **Your repository decides.** A cleaner whose card names at least one input also needs the key `cleaners.<id>.inputs` in the repository's `.cleaners.toml`, in its own section, with every name its card has: `inputs = ["github.pulls"]`. When one is missing, nothing is collected from GitHub for its detector, the detector does not start and the run is recorded as `blocked`; the others run as usual. Listing more than the card names gives it nothing more. To take the permission back, remove the key.
 
@@ -212,7 +367,7 @@ A cleaner can also read GitHub data. Its card names what it needs: `inputs = ["g
 - From your session's environment variables it receives only `PATH`, the list of folders where programs live, plus two fixed Python settings (`PYTHONUTF8` and `PYTHONDONTWRITEBYTECODE`) that hold nothing of yours. The others, where passwords and tokens often are, are not passed on.
 - If it breaks or takes more than five minutes, the run is recorded as failed, never as "nothing to do". The same goes for a tracked file with a line break in its name, which a detector cannot receive.
 
-This prevents accidents, but it is not a cage: a detector is an ordinary program, with the same access to the computer that you have. Read the code of someone else's cleaner before you run it.
+In a run by hand, a rehearsal or `cleaner.py test`, this prevents accidents, but it is not a cage: a detector is an ordinary program, with the same access to the computer that you have. Read the code of someone else's cleaner before you run it. Only the [clock's runs](#run-on-a-schedule) put the detector in a cage.
 
 ## What we expect from it
 

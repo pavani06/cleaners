@@ -102,6 +102,10 @@ class Destination:
         self.change(issues=issues)
         return made
 
+    def tip(self, repo):
+        """The commit that the default branch is at, which routine.tick asks for without a request."""
+        return self.read()["tips"].get(repo.removeprefix("github.com/"))
+
     def __call__(self, method, path, token, payload=None):
         assert token == TOKEN, "another token"
         data, (path, _, query) = self.read(), path.partition("?")

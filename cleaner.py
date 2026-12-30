@@ -14,12 +14,16 @@ names `inputs`, a run also reads that repo's data from GitHub, with the same tok
 Exit 0 when everything ran or you cancelled setup, 1 when something failed or was refused, 2 on wrong usage.
 """
 import contextlib
+import ctypes
 import http.client
 import json
 import os
 import re
+import select
 import shutil
+import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -37,10 +41,12 @@ import validate  # noqa: E402
 
 CLEANERS = ROOT / "cleaners"
 RUNS = ROOT / "runs"
+CAGED = False  # whether each detector starts in a cage; only `routine.py clock run` and `clock add` set it
 TIMEOUT = 300  # seconds one detector may take
 API_TIMEOUT = 30  # seconds GitHub may stay silent
 ISSUE_LIMIT = 65536  # local cap on characters in one report
 RULES = ".cleaners.toml"
+SLUG = r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}"  # owner/repo on github.com
 INPUTS = validate.INPUTS  # what a card's `inputs` may name
 INPUT_FOLDER = ".cleaners-input"  # where a detector finds them; no target may track the name
 
@@ -121,8 +127,9 @@ def detect(cleaner, folder, paths):
     """The lines cleaner's detector prints for the files in folder. Raises Refused when it could not check."""
     # Only PATH goes in, so no token of the person's environment reaches a detector.
     env = {"PATH": os.environ.get("PATH", ""), "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    command = [str(ROOT / "cleaner.py"), "caged", cleaner] if CAGED else [str(CLEANERS / cleaner / "detect.py")]
     try:
-        done = subprocess.run([sys.executable, str(CLEANERS / cleaner / "detect.py")], cwd=folder, env=env,
+        done = subprocess.run([sys.executable, *command], cwd=folder, env=env,
                               input="\n".join(paths), capture_output=True, text=True, encoding="utf-8",
                               errors="surrogateescape", timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
@@ -131,6 +138,59 @@ def detect(cleaner, folder, paths):
         reason = done.stderr.strip()
         raise (Declined if one_line(reason) and not done.stdout else Refused)(f"the detector could not check: {reason}")
     return done.stdout.splitlines()
+
+
+def caged(name):
+    """Become the detector of this cleaner in a cage around the working folder. Returns its exit code; an error starts none.
+
+    It sees that folder, the cleaners, Python and the system's programs, and may write in the folder alone. It has no network
+    and no other process in sight. All that it starts dies with it, and it dies with the process that called this one.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def call(function, *args):
+        if getattr(libc, function)(*(ctypes.c_long(arg) if isinstance(arg, int) else arg for arg in args)) == -1:
+            raise OSError(ctypes.get_errno(), f"no cage, {function}: {os.strerror(ctypes.get_errno())}")
+
+    def bind(source, folder):
+        call("mount", source, folder, None, 0x1000 | 0x4000, None)  # MS_BIND, MS_REC
+
+    def read_only(folder, takes, gives, flags):  # mount_setattr(AT_FDCWD, ...) of MOUNT_ATTR_RDONLY
+        call("syscall", 442, -100, folder, flags, struct.pack("4Q", takes, gives, 0, 0), 32)
+
+    def die_with_the_parent():
+        call("prctl", 1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
+
+    copy, python = os.getcwd(), os.path.realpath(sys.executable)
+    shown = [folder for folder in ("/usr", "/bin", "/lib", "/lib64", "/nix/store", os.path.realpath(sys.base_prefix),
+                                   str(CLEANERS), str(ROOT / "scripts")) if os.path.isdir(folder)]
+    user, group = os.getuid(), os.getgid()
+    call("unshare", 0x10000000 | 0x00020000 | 0x40000000 | 0x20000000 | 0x08000000)  # user, mount, network, process, IPC
+    for file, text in (("setgroups", "deny"), ("uid_map", f"1000 {user} 1"), ("gid_map", f"1000 {group} 1")):
+        Path("/proc/self", file).write_text(text, encoding="ascii")
+    die_with_the_parent()
+    if child := os.fork():
+        code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+        return code if code >= 0 else 128 - code
+    die_with_the_parent()
+    output = select.poll()
+    output.register(1, 0)
+    if any(event & select.POLLERR for _, event in output.poll(0)):  # nobody reads: the caller died before the lines above
+        raise Refused("no cage, its caller is gone")
+    call("mount", None, b"/", None, 0x40000 | 0x4000, None)  # MS_PRIVATE, MS_REC
+    call("mount", b"tmpfs", b"/tmp", b"tmpfs", 2 | 4, b"mode=755")  # MS_NOSUID, MS_NODEV
+    os.mkdir("/tmp/.old")
+    call("pivot_root", b"/tmp", b"/tmp/.old")
+    os.chdir("/")
+    for folder in (*shown, copy):
+        os.makedirs(folder, exist_ok=True)
+        bind(os.fsencode("/.old" + folder), os.fsencode(folder))
+    call("umount2", b"/.old", 2)  # MNT_DETACH
+    os.rmdir("/.old")
+    read_only(b"/", 1, 0, 0x8000)  # AT_RECURSIVE
+    read_only(os.fsencode(copy), 0, 1, 0)
+    os.chdir(copy)
+    os.execv(python, [python, str(CLEANERS / name / "detect.py")])
 
 
 def new(name):
@@ -345,8 +405,9 @@ def is_evidence(name, repo, commit):
             and len(git(ROOT, "ls-files", "--", *files).splitlines()) == len(files))
 
 
-def github(method, path, token, payload=None):
-    """The JSON GitHub answers. Raises Undelivered, without the answer's text, on any status but success."""
+def github(method, path, token, payload=None, sent=None):
+    """The JSON GitHub answers. Raises Undelivered, without the answer's text, on any status but success. sent, when given, is
+    called once the request went out."""
     headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}", "User-Agent": "cleaners",
                "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json"}
     try:
@@ -354,6 +415,8 @@ def github(method, path, token, payload=None):
         connection = http.client.HTTPSConnection("api.github.com", timeout=API_TIMEOUT)
         try:
             connection.request(method, path, body=json.dumps(payload).encode() if payload else None, headers=headers)
+            if sent:
+                sent()
             response = connection.getresponse()
             if response.status != (201 if method == "POST" else 200):
                 unsure = ". The issue may already exist" if method == "POST" and response.status >= 500 else ""
@@ -387,7 +450,7 @@ def check_issue_label(issue, label, url):
 def open_issue(name, target, found, commit, rule, transport=None):
     """(URL, True when new) of the one open issue in target that holds found. Raises Refused when there is none."""
     send = transport or github
-    slug = re.fullmatch(r"github\.com/([A-Za-z0-9][A-Za-z0-9_-]{0,38}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100})", target)
+    slug = re.fullmatch(rf"github\.com/({SLUG})", target)
     if not slug:
         raise Refused("the repo's origin is not a github.com repository, so nothing was sent")
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
@@ -446,21 +509,22 @@ def open_issue(name, target, found, commit, rule, transport=None):
     return url, True
 
 
-def collect(repo, needs, collected):
-    """(the values, why each section that failed is missing) for repo, once collected has what these inputs name."""
+def collect(repo, needs, collected, target=None):
+    """(the values, why each section that failed is missing) for repo, once collected has what these inputs name. target as
+    run_one takes it."""
     import inputs
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
     if not re.fullmatch(r"[!-~]+", token):
         raise Refused(f"{needs[0]} was not collected: set GH_TOKEN or GITHUB_TOKEN")
-    return inputs.collect(repo_name(repo), [need.removeprefix("github.") for need in needs], token, collected)
+    return inputs.collect(target or repo_name(repo), [need.removeprefix("github.") for need in needs], token, collected)
 
 
-def hand_over(folder, repo, needs, collected):
+def hand_over(folder, repo, needs, collected, target=None):
     """Write the sections these needs name, and no other, where the detector looks. Raises when one is missing."""
     if collected is None:
         raise Refused("this run collects no inputs")
     try:
-        snapshot, missing = collect(repo, needs, collected)
+        snapshot, missing = collect(repo, needs, collected, target)
         for need in needs:
             if (section := need.removeprefix("github.")) not in snapshot:
                 raise Refused(f"{need} was not collected: {missing[section]}")
@@ -493,16 +557,19 @@ def own_ledger(path, flags):
     return handle
 
 
-def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, path=None, begun=None, runs=None):
+def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, path=None, begun=None, runs=None,
+            commit=None, target=None):
     """Run one cleaner in shadow or report and record the run. Returns its ledger entry and the issue's address or None.
 
     collected is what this run's collector remembers: {} before the first turn. Without it a cleaner whose card names inputs
     ends failed, or blocked when its rules do not list each of them.
-    The last four are for a scheduled run. transport stands in for github. path is the target's own path when repo is only
+    The last six are for a scheduled run. transport stands in for github. path is the target's own path when repo is only
     the routine's name for its open folder. begun gets the entry once its metadata is valid and before anything is written
     or sent; when it raises, so does this, and nothing was. runs is the routine's name for the open folder of the notes and
-    the ledger. There a note whose name is taken raises Occupied, and nothing was written or sent. A check that failed, when
-    it is a scheduled one or its cleaner's card names inputs, sends and reuses nothing, also when it has findings.
+    the ledger. There a note whose name is taken raises Occupied, and nothing was written or sent. commit is this program's
+    verified revision, and target the enrolled repository as repo_name writes one: neither is then looked up again. A check
+    that failed, when it is a scheduled one or its cleaner's card names inputs, sends and reuses nothing, also when it has
+    findings.
     """
     scheduled, runs = runs is not None, runs or RUNS
     level = rule["level"]
@@ -537,7 +604,7 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
                 raise Refused(guard)
             guard = None
             if needs:
-                hand_over(folder, repo, needs, collected)
+                hand_over(folder, repo, needs, collected, target)
             found = detect(name, folder, paths)
     except Exception as error:
         # Every call here can fail as well, so there are few, and none stands outside a `try`.
@@ -560,7 +627,7 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
                 text = unchecked.__class__.__name__
         # An error without a text is a failure too, unless the card could be read and names no input.
         problem = guard % {"kind": kind} if guard else text or (kind if scheduled or needs != [] else "")
-    now, target, commit = datetime.now().astimezone(), repo_name(repo, path), version()
+    now, target, commit = datetime.now().astimezone(), target or repo_name(repo, path), commit or version()
     entry = {"ts": now.isoformat(timespec="seconds"), "cleaner": name, "repo": target, "version": commit, "level": level,
              "outcome": end if problem else "reported" if found else "noop", "cost_usd": 0,
              "evidence": is_evidence(name, target, commit)}
@@ -798,6 +865,8 @@ def main(argv):
                 return 0 if onboard(onboarding.repositories(owner)) else 1
             case ["run", target]:
                 return 0 if run(target) else 1
+            case ["caged", name]:  # private: how detect starts a detector while CAGED
+                return caged(name)
     except EOFError:
         print("Cancelled.")
         return 0

@@ -3,6 +3,20 @@ import re
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+# The clock guide: its section in each guide with its headings, and the commands that belong under each of them, in order.
+CLOCK = {"README.md": ("Run on a schedule", ["Install", "Pause", "Inspect", "Undo"]),
+         "README.pt-BR.md": ("Rodar por agendamento", ["Instalar", "Pausar", "Conferir", "Desfazer"])}
+STEPS = [["clock engine", "clock token", "clock add", "systemctl --user enable --now"], ["pause", "resume"],
+         ["status", "proof --daily", "proof"], ["pause", "systemctl --user disable --now", "clock remove"]]
+
+
+def clock_guide(name, text):
+    """[(heading, its sh blocks as lists of lines, the other engine commands it names)] of the clock guide in this text."""
+    section = text.split(f"\n## {CLOCK[name][0]}\n")[1].split("\n## ")[0]
+    _, *parts = re.split(r"^### (.+)\n", section, flags=re.M)
+    return [(heading, [[line.strip() for line in block.strip().splitlines()]
+                       for block in re.findall(r"^ *```sh\n(.*?)^ *```$", part, re.M | re.S)],
+             re.findall(r"`(python3 [^`\n]+)`", part)) for heading, part in zip(parts[::2], parts[1::2])]
 
 
 class Guides(unittest.TestCase):
@@ -45,6 +59,109 @@ class Guides(unittest.TestCase):
                 self.assertEqual(len(named), 1)
                 for phrase in ("`.cleaners.toml`", '`inputs = ["github.pulls"]`', "`blocked`"):
                     self.assertIn(phrase, named[0])
+
+    def holds_the_clock_guide(self, name, text):
+        guide = clock_guide(name, text)
+        self.assertEqual([heading for heading, _, _ in guide], CLOCK[name][1])
+        for (_, blocks, _), steps in zip(guide, STEPS):
+            self.assertEqual([len(block) for block in blocks], [1] * len(steps))  # so the owner's are in blocks of their own
+            for (line,), step in zip(blocks, steps):
+                self.assertRegex(line, rf"^(python3 (<home>/engine/<revision>/)?routine\.py )?{step} [^-]")
+
+    def test_both_guides_hold_the_clock_guide(self):
+        commands = []
+        for name, (_, headings) in CLOCK.items():
+            text = (ROOT / name).read_text(encoding="utf-8")
+            self.holds_the_clock_guide(name, text)
+            commands.append([part[1:] for part in clock_guide(name, text)])
+            install, inspect = f"### {headings[0]}\n", f"### {headings[2]}\n"
+            engine, token, add, owner, resume = (
+                re.search(rf"^ *```sh\n[^\n]*{step} [^\n]*\n *```\n", text[text.index(install):], re.M)[0]
+                for step in (*STEPS[0], "resume"))
+            for wrong, near in {
+                    "a step under another heading": text.replace(resume, "").replace(inspect, inspect + resume),
+                    "a heading missing": text.replace(inspect, ""),
+                    "two headings swapped": text.replace(install, "@").replace(inspect, install).replace("@", inspect),
+                    "two steps swapped": text.replace(engine, "@").replace(token, engine).replace("@", token),
+                    "a step missing": text.replace(engine, ""),
+                    "the owner's line in the block of a step": text.replace(owner, "").replace(
+                        add, "\n".join([*add.splitlines()[:2], *owner.splitlines()[1:]]) + "\n")}.items():
+                with self.subTest(name, wrong=wrong):
+                    self.assertNotEqual(near, text)
+                    with self.assertRaises(AssertionError):
+                        self.holds_the_clock_guide(name, near)
+        self.assertEqual(*commands)
+
+    def test_both_guides_say_what_makes_a_day_of_the_clock_complete(self):
+        """One phrase for each condition of the proof, for what its long form prints, and for a report that was not sent."""
+        guides = {
+            "README.md": (
+                "one line for each slot of those days, or one for a day that has none", "exactly one slot, the scheduled one",
+                "another install of the same cleaner in the same repository", "started inside that minute",
+                "from the version you give", "against the real GitHub", "had the level `report` and allowed at least one issue",
+                "ended as `noop`, `created` or `reused` by itself", "had to settle never completes a day",
+                "The number of issues it asked GitHub to open is known", "none for `noop` and `reused`",
+                "at least one and no more than the rules allow", "Every record of it is there, once, and none contradicts another",
+                "A pair given twice has no complete day", "cannot be read, has something twice or has a run with no slot",
+                "`a state of this home could not be read`", "or that its report was not sent"),
+            "README.pt-BR.md": (
+                "uma linha para cada horário desses dias, ou uma para o dia que não tem nenhum", "exatamente um horário, o marcado",
+                "outra instalação do mesmo cleaner no mesmo repositório", "começou dentro desse minuto",
+                "com a versão que você informa", "no GitHub de verdade", "tinham o nível `report` e permitiam pelo menos uma issue",
+                "terminou sozinha como `noop`, `created` ou `reused`", "precisou resolver nunca completa um dia",
+                "O número de issues que ela pediu ao GitHub para abrir é conhecido", "nenhuma em `noop` e `reused`",
+                "pelo menos uma e no máximo as que as regras permitem",
+                "Todos os registros dela estão lá, uma vez cada, e nenhum contradiz outro",
+                "Uma dupla informada duas vezes não tem dia completo", "não pode ser lido, tem algo em dobro ou tem uma rodada sem horário",
+                "`a state of this home could not be read`", "ou que o relatório dela não foi enviado")}
+        for name, says in guides.items():
+            text = (ROOT / name).read_text(encoding="utf-8")
+            inspect = text.split(f"\n### {CLOCK[name][1][2]}\n")[1].split("\n### ")[0]
+            with self.subTest(name):
+                self.assertEqual([phrase for phrase in says if phrase not in inspect], [])
+
+    def test_both_guides_say_what_the_clock_does_not_mend(self):
+        """Another folder in the place of a copy, damaged records and a lost one, with what the owner does about each."""
+        guides = {
+            "README.md": (
+                ("### Install", (
+                    "It ends with exit code 1, because the seven days are not complete yet.", "another id than the one you kept")),
+                ("### Undo", (
+                    "`clock add` refuses until you move that folder away", "`clock add` can take that one again, also when it only looks "
+                    "up the hash, and the changes made to its files are lost.")),
+                ("What to know before you start:", (
+                    "**When the clock's own records are damaged.**", "sends no report and changes no record",
+                    "only `proof` reads all of these records", "with the `systemctl` line of Undo", "keep the folder",
+                    "look on GitHub for a report that may have gone out", "install in a new `<home>`"))),
+            "README.pt-BR.md": (
+                ("### Instalar", (
+                    "Ele termina com código de saída 1, porque os sete dias ainda não estão completos.",
+                    "um id diferente do que você guardou")),
+                ("### Desfazer", (
+                    "o `clock add` recusa até você tirar essa pasta dali", "O `clock add` pode usar essa cópia de novo, mesmo quando só "
+                    "procura o hash, e as mudanças feitas nos arquivos dela se perdem.")),
+                ("O que saber antes de começar:", (
+                    "**Quando os registros do próprio relógio estão danificados.**", "não envia relatório e não muda nenhum registro",
+                    "só o `proof` lê todos esses registros", "com a linha do `systemctl` de Desfazer",
+                    "guarde a pasta", "procure no GitHub um relatório que possa ter saído", "instale em um `<home>` novo")))}
+        for name, says in guides.items():
+            section = (ROOT / name).read_text(encoding="utf-8").split(f"\n## {CLOCK[name][0]}\n")[1].split("\n## ")[0]
+            for start, phrases in says:
+                with self.subTest(name, start=start):
+                    part = section.split(f"\n{start}")[1].split("\n### ")[0]
+                    self.assertEqual([phrase for phrase in phrases if phrase not in part], [])
+
+    def test_the_lab_page_lists_the_clock_s_tool_and_what_is_proved_about_inputs(self):
+        def lacks(text):
+            runner, = re.findall(r"^- runner tests · .*$", text, re.M)
+            return [phrase for phrase in facts if phrase not in runner] + [command] * (command not in text)
+        command = "`python3 -m unittest discover -s tests -p test_live.py -v`"
+        facts = ("a cleaner whose card names inputs reads them from files that the engine collected",
+                 "a missing one ends the run `failed`", "no request of the collector is a write or the report's send")
+        text = (ROOT / "docs/lab.md").read_text(encoding="utf-8")
+        self.assertEqual(lacks(text), [])
+        for phrase in (*facts, command):  # a page that leaves one out is caught, by that phrase
+            self.assertEqual(lacks(text.replace(phrase, "")), [phrase])
 
 
 if __name__ == "__main__":

@@ -32,7 +32,7 @@ that looks like the problem and prints nothing; to refuse is to exit non-zero wi
    repository is counted and never named, and none of its text reaches the PR. A candidate that finds nothing
    anywhere waits.
 10. These exit 0 at the PR head, on the base of the moment: `python3 cleaner.py test`,
-    `python3 -m unittest discover -s tests`, `python3 scripts/check_docs.py`. Run them again when `main` moves.
+    `python3 scripts/run_tests.py`, `python3 scripts/check_docs.py`. Run them again when `main` moves.
 
 ## Lines
 - A numbered thing: `pr#16: ...`, `issue#21: ...`, `milestone#2: ...`. A branch: `branch <name>: ...`. A whole file:
@@ -55,8 +55,9 @@ section that is present is complete. `collected_at` is when the collection start
 run by hand, `python3 cleaner.py run <repo>`, with the token in `GH_TOKEN` or `GITHUB_TOKEN`, and only when the target
 consents: under `[cleaners.<id>]` of its `.cleaners.toml`, `inputs` lists every name the card's own `inputs` has. When a
 name is missing from that list, the cleaner ends `blocked`, in a run by hand and in a scheduled run alike, and nothing
-is requested from GitHub for it. When every name is listed, a scheduled run still collects nothing, and the cleaner ends
-`failed` there. Each of these ends comes before the detector reads the target. The owner adds the key, by the target's
+is requested from GitHub for it. When every name is listed, a run of the clock (`routine.py clock run`) collects the file as
+a run by hand does, with the token stored for the clock. A rehearsal (`routine.py tick`) collects nothing, and the cleaner
+ends `failed` there. Each of these ends comes before the detector reads the target. The owner adds the key, by the target's
 rules PR, and only once the revision of this project that runs there knows it: an older one takes `inputs` for an
 unknown key and refuses the whole rules file, so no cleaner runs in that repository.
 
