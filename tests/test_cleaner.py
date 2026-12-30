@@ -3126,6 +3126,55 @@ class Fixes(Base):
         if fixer is not None:
             (cleaner.CLEANERS / "look/fix.py").write_text(fixer)
 
+    def opened(self):
+        """How the part of a run at propose that this card decides ends, and on how many targets a detector ran."""
+        import fix
+        self.add({"README.md": "x", ".cleaners.toml": "rules"})
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x", "--allow-empty")
+        rules = {"privacy": {"providers": ["claude"]}, "paths": {"allow": ["**"]},
+                 "cleaners": {"look": {"enabled": True, "level": "propose", "outputs": {"pr": 1}}}}
+        real, seen = cleaner.detect, []
+
+        def detect(name, folder, paths):
+            seen.append(".cleaners.toml" in paths)
+            return real(name, folder, paths)
+        with mock.patch.object(cleaner, "detect", detect):
+            try:
+                with fix.opened("look", rules, self.repo, self.git("rev-parse", "HEAD").strip()) as run:
+                    return run.found, sum(seen)
+            except fix.Blocked:
+                return "blocked", sum(seen)
+            except cleaner.Refused:
+                return "failed", sum(seen)
+
+    def test_every_case_passes_and_is_told(self):
+        self.cleaner()
+        self.assertEqual(self.call("test", "look"), (0, "".join(
+            f"look / {case}: ok\n" for case in ("a", "b", "fixes.mend", "fixes.leave"))))
+        self.assertEqual(self.opened(), (["README.md"], 1))
+
+    def test_the_command_itself_runs_them(self):
+        """In a process of its own, where cleaner.py is __main__ and fix imports a second copy of it."""
+        tool = self.folder / "tool"
+        for name in ("cleaner.py", "fix.py", "schema/validate.py"):
+            (tool / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, tool / name)
+        for more, code, word in ((self.MEND + self.LEAVE, 0, "look / fixes.leave: ok"), (self.MEND, 1, "needs a fix case")):
+            self.cleaner(more)
+            shutil.copytree(cleaner.CLEANERS, tool / "cleaners", dirs_exist_ok=True)
+            done = subprocess.run([sys.executable, str(tool / "cleaner.py"), "test"], capture_output=True, text=True)
+            self.assertEqual(done.returncode, code, done)
+            self.assertIn(word, done.stdout + done.stderr)
+            self.assertNotIn("Traceback", done.stderr)
+
+    def test_c1_c2_a_card_that_does_not_reach_propose(self):
+        for more, ceiling, fixer in (("", "propose", None), (self.MEND + self.LEAVE, None, self.FIXER),
+                                     (self.MEND + self.LEAVE, "report", self.FIXER)):
+            with self.subTest(ceiling=ceiling):
+                self.cleaner(more, ceiling, fixer)
+                self.assertEqual(self.opened(), ("blocked", 0))
+                self.assertEqual(self.call("test", "look")[0], 0)
+
     def test_c3_c6_c7_c8_a_malformed_card(self):
         both = self.MEND + self.LEAVE
         numbered = CARD.replace('["README.md"]', '["src/a.py:12: x"]')
@@ -3147,13 +3196,31 @@ class Fixes(Base):
                 self.cleaner(**more)
                 code, out = self.call("test", "look")
                 self.assertEqual((code, out.startswith("cleaner.toml: ")), (1, True), out)
+                self.assertEqual(self.opened(), ("failed", 0))
                 self.rules()
                 self.assertIn("look: FAILED, cleaner.toml: ", self.call("run", self.repo)[1])
         self.cleaner("", "report", None, numbered, "import os\nif os.path.exists('README.md'): print('src/a.py:12: x')\n")
         self.assertEqual(self.call("test", "look")[0], 0)
 
+    def test_c4_a_fix_case_that_fails(self):
+        for name, more in {"another answer": dict(more=self.MEND.replace('"good"', '"better"') + self.LEAVE),
+                           "a finding it does not print": dict(
+                               more=self.MEND.replace('finding = "README.md"', 'finding = "other"') + self.LEAVE),
+                           "it abstains": dict(fixer=self.FIXER.replace("'keep' in text", "True")),
+                           "it is forbidden": dict(more=self.MEND.replace('"*.md"', '"src/**"') + self.LEAVE),
+                           "it dies": dict(fixer="raise SystemExit(1)")}.items():
+            with self.subTest(name):
+                self.cleaner(**more)
+                self.assertEqual(self.opened(), ("failed", 0))
+                code, out = self.call("test", "look")
+                self.assertEqual(code, 1)
+                self.assertIn("fixes.mend: FAILED", out)
+                for level in ("shadow", "report"):  # C5
+                    self.assertEqual(len(self.starts(level)), 3)
+
     def starts(self, level):
-        """The programs that one run at this level starts. It ends reported, with the requests of its level."""
+        """The programs that one run at this level starts. It ends reported, with the requests of its level and no fixer."""
+        import fix
         real, seen, asked = subprocess.run, [], []
 
         def running(command, *args, **options):
@@ -3166,12 +3233,33 @@ class Fixes(Base):
             return ([{"sha": self.git("rev-parse", "HEAD").strip()}] if "commits" in path else {"number": 7} if payload else [])
         self.git("config", "remote.origin.url", "https://github.com/o/r.git")
         with mock.patch.object(subprocess, "run", running), mock.patch.dict(os.environ, GH_TOKEN="inert"), \
-                contextlib.redirect_stdout(io.StringIO()):
+                mock.patch.object(fix, "_start", None), contextlib.redirect_stdout(io.StringIO()):
             entry, _ = cleaner.run_one("look", self.repo, lambda path: False, {"level": level, "outputs": {"issue": 1}}, "rules",
                                        transport=github)
         self.assertEqual((entry["outcome"], asked), ("reported", ["GET", "GET", "POST"] if level == "report" else []))
         self.assertTrue(all(name.endswith("detect.py") for name in seen))
         return seen
+
+    def test_c9_c10_a_line_number_on_the_target(self):
+        self.cleaner(detector="import os\nif os.path.exists('.cleaners.toml'): print('src/a.py:12: x')\n"
+                              "elif os.path.exists('README.md') and 'x' in open('README.md').read(): print('README.md')\n")
+        self.assertEqual(self.opened(), ("failed", 1))
+        self.assertEqual(len(self.starts("report")), 3)
+        import fix
+        for line, numbered in (("src/a.py:12: x", True), ("a b.py:1:2: x", True), ("a:b.py:3: x", True),
+                               ("a.md: at 10:30: x", False), ("pr#16: x", False), ("a.py: 12: x", False),
+                               ("branch x: 1", False), (":12: x", False), ("a.py:12 x", False)):
+            with self.subTest(line):
+                self.assertEqual(bool(fix.NUMBERED.match(line)), numbered)
+
+    def test_n21_another_line_of_a_fix_case_has_a_number(self):
+        self.cleaner(detector=self.DETECTOR + "if os.path.exists('README.md') and 'keep' in open('README.md').read(): "
+                                              "print('src/a.py:12: second')\n")
+        code, out = self.call("test", "look")
+        self.assertEqual(code, 1)
+        self.assertIn("fixes.mend: ok", out)
+        self.assertIn("fixes.leave: FAILED", out)
+        self.assertEqual(self.opened(), ("failed", 0))
 
     def test_n18_a_folder_that_nobody_may_list(self):
         """docs-refs, a card of today, ends as before when its folder can be read by name alone."""

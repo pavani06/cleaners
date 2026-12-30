@@ -69,17 +69,6 @@ def once(real, number=1, error=OSError):
     return call
 
 
-@contextlib.contextmanager
-def opened(name, rules, repo, commit, collected=None):
-    """The clean copy and the first look, without the gates and the planted runs before them."""
-    able = fix.rights(rules["paths"], rules["privacy"].get("never_read", []))
-    with tempfile.TemporaryDirectory() as folder:
-        paths = cleaner.copy_commit(repo, commit, able.hidden, folder)
-        modes = {path: mode for path in paths if (mode := cleaner.git(repo, "ls-tree", commit, path)[:6]).startswith("100")}
-        run = fix.Run(name, able, commit, folder, paths, modes, [])
-        yield run._replace(found=fix.look(run))
-
-
 class Lab(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -134,7 +123,7 @@ class Lab(unittest.TestCase):
         self.assertEqual(cleaner.validate.check_rules(rules), [])
         try:
             with mock.patch.object(cleaner, "collect", lambda *_: inputs) if inputs else contextlib.nullcontext(), \
-                    opened("look", rules, self.repo, commit, {} if inputs else None) as run:
+                    fix.opened("look", rules, self.repo, commit, {} if inputs else None) as run:
                 self.whole = run
                 if not run.found:
                     return "noop", None
@@ -252,6 +241,17 @@ class Answers(Lab):
                 return real(name, folder, paths)
         with mock.patch.object(cleaner, "detect", hasty):
             self.assertIn("more than 1 seconds", self.ends("failed", "give({path: 'sleep'})").reason)
+
+    def test_f13_the_collected_inputs(self):
+        self.make("pathlib.Path('.cleaners-input/github.json').write_text('changed')\n" + GOOD, card={"inputs": ["github.pulls"]})
+        snapshot = {"schema": "cleaners.github/1", "pulls": [1]}
+        got, end = self.run_(inputs=(snapshot, {}), listed=["github.pulls"])
+        self.assertEqual(got, "change", end)
+        first, second = self.ran("detect")
+        self.assertEqual(first, second)
+        self.assertEqual(json.loads(first[2]), snapshot)
+        self.assertNotIn(".cleaners-input/github.json", first[1])
+        self.assertIn(".cleaners-input/github.json", self.ran("fix")[0][0])
 
     def test_f14_f15_f16_the_loop(self):
         three = {f"src/{name}.py": f"bad {name}\n" for name in "cab"}
@@ -395,7 +395,7 @@ class Answers(Lab):
             self.run_()
             rules = {"privacy": {"providers": ["claude"]}, "paths": {"allow": ["src/**"]},
                      "cleaners": {"look": {"enabled": True, "level": "propose", "outputs": {"pr": 1}}}}
-            with opened("look", rules, self.repo, self.whole.commit) as run:
+            with fix.opened("look", rules, self.repo, self.whole.commit) as run:
                 def trial(number, how):
                     calls, told = [], []
 
@@ -495,6 +495,22 @@ class Permission(Lab):
                 with self.subTest(glob, path=path):
                     self.assertIs(able.may(path), path in yes)
 
+    def test_p18_p19_n9_globs_that_stop_the_run(self):
+        self.make(GOOD)
+        wrong = ["src/[ab].py", "src/{a,b}.py", "!src/a.py", "src/a**", "src/***", "a\\b", "a|b", "@(a)", "/src/a.py",
+                 "./src/a.py", "src/", "src//a.py", "src/../a", "."]
+        for paths in [{"allow": [glob]} for glob in wrong] + [{"allow": ["src/**"], "protected": [glob]} for glob in wrong] + [
+                {}, {"allow": []}, {"protected": ["src/a.py"]}]:
+            with self.subTest(paths):
+                self.assertEqual(self.run_(paths=paths)[0], "blocked")
+                self.assertEqual((self.log.read_text(), self.told), ("", []))  # not even a planted run
+
+    def test_n13_an_input_that_the_rules_do_not_list(self):
+        self.make(GOOD, card={"inputs": ["github.pulls"]})
+        with mock.patch.object(cleaner, "collect", None):  # a call would raise
+            self.assertEqual(self.run_(), ("blocked", ".cleaners.toml does not list github.pulls in cleaners.look.inputs"))
+        self.assertEqual((self.log.read_text(), self.told), ("", []))
+
     def test_p20_n10_protected_is_loose(self):
         for glob, path in (("SRC/a.py", "src/a.py"), ("src/STRASSE.py", "src/stra\u00dfe.py"), ("src/?.py", "src/\u00df.py"),
                            ("src/caf\u00e9.py", "src/cafe\u0301.py"), ("src/fi.py", "src/\ufb01.py")):
@@ -514,6 +530,43 @@ class Permission(Lab):
         able = fix.rights({"allow": ["**"], "protected": ["SRC/?.PY"]})
         self.assertEqual([hex(code) for code in range(1, 0x110000) if code != 0x2f and not 0xd800 <= code < 0xe000
                           and not able.protected(f"src/{chr(code)}.py")], [])
+
+    def test_n20_a_planted_snapshot(self):
+        """The fixing case has a snapshot. Both programs read it, and no answer may replace it."""
+        kept = ".cleaners-input/github.json"
+        detector = f"import os, sys\nif os.path.exists({kept!r}) and 'x' in open({kept!r}).read(): print('src/a.py: bad')\n"
+        files = {"src/a.py": "bad\n", kept: "x"}
+        card = {"inputs": ["github.pulls"], "cases": {"a": {"expected": [], "files": {"src/a.py": "x"}}},
+                "fixes": {"mend": CARD["fixes"]["mend"] | {"allow": ["**"], "files": files, "expected_files": {kept: "empty"}},
+                          "leave": CARD["fixes"]["leave"] | {"files": {"src/a.py": "keep", kept: "x"}}}}
+        self.make(mend=True, card=card, detector=detector)
+        file = cleaner.CLEANERS / "look/fix.py"
+        file.write_text("import json, sys\nfrom pathlib import Path\n"
+                        "assert Path('.cleaners-input/github.json').read_text() == 'x'\n"
+                        "print(json.dumps({'abstain': 'no'} if 'keep' in Path('src/a.py').read_text()\n"
+                        "      else {'files': {'.cleaners-input/github.json': 'empty'}}))\n")
+        words, real, listed = "the fixer named a path that is no regular file of the commit", cleaner.detect, []
+
+        def detect(name, folder, paths):
+            listed.append(paths)
+            return real(name, folder, paths)
+        with mock.patch.object(cleaner, "detect", detect):
+            self.assertEqual([came for _, _, came in fix.planted("look")], [f"failed: {words}", fix.ABSTAINS])
+        self.assertEqual(listed, [["src/a.py"]] * 2)  # as on a target, where git tracks no snapshot
+        with self.subTest("the same answer on a target"):
+            self.make(f"give({{{kept!r}: 'empty'}})", card={"inputs": ["github.pulls"]})
+            got, end = self.run_(inputs=({"schema": "cleaners.github/1", "pulls": [1]}, {}), listed=["github.pulls"],
+                                 paths={"allow": ["**"]})
+            self.assertEqual((got, end.reason, self.told), ("failed", words, ["start", False]))
+
+    def test_p21_p22_what_no_copy_holds(self):
+        files = {"src/a.py": "bad\n", "src/.env": "x", "src/x.md": "x"}
+        for never, held in ((["x.md"], set()), ([], {"src/x.md"})):
+            with self.subTest(never):
+                self.assertEqual(self.names("src/a.py", files=files, never=never)[0], "change")
+                for given in [one[0] for one in self.ran("detect") + self.ran("fix")]:
+                    self.assertEqual({*given}, {"src/a.py", ".cleaners.toml"} | held)
+                self.assertEqual((len(self.ran("detect")), len(self.ran("fix"))), (2, 1))
 
 
 if __name__ == "__main__":

@@ -276,9 +276,17 @@ def run_cases(name):
         yield case, "a refusal" if refuses else sorted(content["expected"]), found
 
 
+def every_case(name):
+    """run_cases, and then the fix cases of a cleaner that has them."""
+    yield from run_cases(name)
+    if load_card(name).get("fixes"):
+        import fix
+        yield from fix.planted(name)
+
+
 def test(name):
     failed = False
-    for case, expected, found in run_cases(name):
+    for case, expected, found in every_case(name):
         ok = found == expected
         failed |= not ok
         print(f"{name} / {case}: {'ok' if ok else 'FAILED'}")

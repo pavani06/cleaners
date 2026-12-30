@@ -3,6 +3,12 @@
 This is the engine's module. A cleaner's own fixer is cleaners/<id>/fix.py, a program that _start runs in a process of its own
 and nothing imports. It gets one JSON object on stdin and prints one: the whole new text of files, or why it abstains. Nothing
 it does to its own copy counts.
+
+For the caller, one run at `propose`:
+1. `with opened(...) as run` holds the order from the gates to the detector. It raises Blocked where a gate refuses the run,
+   and any other error where the run failed. run.found is every line the detector printed.
+2. propose(run, findings, starting, judged) tries the findings it is given, one after the other, and returns an End.
+Every text of an End, and of an error raised here, is for the owner's machine alone: it may hold text of the target.
 """
 import contextlib
 import json
@@ -24,6 +30,7 @@ import cleaner
 
 LEVELS = cleaner.validate.LEVELS
 LIMIT = 1_000_000  # bytes one answer may take
+ABSTAINS = "an abstention"
 CAGE_FAILED = 125  # how a cage ends that failed itself; any other code but 0 is the fixer's
 # How a caged fixer starts: as `cleaner.py caged` does for a detector, but any error of the cage ends with that code.
 CAGE = f"""import sys
@@ -163,6 +170,57 @@ def check_card(card, fixer):
             return f"a cleaner with a ceiling above report prints no line number: {wrong[0]!r}"
 
 
+def planted(name):
+    """(case, what it expects, what came) for each fix case, judged as on a target at `propose`."""
+    for case, content in cleaner.load_card(name).get("fixes", {}).items():
+        able, finding = rights({"allow": content["allow"]}), content["finding"]
+        with tempfile.TemporaryDirectory() as folder:
+            shown = {path: text.encode() for path, text in content["files"].items() if not able.hidden(path)}
+            _write(folder, shown)
+            paths = [path for path in sorted(content["files"]) if not cleaner.has_reserved([path])]  # its commit
+            run = Run(name, able, "", folder, paths, {path: "100644" for path in paths if path in shown}, [])
+            try:
+                run = _first(run)
+                end = propose(run, [finding], lambda: None, lambda forbidden: None) if finding in run.found else None
+            except cleaner.Refused as error:
+                came = str(error)
+            else:
+                came = ("the detector does not print the finding" if end is None else ABSTAINS if end.state == "abstained"
+                        else {path: file.data.decode() for path, file in end.change.files.items()} if end.change
+                        else f"{end.state}: {end.reason}")
+        yield f"fixes.{case}", content.get("expected_files", ABSTAINS), came
+
+
+@contextlib.contextmanager
+def opened(name, rules, repo, commit, collected=None, target=None):
+    """The gates, the planted runs and the first look at this commit, in that order. Gives the Run.
+
+    rules are the whole parsed rules, already valid. collected and target are what cleaner.hand_over takes.
+    """
+    card, rule = cleaner.load_card(name), rules["cleaners"][name]
+    if LEVELS.index(card.get("ceiling", "report")) < LEVELS.index(rule["level"]):
+        raise Blocked(f"the card's ceiling does not reach {rule['level']}")
+    if not card.get("fixes"):
+        raise Blocked("the cleaner has no fixer")
+    if unlisted := cleaner.validate.unlisted(rule, card["inputs"]):
+        raise Blocked(f"{cleaner.RULES} does not list {', '.join(unlisted)} in cleaners.{name}.inputs")
+    able = rights(rules.get("paths", {}), rules["privacy"].get("never_read", []))
+    for cases in (cleaner.run_cases, planted):
+        if wrong := [case for case, expected, came in cases(name) if came != expected]:
+            raise cleaner.Refused(f"it fails its own cases ({', '.join(wrong)}); see: python3 cleaner.py test {name}")
+    with tempfile.TemporaryDirectory() as folder:
+        paths = cleaner.copy_commit(repo, commit, able.hidden, folder)
+        if cleaner.has_reserved(cleaner.committed_names(repo, commit)):
+            raise cleaner.Refused(f"the target tracks something named {cleaner.INPUT_FOLDER}, a name reserved for the "
+                                  "collected inputs")
+        modes = {path: info.split()[0] for info, path in
+                 (item.split("\t", 1) for item in cleaner.git(repo, "ls-tree", "-rz", commit).split("\0") if item)}
+        if card["inputs"]:  # once, in the clean copy, so that every look has the same bytes
+            cleaner.hand_over(folder, repo, card["inputs"], collected, target)
+        yield _first(Run(name, able, commit, folder, paths, {path: mode for path, mode in modes.items() if mode in (
+            "100644", "100755") and not able.hidden(path)}, []))
+
+
 def _write(folder, files):
     for path, data in files.items():
         file = Path(folder, path)
@@ -183,6 +241,14 @@ def look(run, files={}):
     """What the detector prints for the commit with these new bytes, sorted."""
     with _copy(run, files) as folder:
         return sorted(cleaner.detect(run.name, folder, run.paths))
+
+
+def _first(run):
+    """run with what its first look found, which may hold no line number."""
+    found = look(run)
+    if any(map(NUMBERED.match, found)):
+        raise cleaner.Refused("the detector prints a line number, so the owner's no to a finding could be lost")
+    return run._replace(found=found)
 
 
 def _start(name, folder, asked):
