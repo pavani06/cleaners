@@ -1329,6 +1329,7 @@ def clock_add(home, units, target, name, schedule, pin, clock):
         """(revision, pair) for each of the clock's pairs in this home. Refused when a state there cannot be read."""
         return [(other, pair) for other in ([] if _gone(states) else sorted(os.listdir(states)))
                 for pair in _clock_pairs(states / other)]
+    enrolled()  # so that a refusal comes before anything is made; the reading that counts is the one under the lock
     os.makedirs(place, exist_ok=True)
     with _alone(place / "lock") as lock:
         os.makedirs(states, exist_ok=True)
