@@ -3179,11 +3179,14 @@ class Fixes(Base):
         both = self.MEND + self.LEAVE
         numbered = CARD.replace('["README.md"]', '["src/a.py:12: x"]')
         for name, more in {
+                "c3 no fixer": dict(more="", ceiling="shadow", fixer=None),
                 "c3 shadow": dict(ceiling="shadow"), "c3 no level": dict(ceiling="high"),
                 "c6 no fixing case": dict(more=self.LEAVE), "c6 no abstaining case": dict(more=self.MEND),
                 "c6 no case": dict(more=""), "c6 no fix.py": dict(fixer=None),
+                "c6 no case, no ceiling": dict(more="", ceiling=None), "c6 no fix.py, no ceiling": dict(ceiling=None, fixer=None),
                 "c7 both": dict(more=both + 'expected_files = {"README.md" = "y"}\n'),
                 "c7 neither": dict(more=both.replace("abstains = true\n", "")),
+                "c7 another key": dict(more=both.replace("abstains = true", "abstain = true")),
                 "c7 no finding": dict(more=both.replace('finding = "README.md"\n', "", 1)),
                 "c7 false": dict(more=both.replace("abstains = true", "abstains = false")),
                 "a typo": dict(more=both + "abstain = true\n"), "no allow": dict(more=both.replace('["*.md"]', "[]", 1)),

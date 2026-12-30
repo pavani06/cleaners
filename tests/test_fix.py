@@ -180,7 +180,8 @@ class Answers(Lab):
     def test_f4_neither_of_the_two_objects(self):
         for text in ("", "x", "{} {}", "[]", "{}", '{"files": {"src/a.py": "x"}, "abstain": "x"}', '{"other": 1}',
                      '{"files": {"src/a.py": "x"}, "other": 1}', '{"files": {}}', '{"files": []}', '{"files": {"src/a.py": 1}}',
-                     '{"files": {"src/a.py": null}}', '{"abstain": 1}', '{"files": {"src/a.py": "x", "src/a.py": "y"}}',
+                     '{"files": {"src/a.py": null}}', '{"files": {"docs/a.md": 1}}', '{"files": ["x"]}', '["x"]',
+                     '{"abstain": 1}', '{"files": {"src/a.py": "x", "src/a.py": "y"}}',
                      '{"abstain": "x", "abstain": "y"}', "[" * 100000,
                      '{"files": {"src/a.py": "\\ud800"}}', '{"files": {"src/\\udcff.py": "x"}}', '{"abstain": "\\ud800"}',
                      '\ufeff{"abstain": "x"}'):
@@ -205,6 +206,7 @@ class Answers(Lab):
     def test_f10_the_fixer_does_not_end_well(self):
         self.assertIn("ended with 3: words", self.ends("failed", "print('{}'); sys.stderr.write('words'); sys.exit(3)",
                                                        "start", False).reason)
+        self.ends("failed", "sys.stderr.buffer.write(b'\\xff'); sys.exit(3)", "start", False)
         for code in ("import time; time.sleep(60)", "sys.stdout.close(); os.close(1); import time; time.sleep(60)",
                      "subprocess = __import__('subprocess'); subprocess.Popen(['sleep', '5'])"):
             with self.subTest(code):
@@ -218,6 +220,8 @@ class Answers(Lab):
                     got, end = self.run_()
                 self.assertEqual((got, self.told), ("failed", ["start", False]))
                 self.assertIn("more than 1 seconds", end.reason)
+        with self.subTest("the time is over before a read"):
+            self.ends("failed", GOOD, "start", False, during=mock.patch.object(cleaner, "TIMEOUT", 0))
         self.assertEqual(len(json.dumps({"files": {"src/a.py": ""}})), 27)
         self.ends("change", "print(json.dumps({'files': {path: 'x' * (1_000_000 - 27)}}), end='')")
         self.assertIn("1000000 bytes", self.ends("failed", "print(json.dumps({'files': {path: 'x' * (1_000_001 - 27)}}), end='')",
@@ -276,7 +280,7 @@ class Answers(Lab):
             raise OSError("disk")
         self.ends("failed", GOOD, starting=broken)
         self.assertEqual((self.told, self.ran("fix")), ([], []))
-        self.ends("blocked", "give({'docs/a.md': 'x'})", judged=broken)
+        self.assertEqual(self.ends("blocked", "give({'docs/a.md': 'x'})", judged=broken).reason, fix.FORBIDDEN)
         self.ends("failed", GOOD, judged=broken)
         for owner, name in ((fix, "_answer"), (fix, "plain")):
             with self.subTest(name):
@@ -471,8 +475,9 @@ class Permission(Lab):
         files = {"src/a.py": "bad\n", "src/link": None, "src/logo.png": b"\x89PNG\xff", "src/\u00e9.py": "x"}
         for path in ("src/new.py", "src/link", "src/logo.png", "src/A.py", "src/e\u0301.py"):
             with self.subTest(path):
-                self.assertEqual(self.names(path, files=files)[0], "failed")
-                self.assertEqual(self.told, ["start", False])
+                for named in ([path], ["src/a.py", path]):  # the second alone would mend the finding
+                    self.assertEqual(self.names(*named, files=files)[0], "failed")
+                    self.assertEqual(self.told, ["start", False])
 
     def test_p7_to_p10_p20_a_path_alone(self):
         able = fix.rights({"allow": ["**"], "protected": ["SRC/a.py"]}, ["x.md"])
