@@ -3,6 +3,7 @@
 Automatic repository maintenance by agents: each cleaner does one kind of upkeep in its user's repos and earns autonomy per competence and per repo. Today `cleaner.py` makes, tests and runs script-only cleaners, at two levels. `shadow` keeps findings local. With an issue allowance, `report` can open one GitHub issue per cleaner and run on the target’s default branch. Neither edits the target checkout. The detector works in a temporary copy, deleted at the end, and the notes and the ledger line go to the git-ignored `runs/` here. `cleaners/docs-refs/` is the first one. The repo also holds the formats ([schema/README.md](schema/README.md)) with their validator.
 
 - Default branch: `main` · Stack: Python 3.11+ standard library only · Maintainer: @pavani06 · Docs start at: [README.md](README.md)
+- Resume: [docs/status.md](docs/status.md) says where we are and who owns keeping it true · [docs/operations.md](docs/operations.md) says how the project evolves, mission contracts included
 
 ## Initiative
 Keep the maintainer's repositories healthy with little work from them.
@@ -47,7 +48,7 @@ The cleaners in `cleaners/<id>/`. Before you create or change one, read [docs/ca
 - A fact only a git-ignored file could answer is asked of the person you work for, not looked up.
 
 ## Domain language and decisions
-- Glossary: `GLOSSARY.md` (language: en) · ADRs: `docs/adr/` (language: en). Neither exists yet; create each with its first entry.
+- Glossary: `GLOSSARY.md` (language: en). Not created yet; create it with its first entry. · ADRs: [docs/adr/README.md](docs/adr/README.md) (language: en); a change that contradicts one says so in its PR.
 - The level names in [schema/README.md](schema/README.md) are the terms for a cleaner's autonomy: use them exactly.
 
 ## Branches and worktrees
