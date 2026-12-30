@@ -48,6 +48,11 @@ class RunTests(unittest.TestCase):
         self.assertIn("AssertionError: told", out)
         self.assertIn("nothing_by_this_name", out)
 
+    def test_a_name_with_the_signs_of_a_pattern_runs_itself(self):
+        odd = GOOD + "def fail(self): self.fail('told')\nfor sign in ('[a]', '*', '?'): setattr(A, 'test_' + sign, fail)\n"
+        code, out = self.run_tests(test_odd=odd)
+        self.assertEqual((code, out.splitlines()[-1]), (1, "5 tests: 1 passed, 1 skipped, 3 failed"))
+
     def test_only_the_beginnings_given(self):
         self.assertEqual(self.run_tests("test_good", test_good=GOOD, test_bad=BAD),
                          (0, "2 tests: 1 passed, 1 skipped, 0 failed\n"))

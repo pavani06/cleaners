@@ -7,6 +7,7 @@ python3 scripts/run_tests.py test_live   the tests whose id begins with test_liv
 Prints the output of each test that did not pass, then a count. Exits 0 only when every test ran and passed or was skipped.
 """
 
+import glob
 import os
 import re
 import subprocess
@@ -32,7 +33,7 @@ def run(test):
     """What one test ended as (passed, skipped or failed), and what it printed."""
     module, _, rest = test.partition(".")  # the "*" makes -k compare the whole end of a name, not a part of it
     done = subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-p", f"{module}.py",
-                           *(["-k", f"*{test}"] if rest else [])], cwd=ROOT, stdin=subprocess.DEVNULL,
+                           *(["-k", f"*{glob.escape(test)}"] if rest else [])], cwd=ROOT, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     ending = re.search(r"^Ran 1 test in .*\n\n(OK.*)\n\Z", done.stdout, re.M)
     if done.returncode or not ending:
