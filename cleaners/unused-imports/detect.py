@@ -63,17 +63,17 @@ for path in paths:
             continue
         if isinstance(node, ast.ImportFrom) and node.module == "__future__" and not node.level:
             continue
-        statement, bound = views(ast.get_source_segment(text, node)), defaultdict(set)  # name -> its spellings here
+        statement, bound, judged = views(ast.get_source_segment(text, node)), defaultdict(set), set()
         for alias in node.names:
-            name = alias.asname or alias.name.split(".")[0]
-            if name == "*" or alias.asname == alias.name:
-                continue
+            name, export = alias.asname or alias.name.split(".")[0], alias.asname == alias.name
             parts = re.split(r"[\s.\\]+", ast.get_source_segment(text, alias))  # as written: `a.b as c`, `a.b` or `b`
-            bound[name] |= {name, parts[-1 if alias.asname else 0]}
-        for name, spellings in bound.items():  # one decision per name: one spelling cannot undo what another finds
-            dotted = {f"{stem}.{spelling}" for stem in (module, parsed) for spelling in spellings}
+            bound[name] |= {name, parts[-1 if alias.asname else 0], parts[0] if export else name}
+            if name != "*" and not export:  # an export, `x as x`, is kept on purpose: it only adds its spellings
+                judged.add(name)
+        for name in judged:  # one decision per name: one spelling cannot undo what another finds
+            dotted = {f"{stem}.{spelling}" for stem in (module, parsed) for spelling in bound[name]}
             taken = (takers[parsed, name] | takers[parsed, "*"]) - {path}
-            if not (stands(spellings, texts[path], statement) or taken
+            if not (stands(bound[name], texts[path], statement) or taken
                     or any(stands(dotted, texts[other]) for other in paths if other != path)):
                 unused.add(name)
     for name in sorted(unused):
