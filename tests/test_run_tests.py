@@ -1,6 +1,7 @@
 import fcntl
 import pathlib
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -30,8 +31,11 @@ class RunTests(unittest.TestCase):
         for name in ("scripts", "tests"):
             (self.root / name).mkdir()
         # A lock of its own: the run that this test is part of has the turn.
-        text, found = re.subn(r"(?m)^LOCK = .*", f"LOCK = {str(self.root / 'lock')!r}", SCRIPT.read_text(encoding="utf-8"))
-        self.assertEqual(found, 1)
+        text = SCRIPT.read_text(encoding="utf-8")
+        for name in ("LOCK", "MEMORY"):
+            text, found = re.subn(rf"(?m)^{name} = .*", f"{name} = {str(self.root / name.lower())!r}", text)
+            self.assertEqual(found, 1)
+        (self.root / "memory").mkdir()
         (self.root / "scripts" / "run_tests.py").write_text(text, encoding="utf-8")
 
     def run_tests(self, *beginnings, **files):
@@ -99,7 +103,7 @@ class RunTests(unittest.TestCase):
 
     def start(self):
         process = subprocess.Popen([sys.executable, "-B", str(self.root / "scripts" / "run_tests.py")],
-                                   stdout=subprocess.PIPE, text=True)
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         self.addCleanup(process.communicate)
         self.addCleanup(process.kill)
         return process
@@ -146,6 +150,38 @@ class L(unittest.TestCase):
         self.assertEqual((code, out.splitlines()[-1]), (0, "2 tests: 1 passed, 1 skipped, 0 failed"))
         self.assertIn("without a turn", out.splitlines()[0])
         self.assertFalse((self.root / "elsewhere").exists())
+
+    def test_the_files_of_the_tests_are_in_memory_and_gone_at_the_end(self):
+        where = "import tempfile, unittest\nclass M(unittest.TestCase):\n    def test_m(self): self.fail(tempfile.mkdtemp())\n"
+        memory = self.root / "memory"
+        self.assertIn(f"AssertionError: {memory}/", self.run_tests(test_where=where)[1])
+        self.assertEqual(list(memory.iterdir()), [])
+        memory.rmdir()  # a computer without it
+        code, out = self.run_tests(test_where=where)
+        self.assertEqual((code, out.splitlines()[-1]), (1, "1 tests: 0 passed, 0 skipped, 1 failed"))
+        self.assertIn(f"AssertionError: {tempfile.gettempdir()}/", out)
+
+    def test_a_run_that_is_told_to_stop_starts_no_more_tests_and_leaves_nothing(self):
+        for told in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(told):
+                here = self.root / f"here{told}"
+                here.mkdir()
+                (self.root / "tests" / "test_many.py").write_text(f"""import pathlib, time, unittest
+class N(unittest.TestCase): pass
+def one(self):
+    pathlib.Path({str(here)!r}, self.id()).touch()
+    time.sleep(0.5)
+for n in range(200): setattr(N, f"test_{{n}}", one)
+""", encoding="utf-8")
+                process, limit = self.start(), time.monotonic() + 30
+                while not list(here.iterdir()):
+                    self.assertLess(time.monotonic(), limit)
+                    time.sleep(0.01)
+                process.send_signal(told)
+                process.communicate(timeout=30)
+                self.assertNotEqual(process.returncode, 0)
+                self.assertLess(len(list(here.iterdir())), 100)
+                self.assertEqual(list((self.root / "memory").iterdir()), [])
 
     def test_only_the_beginnings_given(self):
         self.assertEqual(self.run_tests("test_good", test_good=GOOD, test_bad=BAD),

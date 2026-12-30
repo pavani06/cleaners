@@ -11,12 +11,16 @@ its own, or a module that forks while it is imported. Nor, as with the serial co
 One run of every test goes on at a time for one user of a computer, from whatever folder, and the next one waits for its turn,
 because one alone keeps the whole computer busy. A run of a part does not wait.
 
+The temporary files of the tests go to memory where the computer has a folder for that, because they are many and forced to the
+disk one by one. They are gone at the end, but for those of a run that was killed outright.
+
 Prints the output of each test that did not pass, then a count. Exits 0 only when every test ran and passed or was skipped.
 """
 
 import fcntl
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -28,6 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # A quarter of the cores: test_sweep starts up to 16 processes itself, and some tests give a child a few seconds to answer.
 JOBS = max(1, (os.cpu_count() or 1) // 4)
 LOCK = f"/tmp/cleaners-tests-{os.getuid()}.lock"  # not in TMPDIR, which each session can have for itself
+MEMORY = "/dev/shm"
 ONE = "--one"  # how the script starts itself for one test
 
 
@@ -83,15 +88,26 @@ def turn():
 def main(beginnings):
     if not beginnings:
         turn()
+    signal.signal(signal.SIGTERM, signal.default_int_handler)  # it ends as with Ctrl-C, so that nothing stays in memory
+    with tempfile.TemporaryDirectory(prefix="cleaners-tests-", dir=MEMORY if os.access(MEMORY, os.W_OK) else None) as folder:
+        os.environ["TMPDIR"] = tempfile.tempdir = folder
+        return run_all(beginnings)
+
+
+def run_all(beginnings):
     tests = [(number, name) for number, (name, _) in enumerate(find()) if name.startswith(tuple(beginnings) or "")]
     counts = {"passed": 0, "skipped": 0, "failed": 0}
     with ThreadPoolExecutor(JOBS) as pool:
         running = {pool.submit(run, *test): test[1] for test in tests}
-        for done in as_completed(running):
-            ending, out = done.result()
-            counts[ending] += 1
-            if ending == "failed":
-                print(f"FAILED {running[done]}\n{out}", flush=True)
+        try:
+            for done in as_completed(running):
+                ending, out = done.result()
+                counts[ending] += 1
+                if ending == "failed":
+                    print(f"FAILED {running[done]}\n{out}", flush=True)
+        except KeyboardInterrupt:
+            pool.shutdown(cancel_futures=True)
+            raise
     print(f"{len(tests)} tests:", ", ".join(f"{count} {ending}" for ending, count in counts.items()))
     return 0 if tests and not counts["failed"] else 1
 
