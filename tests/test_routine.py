@@ -3002,6 +3002,17 @@ class Suspension(Base):
         self.assertEqual(self.go(day), ("noop", level, ["detector"]))
         self.assertFalse(self.file().exists())
 
+    def release(self, day):
+        routine.resolve(self.state, self.id(), slot(day), "failed", "the owner looked")
+
+    def undecided(self, events, *answers, **more):
+        """A kill that leaves the mark: held, then suspended whatever a person does, until lower rules."""
+        self.assertEqual(self.go(25, *answers, **more), ("held", "", events))
+        self.assertEqual(self.cause(), "undecided")
+        self.release(25)
+        self.stays(28, UNDECIDED)
+        self.lifted(29)
+
     def test_s01_the_record_has_five_facts_and_no_path(self):
         self.forbidden()
         self.assertEqual(json.loads(self.file().read_text()), {
@@ -3119,6 +3130,109 @@ class Suspension(Base):
     def test_s14_no_record_by_two_looks_runs(self):
         self.goes_on(25)
 
+    def test_s15_an_error_in_the_save_of_the_mark_leaves_none_and_starts_no_fixer(self):
+        cuts = itertools.product(("mkdir", "replace"), ("before", "after"))
+        for day, cut in zip((25, 28, 29, 30), cuts):
+            with self.subTest(cut=cut):
+                self.assertEqual(self.go(day, cut=(*cut, OSError)), ("failed", "OSError", ["detector"]))
+                self.assertIsNone(self.cause())
+        self.goes_on(31)
+
+    def test_s15_a_flush_that_says_file_exists_is_an_error_too(self):
+        self.assertEqual(self.go(25, cut=("fsync", "before", FileExistsError)), ("failed", "FileExistsError", ["detector"]))
+        self.assertIsNone(self.cause())
+
+    def test_s16_a_kill_before_the_rename_of_the_mark_leaves_none(self):
+        self.assertEqual(self.go(25, cut=("replace", "before", KILL)), ("held", "", ["detector"]))
+        self.assertEqual([file.name for file in self.file().parent.iterdir()], ["docs-refs,team,one.json.new"])
+        self.release(25)
+        self.goes_on(28)
+
+    def test_s17_a_kill_after_the_rename_of_the_mark_suspends(self):
+        self.undecided(["detector"], cut=("replace", "after", KILL))
+
+    def test_s17_a_kill_before_the_fixer_starts_suspends(self):
+        self.undecided(["detector", "marked"], die_at="marked")
+
+    def test_s17_a_kill_while_the_fixer_runs_suspends(self):
+        self.undecided(["detector", "marked", "fixer"], "killed")
+
+    def test_s17_a_kill_after_an_allowed_answer_suspends(self):
+        self.undecided(["detector", "marked", "fixer", "allowed"], cut=("unlink", "before", KILL))
+
+    def test_s18_a_kill_before_the_rename_of_the_record_suspends(self):
+        self.undecided(["detector", "marked", "fixer"], "forbidden", cut=("replace", "before", KILL, 2))
+
+    def test_s19_a_kill_after_the_rename_of_the_record_suspends(self):
+        self.assertEqual(self.go(25, "forbidden", cut=("replace", "after", KILL, 2)),
+                         ("held", "", ["detector", "marked", "fixer"]))
+        self.assertEqual(self.cause(), "forbidden")
+        self.release(25)
+        self.stays(28)
+
+    def fails_to_record(self, side, cause):
+        self.assertEqual(self.go(25, "forbidden", cut=("replace", side, OSError, 2)),
+                         ("blocked", FORBIDDEN, ["detector", "marked", "fixer", "suspended"]))
+        self.assertEqual(self.cause(), cause)
+        self.stays(28, suspension.REASONS[cause])
+
+    def test_s20_an_error_before_the_rename_of_the_record_leaves_the_mark(self):
+        self.fails_to_record("before", "undecided")
+
+    def test_s21_an_error_after_the_rename_of_the_record_leaves_the_record(self):
+        self.fails_to_record("after", "forbidden")
+
+    def test_s22_an_error_in_clearing_the_mark_is_tried_again(self):
+        for day, side, how in ((25, "before", OSError), (28, "after", OSError), (29, "before", FileNotFoundError)):
+            with self.subTest(side=side, how=how):
+                self.assertEqual(self.go(day, cut=("unlink", side, how))[2],
+                                 ["detector", "marked", "fixer", "allowed", "goes on"])
+                self.assertIsNone(self.cause())
+
+    def test_s23_a_fixer_that_fails_leaves_no_mark(self):
+        self.assertEqual(self.go(25, "failed"),
+                         ("failed", "the fixer failed", ["detector", "marked", "fixer", "failed"]))
+        self.assertIsNone(self.cause())
+
+    def test_s24_a_kill_during_the_second_fixer_suspends(self):
+        self.undecided(["detector", "marked", "fixer", "abstained", "marked", "fixer"], "abstained", "killed")
+
+    def test_s25_an_error_before_closing_the_record_starts_no_detector(self):
+        self.forbidden()
+        self.at_level("report")
+        self.assertEqual(self.go(28, cut=("unlink", "before", OSError)), ("failed", "OSError", []))
+        self.assertEqual(self.cause(), "forbidden")
+        self.lifted(29)
+
+    def test_s26_a_kill_before_closing_the_record_leaves_it(self):
+        self.forbidden()
+        self.at_level("report")
+        self.assertEqual(self.go(28, cut=("unlink", "before", KILL)), ("held", "", []))
+        self.assertEqual(self.cause(), "forbidden")
+        self.release(28)
+        self.lifted(29)
+
+    def test_s27_an_error_after_closing_the_record_starts_no_detector(self):
+        self.forbidden()
+        self.at_level("report")
+        self.assertEqual(self.go(28, cut=("unlink", "after", OSError)), ("failed", "OSError", []))
+        self.assertIsNone(self.cause())
+        self.lifted(29)
+
+    def test_s28_a_kill_after_closing_the_record_leaves_it_closed(self):
+        self.forbidden()
+        self.at_level("report")
+        self.assertEqual(self.go(28, cut=("unlink", "after", KILL)), ("held", "", []))
+        self.assertIsNone(self.cause())
+        self.release(28)
+        self.lifted(29)
+
+    def test_s29_an_engine_that_fails_while_it_judges_leaves_the_mark(self):
+        self.assertEqual(self.go(25, "unjudged"), ("failed", "RuntimeError", ["detector", "marked", "fixer"]))
+        self.assertEqual(self.cause(), "undecided")
+        self.stays(28, UNDECIDED)
+        self.lifted(29)
+
     def test_s30_only_a_strictly_lower_level_lifts(self):
         levels = "shadow", "report", "propose", "merge-delayed", "merge-silent"
         for (old, level), (new, now) in itertools.product(enumerate(levels), repeat=2):
@@ -3144,6 +3258,14 @@ class Suspension(Base):
         self.rules(enabled="false")
         self.assertEqual(self.go(29), ("blocked", "disabled in the rules", []))
         self.assertEqual(self.cause(), "forbidden")
+
+    def test_s34_half_a_save_suspends_nothing_and_the_next_mark_writes_over_it(self):
+        self.file().parent.mkdir()
+        half = self.file().with_name(f"{self.file().name}.new")
+        half.write_text(json.dumps({"cause": "forbidden"} | FACTS))
+        self.assertIsNone(self.cause())
+        self.goes_on(25)
+        self.assertFalse(half.exists())
 
 
 if __name__ == "__main__":
