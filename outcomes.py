@@ -16,7 +16,8 @@ WINDOW = 10  # the last judged findings that count for the goal
 MAX_FALSE = 2  # of those, how many may be false
 COSTS = ("setup", "triage", "recovery", "upkeep")
 SUPPORTING = ("noop", "local_only", "created", "reused")
-DISPOSITIONS = SUPPORTING + ("blocked", "failed", "uncertain")
+# The last three are the words of counts_as for an end that it keeps out of support.
+DISPOSITIONS = SUPPORTING + ("blocked", "failed", "uncertain", "confirmed", "unnamed", "resolved")
 
 
 def _name(v):
@@ -100,6 +101,28 @@ def _case(record):
     return record["cleaner"], record["repo"], record["case"]
 
 
+def by_person(slot):
+    """Whether a person settled this slot: it has a resolution, and no read says how it knew the report."""
+    return slot["resolution"] is not None and slot["known_by"] not in ("reply", "text")
+
+
+def counts_as(slot, level):
+    """The disposition of an attempt at this level. slot is as status has it, with known_by of its row in starts.
+
+    Three words keep an end out of support: `confirmed`, by a read after an interrupted attempt; `unnamed`, a created issue
+    that no stored reply names; `resolved`, by a person, as an end that would support.
+    """
+    known = slot["resolution"] or slot["state"]
+    # A shadow attempt sends nothing, so no report can be its own, whatever a person resolved.
+    if slot["hold"] or level == "shadow" and known in ("created", "reused"):
+        return "uncertain"
+    if by_person(slot):
+        return "resolved" if known in SUPPORTING else known
+    if slot["state"] == "interrupted":
+        return "confirmed"
+    return "unnamed" if known == "created" and slot["known_by"] != "reply" else known
+
+
 def summarize(cleaner, repo, observations, judgments, minutes, attempts):
     """The summary of one cleaner in one repository. Records of other pairs are checked and left out.
 
@@ -111,7 +134,8 @@ def summarize(cleaner, repo, observations, judgments, minutes, attempts):
                     or a comma, exact to the microsecond. Any other form is refused
       minutes       id, kind (avoided, setup, triage, recovery or upkeep), minutes (None when unknown). A rerun repeats
                     the id. Setup counts once per pair. A kind with no record is unknown: a cost of zero is recorded as 0
-      attempts      id (one per slot), level, version, disposition, evidence (as in the ledger)
+      attempts      id (one per slot), level, version, disposition (as counts_as gives it), evidence (as in the ledger).
+                    Only one of SUPPORTING can support a higher level
     The caller picks the period by choosing the records.
     """
     if not (PAIR["cleaner"](cleaner) and PAIR["repo"](repo)):

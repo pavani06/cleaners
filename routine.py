@@ -50,7 +50,8 @@ One attempt end to end, over the calls above:
   destination has exactly one open issue with this report's text; who opened it stays unknown. So look there before you trust
   it.
 - value(state, id, clock, repo, records) sums up what the cleaner was worth, from status, the attempts and the person's
-  records. A held slot counts as uncertain, and so does an attempt at shadow that somebody resolved as created or reused.
+  records. How an attempt counts, and which ends never support a higher level, is in outcomes.counts_as. For a pair of the
+  clock, worth does so over all its installs, with what the owner recorded through judge and minutes.
 - Two private files per id stay in the state folder: <id>.attempts, a row for each attempt that got far enough to be
   counted, and <id>.report, the last report about to be sent and what the reply to it said. Only a running tick writes them.
 - Four accepted limits, where that created can be wrong:
@@ -777,7 +778,10 @@ USAGE = """usage, with the time of this machine in UTC:
     python3 routine.py clock add <home> <units> <owner/repo> <cleaner> <schedule> <rules hash>
     python3 routine.py clock run|settle <home> <id>
     python3 routine.py clock remove <home> <units> <id>
-    python3 routine.py proof [--daily] <home> <first-day> <revision> <id>..."""
+    python3 routine.py proof [--daily] <home> <first-day> <revision> <id>...
+    python3 routine.py judge <home> <owner/repo> <cleaner> [true|false <code>]
+    python3 routine.py minutes <home> <owner/repo> <cleaner> <kind>=<minutes so far>...
+    python3 routine.py value <home> <owner/repo> <cleaner>"""
 
 
 def _utc():
@@ -1479,27 +1483,187 @@ def value(state, id, clock, repo, records):
     if not isinstance(records, dict) or records.keys() != {"observations", "judgments", "minutes"}:
         raise Refused("the records need exactly observations, judgments and minutes")
     with _state(state) as folder:
-        pair = _shown(folder, id, clock)  # before the attempts, so one that starts later is left out
-        rows = _attempts(folder, id)
-        with contextlib.closing(_load(folder)) as db:
-            at_tip = {row["slot"] for row in db.execute("SELECT slot FROM starts WHERE pair = ? AND at_tip", (id,))}
-    slots = {row["slot"]: row for row in pair["slots"] if row["state"] != "due"}
+        cleaner, tried, simulated, without, _ = _tried(folder, id, clock)
+    return {"cleaner": cleaner, "repo": repo, "summary": outcomes.summarize(cleaner, repo, **records, attempts=tried),
+            "simulated": repo in simulated, "other_repositories": sum(row["repo"] != repo for row in tried),
+            "without_attempt": dict(without)}
 
-    def disposition(slot, level):
-        known = slots[slot]["resolution"] or slots[slot]["state"]
-        # A shadow attempt sends nothing, so no report can be its own, whatever a person resolved.
-        return "uncertain" if slots[slot]["hold"] or level == "shadow" and known in ("created", "reused") else known
 
-    tried = [{"cleaner": pair["cleaner"], "id": f"{id} {slot}", "disposition": disposition(slot, row["level"]),
-              **{field: row[field] for field in ("repo", "level", "version")},
-              # Nothing found in a copy that nobody compared with the default branch's tip supports nothing.
-              "evidence": row["evidence"] and (slot in at_tip or disposition(slot, row["level"]) != "noop")}
-             for slot, row in rows.items() if slot in slots]
+def _tried(folder, id, clock):
+    """(the cleaner of this id, its attempts as outcomes takes them, the repositories of the simulated ones, its slots without
+    an attempt by state, how many of its slots a person settled)."""
+    import outcomes
+    pair = _shown(folder, id, clock)  # before the attempts, so one that starts later is left out
+    rows = _attempts(folder, id)
+    with contextlib.closing(_load(folder)) as db:
+        starts = {row["slot"]: dict(row) for row in
+                  db.execute("SELECT slot, at_tip, known_by FROM starts WHERE pair = ?", (id,))}
+    slots = {row["slot"]: {"at_tip": None, "known_by": None} | starts.get(row["slot"], {}) | row
+             for row in pair["slots"] if row["state"] != "due"}
+    rows = {slot: row for slot, row in rows.items() if slot in slots}
+    tried = []
+    for slot, row in rows.items():
+        disposition = outcomes.counts_as(slots[slot], row["level"])
+        tried.append({"cleaner": pair["cleaner"], "id": f"{id} {slot}", "disposition": disposition,
+                      **{field: row[field] for field in ("repo", "level", "version")},
+                      # Nothing found in a copy that nobody compared with the default branch's tip supports nothing.
+                      "evidence": row["evidence"] and (bool(slots[slot]["at_tip"]) or disposition != "noop")})
     without = Counter(row["state"] for slot, row in slots.items() if slot not in rows)
-    return {"cleaner": pair["cleaner"], "repo": repo,
-            "summary": outcomes.summarize(pair["cleaner"], repo, **records, attempts=tried),
-            "simulated": any(rows[slot]["simulated"] for slot in slots if slot in rows and rows[slot]["repo"] == repo),
-            "other_repositories": sum(row["repo"] != repo for row in tried), "without_attempt": dict(without)}
+    return (pair["cleaner"], tried, {row["repo"] for row in rows.values() if row["simulated"]}, without,
+            sum(map(outcomes.by_person, slots.values())))
+
+
+# What the owner says of one pair of the clock, which findings are right and its minutes, and the pair's summary. What the owner
+# said is in <home>/value/, one file for each pair, which only these commands read and write.
+
+NO_PAIR = "the clock of this home never had this pair"
+SHARED = "another pair of this home gives its notes the same name, so nobody can tell their findings apart"
+NO_ENTRIES = "what you recorded for this pair cannot be read"
+NO_FINDING = "this pair has no finding with this code"
+KINDS = ("saved", "setup", "triage", "recovery", "upkeep")  # as the owner types them; outcomes calls saved `avoided`
+SPENT = f"give each kind once, as <kind>=<minutes so far>, a whole number; the kinds are {', '.join(KINDS)}"
+
+
+def _pair(home, target, name):
+    """(its installs as [(revision, id)], what the names of its notes end with, the name of its entries) of this pair."""
+    def ending(target, name):
+        return f"-{target}-{name}.txt".replace("/", "-")
+    states, pair = Path(home, "state"), (target.lower(), name)
+    rows = [(revision, row["id"], (row["target"].lower(), row["cleaner"]))
+            for revision in ([] if _gone(states) else sorted(os.listdir(states))) for row in _clock_pairs(states / revision)]
+    installs = [(revision, id) for revision, id, other in rows if other == pair]
+    if not installs:
+        raise Refused(NO_PAIR)
+    if any(other != pair and ending(*other) == ending(*pair) for _, _, other in rows):
+        raise Refused(SHARED)
+    return installs, ending(*pair), f"{name},{pair[0].replace('/', ',')}.json"
+
+
+def _found(home, installs, end):
+    """{code: line} of every finding in the notes of these installs, in the order they were first seen, each line the last one.
+
+    The code is of the line with a line end, which no line has, in place of its line number. Only a line with one `: `, the one
+    after that number, is changed so: in any other the number may be part of a name. What follows a note's last line end is
+    still being written.
+    """
+    found, notes = {}, []
+    for revision in {revision for revision, _ in installs}:
+        runs = Path(home, "engine", revision, "runs")
+        notes += [runs / name for name in os.listdir(runs) if name[name.find("-"):].lower() == end]
+    for note in sorted(notes, key=lambda note: note.name):  # which begins with its time
+        for line in note.read_bytes().split(b"\n")[:-1]:
+            same = re.sub(rb":[0-9]+: ", b"\n", line) if line.count(b": ") == 1 else line
+            found[hashlib.sha256(same).hexdigest()[:12]] = line
+    return found
+
+
+def _whole(entries):
+    """Whether these are entries as the commands write them: every key, code, judgment, kind and number."""
+    import outcomes
+    return (isinstance(entries, dict) and entries.keys() == {"judgments", "minutes"}
+            and all(isinstance(part, dict) for part in entries.values())
+            and all(re.fullmatch("[0-9a-f]{12}", code) and isinstance(judgment, list) and len(judgment) == 2
+                    and isinstance(outcomes._instant(judgment[0]), datetime) and isinstance(judgment[1], bool)
+                    for code, judgment in entries["judgments"].items())
+            and all(kind in KINDS and type(number) is int and 0 <= number < 10 ** 9
+                    for kind, number in entries["minutes"].items()))
+
+
+def _entries(folder, file):
+    """What the owner recorded: {"judgments": {code: [time, whether it is false]}, "minutes": {kind: number}}, the last judgment
+    given at the end. Nothing when a listing does not have the file, so no missing-file error passes for that."""
+    if file not in os.listdir(folder):
+        return {"judgments": {}, "minutes": {}}
+    entries = _saved(folder, file, _once_each)
+    if not _whole(entries):
+        raise Refused(NO_ENTRIES)
+    return entries
+
+
+def _recorded(home, file):
+    """_entries without a change, from a home that may have none."""
+    if _gone(Path(home, "value")):
+        return {"judgments": {}, "minutes": {}}
+    with _opened(Path(home, "value"), os.O_RDONLY | os.O_DIRECTORY) as folder:
+        return _entries(folder, file)
+
+
+@contextlib.contextmanager
+def _recording(home, file):
+    """The entries, saved when the block ends and as they were when it raises."""
+    os.makedirs(Path(home, "value"), 0o700, exist_ok=True)
+    with _opened(Path(home, "value"), os.O_RDONLY | os.O_DIRECTORY) as folder, _locked(folder, fcntl.LOCK_EX):
+        entries = _entries(folder, file)
+        yield entries
+        _save(folder, file, entries)
+
+
+def judge(home, target, name, clock, verdict=None, code=None):
+    """List the pair's findings or, with a verdict, true or false, record it for the one with this code. Returns the lines to
+    print. The list has text of the target, so it is for the owner's screen alone."""
+    def said(judgment):
+        return "false" if judgment[1] else "true"
+    installs, end, file = _pair(home, target, name)
+    found = _found(home, installs, end)
+    if verdict:
+        if code not in found and code not in _recorded(home, file)["judgments"]:  # before the folder is made
+            raise Refused(NO_FINDING)
+        with _recording(home, file) as entries:
+            before = entries["judgments"].pop(code, None)  # one that is given again goes to the end
+            entries["judgments"][code] = [_now(clock).isoformat(), verdict == "false"]
+        return [f"{code} {verdict}" + (f", was {said(before)}" if before else "")]
+    judged = _recorded(home, file)["judgments"]
+    left = [code for code in found if code not in judged]
+    lines = [f"{code} {said(judged[code]) if code in judged else '-'} "
+             + "".join(c if c.isprintable() else ascii(c)[1:-1] for c in found[code].decode("utf-8", "surrogateescape"))
+             for code in [*(code for code in judged if code in found), *left]]
+    return [*lines, f"{len(left)} still to judge"]
+
+
+def minutes(home, target, name, spent):
+    """Record the pair's minutes so far, each of spent as <kind>=<number>. Returns the lines to print."""
+    given = dict(word.split("=") for word in spent if re.fullmatch(rf"({'|'.join(KINDS)})=[0-9]{{1,9}}", word))
+    if len(given) != len(spent):
+        raise Refused(SPENT)
+    _, _, file = _pair(home, target, name)
+    with _recording(home, file) as entries:
+        before = dict(entries["minutes"])
+        entries["minutes"] |= {kind: int(number) for kind, number in given.items()}
+    return [f"{kind} {entries['minutes'][kind]}, was {before.get(kind, 'unknown')}" for kind in given]
+
+
+def worth(home, target, name, clock):
+    """The lines of the pair's summary over all its installs: counts, minutes, fixed words and this project's hashes only."""
+    import outcomes
+    installs, end, file = _pair(home, target, name)
+    # One name for the repository, however each install spelled it.
+    pair, tried, without, settled = {"cleaner": name, "repo": f"github.com/{target.lower()}"}, [], Counter(), 0
+    for revision, id in installs:
+        with _state(Path(home, "state", revision)) as folder:
+            _, attempts, _, others, persons = _tried(folder, id, clock)
+        tried += [attempt | pair for attempt in attempts]
+        without, settled = without + others, settled + persons
+    entries = _recorded(home, file)
+    judged = entries["judgments"]
+    summary = outcomes.summarize(
+        **pair, observations=[pair | {"case": code} for code in judged | _found(home, installs, end)],
+        judgments=[pair | {"case": code, "ts": ts, "false": false} for code, (ts, false) in judged.items()],
+        minutes=[pair | {"id": kind, "kind": "avoided" if kind == "saved" else kind, "minutes": number}
+                 for kind, number in entries["minutes"].items()], attempts=tried)
+    findings, spent = summary["findings"], summary["minutes"]
+    last, balance = findings["last"], spent["saved"]
+
+    def counted(counts):
+        return ", ".join(f"{word} {counts[word]}" for word in sorted(counts)) or "none"
+    lines = [f"findings: {findings['judged']} judged, {findings['false']} false, {findings['pending']} still to judge",
+             f"goal 2: {findings['goal']}, {last['false']} false in the last {last['judged']} judged,"
+             f" of the {outcomes.WINDOW} it needs",
+             "minutes: " + ", ".join(f"{kind} {entries['minutes'].get(kind, 'unknown')}" for kind in KINDS),
+             "goal 1: balance " + ("unknown" if balance is None else f"{balance}, {spent['result']}")]
+    for group in summary["history"]:
+        lines += [f"level {group['level']}, revision {group['version']}: {group['attempts']} attempts",
+                  f"  support: {counted(group['supporting'])}", f"  apart: {counted(group['excluded'])}"]
+    return [*lines, f"slots without an attempt: {counted(without)}", f"settled by a person: {settled}"]
 
 
 UNREAD = "a state of this home could not be read"
@@ -1680,6 +1844,12 @@ def main(argv):
                 print(json.dumps(status(state, _utc), indent=2))
             case ["value", state, id, repo, records]:
                 print(json.dumps(value(state, id, _utc, repo, json.loads(Path(records).read_text(encoding="utf-8"))), indent=2))
+            case ["value", home, target, name]:
+                print(*worth(home, target, name, _utc), sep="\n")
+            case ["judge", home, target, name] | ["judge", home, target, name, "true" | "false", _]:
+                print(*judge(home, target, name, _utc, *argv[5:]), sep="\n")
+            case ["minutes", home, target, name, _, *_]:
+                print(*minutes(home, target, name, argv[5:]), sep="\n")
             case ["pause", state, id]:
                 pause(state, id)
             case ["resume", state, id]:

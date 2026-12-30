@@ -116,18 +116,6 @@ Stopping `tick`, with Ctrl+C or a signal, ends that process. Later scheduled wor
 
 In the rehearsal, where there is a make-believe destination, every answer and stored reason says `simulated`.
 
-`value` sums up what the cleaner was worth in one repository, named as in the ledger:
-
-```sh
-python3 routine.py value ../routine-state <id> github.com/owner/practice-repo records.json
-```
-
-The last file is yours and has exactly these three lists. The fields of each record are in `summarize`, in [outcomes.py](outcomes.py). What you leave out counts as unknown, never as zero:
-
-```json
-{"observations": [], "judgments": [], "minutes": []}
-```
-
 **To pause,** use `pause`. An attempt already running goes on. `resume` replays nothing.
 
 **To go back,** pause, settle what is held and retire the id. Look at the destination before you settle a slot: `resolve` only acknowledges it as `failed` or `blocked` and never counts it as delivered. Take the slot from `status`. A retired id keeps its history and never runs again:
@@ -302,6 +290,66 @@ Do this for each pair. To change the schedule or the approved version, undo the 
 
 The timer's files and the clock's copy are gone, with any change somebody made in that copy. If another folder was in the place of that copy, it stays there, and `clock add` refuses until you move that folder away. There is one exception: a copy that the clock itself made earlier, for this pair or for another, which somebody set aside and put there. `clock add` can take that one again, also when it only looks up the hash, and the changes made to its files are lost. The history, the program and the token stay in `<home>`. When no pair is left, revoke the token on GitHub.
 
+## Judge and measure
+
+You say which findings were right and how many minutes a pair of the clock cost and saved you. Give these commands on the computer of the clock, at any time, also while a run goes on. They write in `<home>/value/` alone, and nothing leaves the computer. A pair that you undo and install again keeps what you recorded. For `<revision>`, give an installed version that has these commands: it reads the older installs too.
+
+To list the findings of a pair, use `judge`. Each line has a code, your verdict, or `-` when you gave none, and the finding. The ones still to judge come last:
+
+```sh
+python3 <home>/engine/<revision>/routine.py judge <home> <owner/repo> docs-refs
+```
+
+The list shows text of your repository, so keep it on your screen and do not have an agent run it.
+
+To judge one finding, give the same command with `true` when the finding is right, or `false` when it is wrong, and then its code. To change your mind, judge it again: the last verdict counts.
+
+```sh
+python3 <home>/engine/<revision>/routine.py judge <home> <owner/repo> docs-refs false <code>
+```
+
+Identical lines in the notes count as one finding, even if they came from different files. When the text changes, it is a new finding. A change of line number alone keeps the code unless the file name or the printed link contains a colon followed by a space, as in `a: b.md`. In that case the line number counts too, so the same link on two lines gives two findings. Judge before you delete a note in `runs/`: a finding whose notes are all gone leaves the list.
+
+To record minutes, use `minutes`, with or without a finding. Each number is the total of the pair so far, not what you spent today, and it takes the place of the earlier one, which the command shows. Give all the kinds or only some:
+
+```sh
+python3 <home>/engine/<revision>/routine.py minutes <home> <owner/repo> docs-refs setup=8 triage=5 recovery=0 upkeep=2 saved=30
+```
+
+- `setup`: installing the pair.
+- `triage`: reading and judging its findings.
+- `recovery`: settling a slot and putting right what went wrong.
+- `upkeep`: everything else, such as approving new rules.
+- `saved`: what the cleaner spared you, by your own estimate.
+
+A kind that you never recorded is `unknown`. Record a cost that you did not have as `0`.
+
+For the summary of the pair, over all its installs, use `value`:
+
+```sh
+python3 <home>/engine/<revision>/routine.py value <home> <owner/repo> docs-refs
+```
+
+It looks like this:
+
+```text
+findings: 4 judged, 1 false, 2 still to judge
+goal 2: insufficient, 1 false in the last 4 judged, of the 10 it needs
+minutes: saved 30, setup 8, triage 5, recovery 0, upkeep 2
+goal 1: balance 15, saving
+level report, revision 408ffd5e3a909f8c528c012474915f4e51aa2460: 10 attempts
+  support: created 1, noop 6, reused 1
+  apart: confirmed 1, unnamed 1
+slots without an attempt: missed 1
+settled by a person: 0
+```
+
+- **Goals 1 and 2** are the ones of [What we expect from it](#what-we-expect-from-it). The balance is `unknown` until all five kinds have a number. Goal 2 is `insufficient` until ten findings are judged, and then `met` or `missed`. A finding that you did not judge is `still to judge` and counts as neither right nor wrong.
+- **`support`** counts the runs that can speak for a higher level one day. This command changes no level.
+- **`apart`** counts the runs that cannot. In `confirmed`, the run was cut short and a later look found the report. In `unnamed`, the issue is there, but no reply of GitHub named it, so somebody else may have opened it. In `resolved`, a person said how the run ended. `uncertain` is not settled yet, still runs, or is a run in `shadow` that a person settled as `created` or `reused`. `unidentifiable` cannot be tied to a version or to the newest commit.
+
+After an error, give the same command again: nothing is counted twice. To forget all that you recorded for a pair, delete its file in `<home>/value/`.
+
 ## Make your own cleaner
 
 Example: a cleaner that finds forgotten `FIXME` notes.
@@ -375,7 +423,7 @@ In a run by hand, a rehearsal or `cleaner.py test`, this prevents accidents, but
 
 Goals, not a description of what works today.
 
-1. **Less work for the owner.** Maintenance problems show up without the owner looking for them, and looking after the cleaners takes less time than they save. How to measure this is still open.
+1. **Less work for the owner.** Maintenance problems show up without the owner looking for them, and looking after the cleaners takes less time than they save. You measure it: for each cleaner in each repository, you record the minutes it saved you, by your own estimate, and the minutes it cost you in setup, triage, recovery and upkeep. The balance is the minutes saved minus those four costs, and `value` prints it, also when it is negative. Until every kind has a number the balance is `unknown`, never zero. See [Judge and measure](#judge-and-measure).
 2. **Findings you can trust.** Of every 10 findings the owner judges, at most 2 are false. The number is a starting point, not a validated threshold.
 3. **No harm.** No cleaner goes beyond what the repository allows. One that tries stops at once and comes back, at a lower level, only with the owner's approval.
 4. **Autonomy with proof.** A cleaner moves up a level only on its own record and with the owner's approval.

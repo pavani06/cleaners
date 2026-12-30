@@ -1172,7 +1172,7 @@ class D03(Base):
                         self.assertIn("refused", got)
                     self.assertEqual(self.slots(id, 2)[slot(1)]["hold"], not confirmed)
                 if confirmed:
-                    self.assertEqual(self.history(id, 2, repo=repo_name), [({"created": 1}, {})])
+                    self.assertEqual(self.history(id, 2, repo=repo_name), [({}, {"confirmed": 1})])
                     continue
                 self.assertEqual(self.command("resolve", self.state, id, slot(1), "failed", "no report there")[0], 0)
                 self.assertEqual(self.history(id, 2, repo=repo_name), [({}, {"failed": 1})] if rows else [])
@@ -1507,16 +1507,16 @@ class D03(Base):
                             self.assertIn(after or ("created" if good else "uncertain"),
                                           again.get("state", again.get("refused")))
                             self.assertEqual(self.ended(id)[1], not confirmed)
-                        credit = good and after is None
+                        credit = ({}, {"confirmed": 1}) if stopped else ({"created": 1}, {})
                         self.assertEqual(self.history(id, repo=f"github.com/{slug}"),
-                                         [({"created": 1}, {}) if credit else ({}, {"uncertain": 1})])
+                                         [credit if good and after is None else ({}, {"uncertain": 1})])
                         self.assertEqual(self.posts(), 1)
         # Control: the reply was really lost, and one exact issue is there
         self.hub.change(reply=None, issues={}, requests=[])
         self.kill(self.start("tick", self.id, 1, point="stored"))
         self.assertEqual(self.apart("reconcile", self.id, 1, "18:05")["state"], "created")
         self.assertIn("holds nothing", self.apart("reconcile", self.id, 1, "18:05")["refused"])
-        self.assertEqual((self.history(self.id), self.posts()), ([({"created": 1}, {})], 1))
+        self.assertEqual((self.history(self.id), self.posts()), ([({}, {"confirmed": 1})], 1))
 
     def after_the_reply(self, id, fail_at=None):
         """Tick once. Returns how it ended and every call that routine, delivery and cleaner made from the reply to its save.
@@ -1605,7 +1605,7 @@ class D03(Base):
             self.tick(self.id, 2)
         self.assertEqual(self.apart("reconcile", self.id, 2, "18:05")["state"], "created")
         self.assertIn("holds nothing", self.apart("reconcile", self.id, 2, "18:05")["refused"])
-        self.assertEqual((self.history(self.id, 2), self.posts()), ([({"created": 2}, {})], 1))
+        self.assertEqual((self.history(self.id, 2), self.posts()), ([({"created": 1}, {"confirmed": 1})], 1))
 
     def test_d03_a_reply_that_names_nothing_leaves_it_to_the_destination(self):
         for number, reply in enumerate((None, [], "words", {})):
@@ -1675,9 +1675,9 @@ class D03(Base):
     def test_d03_a_shadow_attempt_never_counts_as_a_report(self):
         day = 0
         for level, claimed, credit in (("shadow", "created", ({}, {"uncertain": 1})), ("shadow", "reused", ({}, {"uncertain": 1})),
-                                       ("shadow", "local_only", ({"local_only": 1}, {})),  # controls from here on
+                                       ("shadow", "local_only", ({}, {"resolved": 1})),  # controls from here on
                                        ("shadow", "failed", ({}, {"failed": 1})),
-                                       ("report", "created", ({"created": 1}, {})), ("report", "reused", ({"reused": 1}, {}))):
+                                       ("report", "created", ({}, {"resolved": 1})), ("report", "reused", ({}, {"resolved": 1}))):
             with self.subTest(level, claimed=claimed):
                 day += 1
                 id = self.enroll(self.target(f"level{day}", f"team/level{day}", BROKEN, level=level))
@@ -1742,7 +1742,7 @@ class D03(Base):
         self.assertEqual(self.value(self.id, 2)["without_attempt"], {"interrupted": 1})
         self.kill(second)
         self.reconcile(self.id, 2)
-        self.assertEqual(self.history(self.id, 2), [({"created": 1}, {})])
+        self.assertEqual(self.history(self.id, 2), [({}, {"confirmed": 1})])
 
     def test_d03_value_leaves_out_a_slot_that_started_after_its_look(self):
         def then_run(real):
@@ -1808,15 +1808,15 @@ class D04(Base):
                 {}, {"missed": 1}, 2, 1, 2, 3, 3),
             5: (["noop", "created", "reused", "interrupted created", "blocked"],
                 ["local_only", "local_only", "missed", "noop", "blocked"],
-                ({"noop": 1, "created": 2, "reused": 1}, {}), ({"local_only": 2, "noop": 1}, {}),
+                ({"noop": 1, "created": 1, "reused": 1}, {"confirmed": 1}), ({"local_only": 2, "noop": 1}, {}),
                 {"blocked": 1}, {"missed": 1, "blocked": 1}, 1, 0, 2, 3, 3),
             6: (["noop", "created", "reused", "interrupted created", "blocked", "blocked"],
                 ["local_only", "local_only", "missed", "noop", "blocked", "noop"],
-                ({"noop": 1, "created": 2, "reused": 1}, {}), ({"local_only": 2, "noop": 2}, {}),
+                ({"noop": 1, "created": 1, "reused": 1}, {"confirmed": 1}), ({"local_only": 2, "noop": 2}, {}),
                 {"blocked": 2}, {"missed": 1, "blocked": 1}, 0, 0, 2, 3, 4),
             7: (["noop", "created", "reused", "interrupted created", "blocked", "blocked", "reused"],
                 ["local_only", "local_only", "missed", "noop", "blocked", "noop", "local_only"],
-                ({"noop": 1, "created": 2, "reused": 2}, {}), ({"local_only": 3, "noop": 2}, {}),
+                ({"noop": 1, "created": 1, "reused": 2}, {"confirmed": 1}), ({"local_only": 3, "noop": 2}, {}),
                 {"blocked": 2}, {"missed": 1, "blocked": 1}, 2, 0, 2, 4, 5)}
         written = 0
         for day, (slots_a, slots_b, tried_a, tried_b, without_a, without_b, gets, posts, issues, lines_a, lines_b) \

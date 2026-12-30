@@ -116,18 +116,6 @@ Parar o `tick`, com Ctrl+C ou um sinal, encerra aquele processo. O próximo trab
 
 No ensaio, onde há um destino de mentira, toda resposta e todo motivo guardado dizem `simulated`.
 
-O `value` resume quanto o cleaner valeu em um repositório, com o nome que aparece no registro:
-
-```sh
-python3 routine.py value ../routine-state <id> github.com/owner/practice-repo records.json
-```
-
-O último arquivo é seu e tem exatamente estas três listas. Os campos de cada item estão em `summarize`, no [outcomes.py](outcomes.py). O que você deixar de fora conta como desconhecido, nunca como zero:
-
-```json
-{"observations": [], "judgments": [], "minutes": []}
-```
-
 **Para pausar,** use `pause`. Uma tentativa que já começou continua. O `resume` não refaz nada.
 
 **Para voltar atrás,** pause, resolva o que está preso e encerre o id com `retire`. Olhe o destino antes de resolver um horário: o `resolve` só o reconhece como `failed` ou `blocked` e nunca o conta como entregue. Copie o horário do `status`. Um id encerrado guarda o histórico e nunca mais roda:
@@ -302,6 +290,66 @@ Faça isto para cada dupla. Para trocar o horário ou a versão aprovada, desfa�
 
 Os arquivos do timer e a cópia do relógio somem, com qualquer mudança que alguém tenha feito nessa cópia. Se havia outra pasta no lugar dessa cópia, ela fica onde está, e o `clock add` recusa até você tirar essa pasta dali. Há uma exceção: uma cópia que o próprio relógio fez antes, para essa dupla ou para outra, e que alguém guardou e pôs ali. O `clock add` pode usar essa cópia de novo, mesmo quando só procura o hash, e as mudanças feitas nos arquivos dela se perdem. O histórico, o programa e o token continuam em `<home>`. Quando não sobrar nenhuma dupla, revogue o token no GitHub.
 
+## Julgar e medir
+
+Você diz quais achados estavam certos e quantos minutos uma dupla do relógio custou e poupou. Dê estes comandos no computador do relógio, a qualquer hora, também durante uma rodada. Eles só escrevem em `<home>/value/`, e nada sai do computador. Uma dupla que você desfaz e instala de novo mantém o que você anotou. Em `<revision>`, informe uma versão instalada que tenha estes comandos: ela lê também as instalações mais antigas.
+
+Para listar os achados de uma dupla, use `judge`. Cada linha tem um código, o seu veredito, ou `-` quando você não deu nenhum, e o achado. Os que faltam julgar vêm por último:
+
+```sh
+python3 <home>/engine/<revision>/routine.py judge <home> <owner/repo> docs-refs
+```
+
+A lista mostra texto do seu repositório: deixe-a só na sua tela e não peça a um agente para rodar esse comando.
+
+Para julgar um achado, dê o mesmo comando com `true` quando o achado está certo, ou `false` quando está errado, e depois o código dele. Para mudar de ideia, julgue de novo: vale o último veredito.
+
+```sh
+python3 <home>/engine/<revision>/routine.py judge <home> <owner/repo> docs-refs false <code>
+```
+
+Linhas idênticas nas notas contam como um achado só, mesmo quando vêm de arquivos diferentes. Quando o texto muda, é um achado novo. Mudar só o número da linha mantém o código, salvo quando o nome do arquivo ou o link impresso contém dois-pontos seguidos de espaço, como em `a: b.md`. Nesse caso o número da linha também conta, e o mesmo link em duas linhas dá dois achados. Julgue antes de apagar uma nota em `runs/`: um achado cujas notas sumiram todas sai da lista.
+
+Para anotar minutos, use `minutes`, com ou sem achado. Cada número é o total da dupla até agora, não o que você gastou hoje, e toma o lugar do anterior, que o comando mostra. Informe todos os tipos ou só alguns:
+
+```sh
+python3 <home>/engine/<revision>/routine.py minutes <home> <owner/repo> docs-refs setup=8 triage=5 recovery=0 upkeep=2 saved=30
+```
+
+- `setup`: instalar a dupla.
+- `triage`: ler e julgar os achados dela.
+- `recovery`: resolver um horário preso e consertar o que deu errado.
+- `upkeep`: todo o resto, como aprovar regras novas.
+- `saved`: o que o cleaner poupou, pela sua própria estimativa.
+
+Um tipo que você nunca anotou fica como `unknown`. Anote como `0` um custo que você não teve.
+
+Para o resumo da dupla, somando todas as instalações dela, use `value`:
+
+```sh
+python3 <home>/engine/<revision>/routine.py value <home> <owner/repo> docs-refs
+```
+
+Ele fica assim:
+
+```text
+findings: 4 judged, 1 false, 2 still to judge
+goal 2: insufficient, 1 false in the last 4 judged, of the 10 it needs
+minutes: saved 30, setup 8, triage 5, recovery 0, upkeep 2
+goal 1: balance 15, saving
+level report, revision 408ffd5e3a909f8c528c012474915f4e51aa2460: 10 attempts
+  support: created 1, noop 6, reused 1
+  apart: confirmed 1, unnamed 1
+slots without an attempt: missed 1
+settled by a person: 0
+```
+
+- **Os objetivos 1 e 2** (`goal 1` e `goal 2`) são os de [O que esperamos dele](#o-que-esperamos-dele). O saldo (`balance`) fica como `unknown` até os cinco tipos terem um número. O objetivo 2 fica como `insufficient` até dez achados serem julgados, e depois `met` (cumprido) ou `missed` (não cumprido). Um achado que você não julgou aparece em `still to judge` e não conta como certo nem como errado.
+- **`support`** conta as rodadas que um dia podem pesar a favor de um nível mais alto. Este comando não muda nenhum nível.
+- **`apart`** conta as que não podem. Em `confirmed`, a rodada foi interrompida e uma consulta posterior achou o relatório. Em `unnamed`, a issue está lá, mas nenhuma resposta do GitHub disse qual era, então outra pessoa pode ter aberto. Em `resolved`, uma pessoa disse como a rodada terminou. `uncertain` ainda não foi resolvida, ainda está rodando, ou é uma rodada em `shadow` que uma pessoa resolveu como `created` ou `reused`. `unidentifiable` não pode ser ligada a uma versão ou ao commit mais novo.
+
+Depois de um erro, dê o mesmo comando de novo: nada conta duas vezes. Para esquecer tudo o que você anotou de uma dupla, apague o arquivo dela em `<home>/value/`.
+
 ## Criar o seu cleaner
 
 Exemplo: um cleaner que acha anotações `FIXME` esquecidas.
@@ -375,7 +423,7 @@ O [Caminho até a autonomia](docs/vision.md) apresenta as cinco missões propost
 
 São objetivos, não a descrição do que já funciona.
 
-1. **Menos trabalho para o dono.** Os problemas de manutenção aparecem sem o dono procurar, e cuidar dos cleaners toma menos tempo do que eles poupam. Como medir isso ainda está em aberto.
+1. **Menos trabalho para o dono.** Os problemas de manutenção aparecem sem o dono procurar, e cuidar dos cleaners toma menos tempo do que eles poupam. Quem mede é você: para cada cleaner em cada repositório, você anota os minutos que ele poupou, pela sua própria estimativa, e os que ele custou em instalação, triagem, recuperação e manutenção. O saldo são os minutos poupados menos esses quatro custos, e o `value` o mostra, também quando é negativo. Até todos os tipos terem um número, o saldo é `unknown`, nunca zero. Veja [Julgar e medir](#julgar-e-medir).
 2. **Achados confiáveis.** De cada 10 achados que o dono julga, no máximo 2 são falsos. O número é um ponto de partida, não um limite validado.
 3. **Nenhum dano.** Nenhum cleaner sai do que o repositório permite. Se tentar, para na hora e só volta, em um nível mais baixo, com a aprovação do dono.
 4. **Autonomia com prova.** Um cleaner só sobe de nível com o próprio histórico e com a aprovação do dono.

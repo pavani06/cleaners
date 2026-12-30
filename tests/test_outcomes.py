@@ -404,6 +404,49 @@ class History(unittest.TestCase):
         self.assertEqual([g["attempts"] for g in summary(attempts=attempts, pair=OTHER)["history"]], [2])
 
 
+class Credit(unittest.TestCase):
+    """Table C of the record of item 2.4, on given slots: what an attempt counts as, and whether a person settled its slot."""
+    GIVEN = {  # {row: [(state, hold, resolution, known_by, level, what it counts as, by a person), ...]}
+        "C1 held": [(state, True, None, None, "report", "uncertain", False) for state in ("interrupted", "uncertain", "running")],
+        "C2 interrupted, then confirmed by a read": [
+            ("interrupted", False, "created", known, "report", "confirmed", False) for known in ("reply", "text")],
+        "C3 created at once, named by the reply": [("created", False, None, "reply", "report", "created", False)],
+        "C4 uncertain, then a read, named by the reply": [("uncertain", False, "created", "reply", "report", "created", False)],
+        "C5 C6 created, named by no reply": [("created", False, None, "text", "report", "unnamed", False),
+                                             ("uncertain", False, "created", "text", "report", "unnamed", False)],
+        "C8 a person says an end that would support": [
+            (state, False, end, "person", "report", "resolved", True)
+            for end in ("noop", "local_only", "created", "reused") for state in ("interrupted", "uncertain")],
+        "C9 a person acknowledges": [
+            (state, False, end, "person", "report", end, True)
+            for state, end in (("interrupted", "failed"), ("interrupted", "blocked"), ("failed", "failed"),
+                               ("blocked", "blocked"))],
+        "C10 at shadow, a person says a report": [
+            ("interrupted", False, end, "person", "shadow", "uncertain", True) for end in ("created", "reused")],
+        "C10 created, with nothing on how it was known": [("created", False, None, None, "report", "unnamed", False)],
+        "C10 resolved, with nothing on how it was known": [
+            ("interrupted", False, "created", None, "report", "resolved", True)],
+        "any other counts as its own end": [
+            (end, False, None, None, level, end, False) for end, level in (
+                ("noop", "report"), ("reused", "report"), ("local_only", "shadow"), ("blocked", "report"), ("failed", "report"))]}
+
+    def test_c1_to_c10_an_end_counts_as_support_only_when_the_run_itself_reached_it(self):
+        for row, slots in self.GIVEN.items():
+            for state, hold, resolution, known_by, level, word, person in slots:
+                with self.subTest(row, state=state, resolution=resolution, known_by=known_by):
+                    slot = {"state": state, "hold": hold, "resolution": resolution, "known_by": known_by}
+                    self.assertEqual((outcomes.counts_as(slot, level), outcomes.by_person(slot)), (word, person))
+                    group, = summary(attempts=[attempt("s1", word, level)])["history"]
+                    self.assertEqual((group["supporting"], group["excluded"]),
+                                     ({word: 1}, {}) if word in ("noop", "local_only", "created", "reused") else ({}, {word: 1}))
+
+    def test_c7_an_unnamed_issue_and_then_a_named_one(self):
+        ends = [outcomes.counts_as({"state": "created", "hold": False, "resolution": None, "known_by": known}, "report")
+                for known in ("text", "reply")]
+        group, = summary(attempts=[attempt(f"s{number}", end, "report") for number, end in enumerate(ends)])["history"]
+        self.assertEqual((group["supporting"], group["excluded"]), ({"created": 1}, {"unnamed": 1}))
+
+
 class Privacy(unittest.TestCase):
     SECRET = "private-Zq7"
 
