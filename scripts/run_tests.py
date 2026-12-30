@@ -8,11 +8,19 @@ It is for tests as this project writes them: methods of a TestCase class that th
 time. A failure may not show in a load_tests that gives tests in no fixed order, a FunctionTestCase, a TestSuite with a run() of
 its own, or a module that forks while it is imported. Nor, as with the serial command, when a module ends the process there.
 
+One run of every test goes on at a time for one user of a computer, from whatever folder, and the next one waits for its turn,
+because one alone keeps the whole computer busy. A run of a part does not wait.
+
+The temporary files of the tests go to memory where the computer has a folder for that, because they are many and forced to the
+disk one by one. They are gone at the end, but for those of a run that was killed outright or whose terminal was closed.
+
 Prints the output of each test that did not pass, then a count. Exits 0 only when every test ran and passed or was skipped.
 """
 
+import fcntl
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -23,6 +31,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 # A quarter of the cores: test_sweep starts up to 16 processes itself, and some tests give a child a few seconds to answer.
 JOBS = max(1, (os.cpu_count() or 1) // 4)
+LOCK = f"/tmp/cleaners-tests-{os.getuid()}.lock"  # not in TMPDIR, which each session can have for itself
+MEMORY = "/dev/shm"
 ONE = "--one"  # how the script starts itself for one test
 
 
@@ -62,16 +72,48 @@ def run(number, name):
         return told, out.read_text(encoding="utf-8", errors="replace")
 
 
+def turn():
+    """Wait until no other run of every test goes on. The turn ends with this process, however it ends, and no test inherits it."""
+    try:
+        lock = os.open(LOCK, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as error:
+        return print(f"without a turn, so another run of every test may go on too: {error}", flush=True)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("waiting for its turn: another run of every test is going on", flush=True)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+
 def main(beginnings):
+    if not beginnings:
+        turn()
+    interrupt = signal.getsignal(signal.SIGINT)
+    if interrupt is signal.default_int_handler:  # unittest takes a KeyboardInterrupt for a module that cannot be imported
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
     tests = [(number, name) for number, (name, _) in enumerate(find()) if name.startswith(tuple(beginnings) or "")]
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)  # it ends as with Ctrl-C, so that nothing stays in memory
+    # Some tests run a program from their folder.
+    memory = os.access(MEMORY, os.W_OK) and not os.statvfs(MEMORY).f_flag & os.ST_NOEXEC
+    with tempfile.TemporaryDirectory(prefix="cleaners-tests-", dir=MEMORY if memory else None) as folder:
+        os.environ["TMPDIR"] = tempfile.tempdir = folder
+        return run_all(tests)
+
+
+def run_all(tests):
     counts = {"passed": 0, "skipped": 0, "failed": 0}
     with ThreadPoolExecutor(JOBS) as pool:
         running = {pool.submit(run, *test): test[1] for test in tests}
-        for done in as_completed(running):
-            ending, out = done.result()
-            counts[ending] += 1
-            if ending == "failed":
-                print(f"FAILED {running[done]}\n{out}", flush=True)
+        try:
+            for done in as_completed(running):
+                ending, out = done.result()
+                counts[ending] += 1
+                if ending == "failed":
+                    print(f"FAILED {running[done]}\n{out}", flush=True)
+        except KeyboardInterrupt:
+            pool.shutdown(cancel_futures=True)
+            raise
     print(f"{len(tests)} tests:", ", ".join(f"{count} {ending}" for ending, count in counts.items()))
     return 0 if tests and not counts["failed"] else 1
 
