@@ -3501,6 +3501,20 @@ class Commands(Rows):
         "Q11": ("proof", 1, None, "", "days unread unread unread unread unread unread unread"),
         "Q12": ("proof --daily", 1, None, "", "days unread unread unread unread unread unread unread")}
 
+    @staticmethod
+    def listed():
+        """All that Q7 lists on a whole state, on day 3 at 18:00: docs-refs ran on day 2, and no run took look's slot of that day."""
+        def pair(id, name, schedule, observed, *slots):
+            slots = [{"slot": slot, "state": state, "reason": SAID.get(state, ""), "hold": False,
+                      "transmission": "not_sent" if state == "noop" else None, "resolution": None, "evidence": None}
+                     for slot, state in slots]
+            return {"id": id, "repo": f"<root>/home/pairs/{name}/{SLUG}/<version>", "cleaner": name, "schedule": schedule,
+                    "retired": None, "paused": False, "held": False, "last_expected": slots[-1],
+                    "last_observed": slots[0] if observed else None, "slots": slots}
+        return [pair("<id>", "docs-refs", "0 18 * * *", True, ("2026-12-02T18:00:00+00:00", "noop"),
+                     ("2026-12-03T18:00:00+00:00", "due")),
+                pair("<look 1>", "look", "0 19 * * *", False, ("2026-12-02T19:00:00+00:00", "missed"))]
+
     def prepares(self, host, command):
         """The act of this command of table Q, on a home that is ready for it."""
         def main(*args):
@@ -3573,6 +3587,8 @@ class Commands(Rows):
                 self.assertEqual((whole["exit"], asked), (["returned", code], asks.split()), row)
                 if out is not None:
                     self.assertEqual(whole["out"], out, row)
+                if command == "status":
+                    self.same(json.loads("\n".join(whole["out"])), self.listed())
                 more = whole | {key: whole[key][len(before[key]):] for key in ("requests", "detectors")}
                 for state, end in zip(self.STATES, ends.split()):
                     if end == "-":  # in test_q3_the_pair_itself_beside_a_state_that_is_absent
