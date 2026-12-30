@@ -20,6 +20,11 @@ import delivery  # noqa: E402
 import proposal  # noqa: E402
 import routine  # noqa: E402
 
+try:
+    import test_sweep as sweeps  # noqa: E402
+except unittest.SkipTest:  # Python 3.11 cannot name each call; only ProposalSweep needs it
+    sweeps = None
+
 REPO = "/repos/team/project"
 URL = "https://github.com/team/project/issues/"
 NOTE = "Maintenance\nDone when: links work."
@@ -1586,6 +1591,109 @@ class ProposalSweepAnswers(Proposing):
             self.assertIn(branch(), got["reason"])
             self.ends("created", WRITES, found=[SECOND])
             self.assertEqual(self.lab.read()["refs"][branch()], there[branch()])
+
+
+class Send(sweeps.Stage if sweeps else object):
+    """look and then send of a fixed change. shape changes the reply to request 8; there says that the branch exists."""
+    modules = (proposal, cleaner, routine)
+
+    def __init__(self, shape=None, there=False):
+        self.lab, self.shape, self.there = Lab(), shape, there
+        self.out = self.lab.out
+
+    def reset(self):
+        self.lab.start(refs={branch(): self.lab.proposed()} if self.there else None,
+                       twist=self.shape and replying("/pulls", self.shape))
+
+    def only(self, calls):
+        """With an odd reply, only from request 8 on."""
+        requests = [number for number, call in enumerate(calls) if call[:2] == ("proposal.send", "request")]
+        return range(requests[7] if self.shape else 0, len(calls))
+
+    def close(self):
+        self.lab.close()
+
+    def note(self):
+        data = self.lab.read()
+        return {"refs": data["refs"], "pulls": len(data["pulls"]), "writes": self.lab.writes()}
+
+    def act(self):
+        return self.lab.run_once()[0]
+
+    def facts(self, end):
+        """What is left, and two later runs with the default branch where it was, then two with it moved."""
+        left, data, after = self.note(), self.lab.read(), []
+        self.lab.twist = lambda rest, status, data: (status, data)
+        for tip in self.lab.tips:
+            self.lab.change(**data | {"refs": data["refs"] | {"main": tip}})
+            self.lab.base = tip
+            for _ in range(2):
+                after.append((sweeps.apart(self.act, self.out), self.note()))
+        return end, left, after
+
+
+ENDS = {"X1": "failed", "X2": "blocked", "X3": "failed", **dict.fromkeys(("X4", "X5", "X6", "X7", "X8"), "uncertain")}
+
+
+def rows(calls, there):
+    """The row of each call, from the order of send's own calls and from what the destination has received."""
+    row = "X1"
+    for (function, called, _), note in calls:
+        own = function == "proposal.send"
+        asks = own and called == "request"
+        if note["pulls"]:
+            row = "X8" if row == "X8" or asks else "X7"
+        elif "/git/refs" in note["writes"]:
+            row = "X6" if row == "X6" or asks else "X5"
+        elif row == "X1" and own and called == "record":
+            row = "X2"
+        elif row == "X2" and own:
+            row = "X6" if there else "X3"
+        elif row == "X3" and asks and note["writes"][-1:] == ["/git/commits"]:
+            row = "X4"
+        yield row
+
+
+@unittest.skipUnless(sweeps, "sys.monitoring, which names each call, is new in Python 3.12")
+class ProposalSweep(unittest.TestCase):
+    """An error, and a kill, at each call of a run. After each trial four later runs show that nobody proposes it twice."""
+
+    def sweep(self, held, last="created", **how):
+        """held is the rows that the calls must cover, and last is how the run ends without a failure."""
+        calls, (end, whole, _), trials = sweeps.sweep(lambda: Send(**how))
+        self.assertEqual(end[1]["disposition"], last)
+        row, wrong = list(rows(calls, how.get("there"))), []
+        self.assertEqual({row[number] for number, _, _ in trials}, set(held.split()))
+        for number, fault, (end, left, after) in trials:
+            (function, called, _), note = calls[number]
+            # Two errors change nothing: a connection that does not close, and a leftover that is not there.
+            free = fault != sweeps.KILL and (called, fault if called == "unlink" else None) in (
+                ("close", None), ("unlink", FileNotFoundError)) and function in ("cleaner.github", "routine._save")
+            told = end[1]["disposition"] if end[0] == "returned" else end[0]
+            good = "killed" if fault == sweeps.KILL else last if free else ENDS[row[number]]
+            nexts = (["reused"] * 4 if left["pulls"] else  # table N: twice where the default branch was, twice once it moved
+                     ["created", "reused", "blocked", "blocked"] if branch() in left["refs"] else ["created", "reused"] * 2)
+            if ((told, left) != (good, whole if free else note)
+                    or [run[0] == "returned" and run[1]["disposition"] for run, _ in after] != nexts
+                    or any(look["pulls"] > 1 or look["refs"]["other"] != whole["refs"]["other"]
+                           or {*look["refs"]} - {"main", "other", branch()} for _, look in after)):
+                wrong.append((number, row[number], function, called, fault, (told, left), (good, note), after, nexts))
+        self.assertEqual(wrong[:2], [], f"{len(wrong)} of {len(trials)} trials")
+
+    def test_x1_to_x8_a_failure_at_any_call_ends_as_its_row_and_never_gives_a_second_pull_request(self):
+        self.sweep("X1 X2 X3 X4 X5 X6 X7 X8")
+
+    def test_x16_the_same_when_the_branch_was_there(self):
+        self.sweep("X1 X2 X6 X7 X8", there=True)
+
+    def test_x15_a_contradictory_reply_and_then_a_failure(self):
+        self.sweep("X6 X7", "uncertain", shape=lambda made: made | {"base": made["base"] | {"ref": "other"}})
+
+    def test_x15_a_reply_with_a_number_alone_and_then_a_failure(self):
+        self.sweep("X6 X7", "uncertain", shape=lambda made: {"number": made["number"]})
+
+    def test_x15_a_reply_that_is_no_object_and_then_a_failure(self):
+        self.sweep("X6 X7", "uncertain", shape=lambda made: ["x"])
 
 
 if __name__ == "__main__":
