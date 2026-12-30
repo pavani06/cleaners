@@ -3251,6 +3251,61 @@ class Suspension(Base):
         self.file().write_text("{")
         self.assertEqual(suspension.found(self.file()), {"cause": "unreadable", "lifted_by": ()})
 
+    def test_s32_an_error_or_a_kill_at_each_call_of_the_module(self):
+        import test_sweep as sweeping  # skips this test before Python 3.12
+        file, folder = self.file(), self.folder
+        both, reasons = {"undecided", "forbidden"}, {("returned", text) for text in (FORBIDDEN, UNREADABLE)}
+        # what is there (None: no folder, "": an empty one), the call, how an error ends it and may leave, what a kill may
+        table = {
+            "the first mark": (None, lambda: suspension.mark(file, FACTS), {"raised"}, {None}, {None, "undecided"}),
+            "a later mark": ("", lambda: suspension.mark(file, FACTS), {"raised"}, {None}, {None, "undecided"}),
+            "the record": ("undecided", lambda: suspension.suspend(file, FACTS), {("returned", None)}, both, both),
+            "clearing": ("undecided", lambda: suspension.clear(file), {("returned", None)}, {None}, {None, "undecided"}),
+            "refusing": ("forbidden", lambda: suspension.admit(file, "propose"), {"raised"} | reasons, {"forbidden"},
+                         {"forbidden"}),
+            "closing": ("forbidden", lambda: suspension.admit(file, "report"), {"raised", ("returned", UNREADABLE)},
+                        {"forbidden"}, {None, "forbidden"}),
+            "nothing there": (None, lambda: suspension.admit(file, "propose"),
+                              {"raised", ("returned", ""), ("returned", UNREADABLE)}, {None}, {None})}
+        for name, (before, call, ends, left, killed) in table.items():
+            class Stretch(sweeping.Stage):
+                modules, out = (suspension,), folder / "out"
+
+                def reset(self):
+                    shutil.rmtree(file.parent, ignore_errors=True)
+                    if before is not None:
+                        file.parent.mkdir()
+                    if before:
+                        file.write_text(json.dumps({"cause": before} | FACTS))
+
+                def act(self):
+                    return call()
+
+                def facts(self, end):
+                    held = suspension.found(file)
+                    return end, held and held["cause"], file.parent.exists()
+            marks = name.endswith("mark")
+            hows = sweeping.HOWS + (FileExistsError,) * marks
+            # One worker, because all trials share this file.
+            with self.subTest(stretch=name), mock.patch.object(sweeping.os, "cpu_count", lambda: 1):
+                calls, _, trials = sweeping.sweep(Stretch, hows)
+                for number, how, (end, cause, folder_there) in trials:
+                    called = calls[number][0][1]
+                    with self.subTest(call=calls[number][0], how=how):
+                        if name == "nothing there":
+                            self.assertFalse(folder_there)
+                        if how == KILL:
+                            self.assertIn(cause, killed)
+                        elif name == "a later mark" and (called, how) == ("mkdir", FileExistsError):
+                            self.assertEqual((end, cause), (("returned", None), "undecided"))  # the folder is there: no error
+                        elif name == "closing" and end == ("returned", ""):
+                            self.assertEqual((how, cause), (FileNotFoundError, None))
+                        else:
+                            self.assertTrue(end[0] in ends or end in ends, end)
+                            self.assertIn(cause, left)
+                            if end[0] == "raised" and not marks:
+                                self.assertIn(called, ("found", "unlink"))
+
     def test_s33_lower_rules_that_let_nothing_run_lift_nothing(self):
         self.forbidden()
         self.at_level("report", "{ issue = 0 }")
