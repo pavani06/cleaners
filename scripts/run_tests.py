@@ -8,9 +8,13 @@ It is for tests as this project writes them: methods of a TestCase class that th
 time. A failure may not show in a load_tests that gives tests in no fixed order, a FunctionTestCase, a TestSuite with a run() of
 its own, or a module that forks while it is imported. Nor, as with the serial command, when a module ends the process there.
 
+One run of every test goes on at a time for one user of a computer, from whatever folder, and the next one waits for its turn,
+because two together take as long as one after the other. A run of a part does not wait.
+
 Prints the output of each test that did not pass, then a count. Exits 0 only when every test ran and passed or was skipped.
 """
 
+import fcntl
 import os
 import re
 import subprocess
@@ -23,6 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 # A quarter of the cores: test_sweep starts up to 16 processes itself, and some tests give a child a few seconds to answer.
 JOBS = max(1, (os.cpu_count() or 1) // 4)
+LOCK = f"/tmp/cleaners-tests-{os.getuid()}.lock"  # not in TMPDIR, which each session can have for itself
 ONE = "--one"  # how the script starts itself for one test
 
 
@@ -62,7 +67,19 @@ def run(number, name):
         return told, out.read_text(encoding="utf-8", errors="replace")
 
 
+def turn():
+    """Wait until no other run of every test goes on. The turn ends with this process, however it ends, and no test inherits it."""
+    lock = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("waiting for its turn: another run of every test is going on", flush=True)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+
 def main(beginnings):
+    if not beginnings:
+        turn()
     tests = [(number, name) for number, (name, _) in enumerate(find()) if name.startswith(tuple(beginnings) or "")]
     counts = {"passed": 0, "skipped": 0, "failed": 0}
     with ThreadPoolExecutor(JOBS) as pool:
