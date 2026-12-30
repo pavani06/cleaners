@@ -246,6 +246,8 @@ def fork_during(state, id, moment, ending, ready, leave, log):
         child = os.fork()
         if child:
             if ending == "stays":
+                if moment == "a signal in the child":
+                    os.waitpid(child, 0)  # it stops half way through giving up, and has the other copies until it is gone
                 return
             os.waitpid(child, 0)
             if ending == "nobody":
@@ -349,6 +351,8 @@ def fork_during(state, id, moment, ending, ready, leave, log):
             if moment == "a signal unlocking the lock" and opened.get("signal"):
                 die_with_the_child()
         real_flock(handle, how)
+        if how == fcntl.LOCK_EX and "thread" in opened:
+            opened["thread"].join(30)  # it has forked before the owner starts git, whose pipes the child would keep open
         if how == fcntl.LOCK_SH | fcntl.LOCK_NB and opened.get("lock") in (handle, getattr(handle, "fileno", int)()):
             happen("looking at an owner")
 

@@ -101,6 +101,7 @@ class Popen(subprocess.Popen):
     host = None  # the one whose act this process runs
 
     def __init__(self, args, **more):
+        self.killed = "process_group" in more  # by the program, when its call is cut
         self.fetches = "fetch" in args
         if self.fetches:
             env = more["env"]
@@ -123,6 +124,11 @@ class Popen(subprocess.Popen):
         if self.fetches and not self.returncode:
             self.host.came_back(self.host.git(self.args[2], "rev-parse", "refs/cleaners/next"))
         return done
+
+    def __exit__(self, kind, *error):
+        if kind and self.killed:  # it is dead by now. One that the program left alive stays here, and the trial hangs
+            self.send_signal(signal.SIGSTOP)
+        super().__exit__(kind, *error)
 
 
 class Host(pilot.Base):
@@ -2470,11 +2476,15 @@ class Failing(sweeping.Stage):
         return {"within": self.within()} | self.host.plain(self.host.records())
 
     def within(self):
-        """The functions of the engine that go on."""
+        """The functions of the engine that go on, and the command of its git, which is done first when it was just started."""
         within, frame, files = [], sys._getframe(), {module.__file__ for module in self.modules}
         while frame := frame.f_back:
             if frame.f_code.co_filename in files:
                 within.append(frame.f_code.co_name)
+                if within[-1] == "_copy_git":
+                    within.append(f"git {frame.f_locals['args'][0]}")
+                    with contextlib.suppress(ChildProcessError):
+                        os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)
         return within
 
     def reset(self):
@@ -2528,9 +2538,6 @@ class Refreshing(Failing):
             return {}
         note = super().note()
         self.taken = bool(note["slots"])
-        if "_copy_git" in note["within"]:  # a git that the refresh just started is done first
-            with contextlib.suppress(ChildProcessError):
-                os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)
         return note | {"copy": self.host.plain(self.host.copied()), "files": self.host.plain(self.host.files())}
 
     def reset(self):
@@ -2564,6 +2571,19 @@ class Collecting(Failing):
 
     def __init__(self):
         super().__init__(("cleaner.run_one", "hand_over"), ("cleaner.run_one", "detect"), broken=False, name="asks")
+
+
+def killed(command, before, after, left):
+    """Whether this git, killed wherever it was, can have left this copy. before and after: the copy when it starts and when it
+    is done. A command that writes may leave lock files, and a checkout also a file that is gone or cut."""
+    if command not in ("git fetch", "git checkout", "git update-ref"):
+        return left == after
+    if (left["refs"], left["files"]) == (after["refs"], after["files"]):
+        return True
+    cut = command == "git checkout" and all(
+        text == before["files"].get(name) or name in after["files"] and after["files"][name].startswith(text)
+        for name, text in left["files"].items())
+    return left["refs"] == before["refs"] and (cut or left["files"] == before["files"])
 
 
 def tidy(look):
@@ -2810,8 +2830,12 @@ class Failures(Rows):
                     ends = [host.early(before, "failed", routine.STALE, fetch="no fetch")]
                     if call[1] == "communicate":  # that git was killed wherever it was
                         began = next(one for (_, name, _), one in calls[number::-1] if name == "Popen")
-                        self.assertIn(first["copy"]["refs"], [began["copy"]["refs"], note["copy"]["refs"]])
-                        copies = [first["copy"]]
+                        if killed(within[1], began["copy"], note["copy"], first["copy"]):
+                            copies = [first["copy"]]
+                            rules = first["copy"]["files"].get(cleaner.RULES)
+                            if rules != note["copy"]["files"][cleaner.RULES]:  # by a checkout, and the routine reads it first
+                                words = "no rules file" if rules is None else "invalid rules file"
+                                ends = [host.early(before, "blocked", words, fetch="no fetch", start={"began": None})]
                 elif sweeping.unversioned(call, note, how):
                     ends = [host.early(before, "blocked", routine.NOT_APPROVED, fetch="no fetch")]
                 elif "_look" in within and issubclass(how, OSError) and call[1] != "callback":
@@ -3208,7 +3232,8 @@ class Commands(Rows):
         """One trial for each call and failure. rows(host, look before) gives {key(note): the row}, in order, and the last is the
         command's end. A failure leaves the row that was there just before that call and at most one thing half made, and the
         same command again finishes. A command that a missing-file error did not stop reached its end: that name was not there,
-        or a second look followed. A failed unlock stops nothing either. Returns where the command went from one row to the next: the calls that did it."""
+        or a second look followed. A failed unlock stops nothing either. A git that an error killed may leave the copy as killed
+        says. Returns where the command went from one row to the next: the calls that did it."""
         calls, (whole, again), trials = sweeping.sweep(lambda: Commanding(prepare), hows)
         with contextlib.closing(Commanding(prepare)) as stage:
             host, wrong, before = stage.host, [], stage.host.look()
@@ -3221,6 +3246,9 @@ class Commands(Rows):
             for number, how, (first, then) in trials:
                 call, note = calls[number]
                 at, done = ends[key(note)], first["exit"] == ["returned", 0]
+                if how != KILL and call[1] == "communicate" and at["copy"] and killed(
+                        note["within"][1], at["copy"], at["copy"], first["copy"]):
+                    at = at | {"copy": first["copy"]}
                 right = (first["exit"] == ["killed"] if how == KILL else
                          (how is FileNotFoundError or call[:2] == ("routine._opened", "flock"))
                          and first["out"] == whole["out"] and not first["half"] if done else
