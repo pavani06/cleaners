@@ -2369,6 +2369,22 @@ class Proof(Rows):
             self.proves(1, self.lines({(3, 8): [self.told(3, 8, whole=False), self.missed(3, 8, "19:00")]}),
                         self.last(reused=2, missed=1))
         self.moved("18:00")
+        self.back(self.almost)
+        vars(self.host).update(self.pairs[2])
+        self.removed(self.ids[2], 8, "17:40")
+        self.host.id = id = self.added(8, "17:45")
+        self.assertEqual(self.host.left(self.host.run(8))["slots"][self.at(8)]["state"], "reused")
+        said = self.lines({(3, 8): self.told(3, 8, whole=False)}), self.last(reused=2)
+        with self.subTest("the one slot of a day is good, and of another id"):
+            self.proves(1, *said)
+        with self.subTest("the one slot of a day is good, and of another revision"):
+            other = self.elsewhere()
+            shutil.copyfile(self.host.state / "routine.db", other / "routine.db")
+            (self.host.state / f"{id}.attempts").rename(other / f"{id}.attempts")
+            for state, which in ((self.host.state, "="), (other, "!=")):
+                self.sql(*(f"DELETE FROM {table} WHERE {key} {which} '{id}'" for table, key in (
+                    ("pairs", "id"), ("clocks", "pair"), ("slots", "pair"), ("starts", "pair"))), state=state)
+            self.proves(1, *said)
         self.back(self.others)
         vars(self.host).update(self.pairs[2])
         old = self.host.home / "state" / self.another
