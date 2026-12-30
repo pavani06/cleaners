@@ -1,7 +1,9 @@
 import contextlib
 import fcntl
+import hashlib
 import io
 import itertools
+import json
 import multiprocessing
 import os
 import pathlib
@@ -15,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -23,6 +26,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import cleaner  # noqa: E402
 import routine  # noqa: E402
+import suspension  # noqa: E402
 
 EXAMPLE = "0 18 * * 1-5"  # schema/example.cleaners.toml
 RULES = '[privacy]\nproviders = ["claude"]\n[cleaners.docs-refs]\nenabled = {enabled}\nlevel = "{level}"\n{more}'
@@ -2830,6 +2834,316 @@ class Observation(Base):
             self.run_due(at(30))
         with contextlib.closing(routine._load(os.open(self.state, os.O_RDONLY))) as db:
             self.assertEqual(db.execute("PRAGMA temp_store").fetchone()[0], 2)  # in memory
+
+
+KILL = "kill"
+ENGINE, NEXT = "a" * 40, "b" * 40  # two approved revisions
+FACTS = {"level": "propose", "time": slot(25), "revision": ENGINE, "rules": "c" * 64}
+REFUSAL = routine._refusal
+FORBIDDEN, UNDECIDED, UNREADABLE = (suspension.REASONS[cause] for cause in ("forbidden", "undecided", "unreadable"))
+
+
+def allowing_propose(*args):
+    """What the rules allow, with the level that item 3.7 adds."""
+    reason = REFUSAL(*args)
+    return "" if reason == "unsupported level" else reason
+
+
+class Cut:
+    """os for suspension.py, where one call of this name fails before it does its work or after it."""
+
+    def __init__(self, name, side, how, number=1):
+        self.name, self.side, self.how, self.left = name, side, how, number
+
+    def __getattr__(self, name):
+        real = getattr(os, name)
+        if name != self.name:
+            return real
+
+        def call(*args, **more):
+            self.left -= 1
+            if self.left:
+                return real(*args, **more)
+            if self.side == "after":
+                real(*args, **more)
+            if self.how == KILL:
+                os.kill(os.getpid(), signal.SIGKILL)
+            raise self.how("injected")
+        return call
+
+
+def one_slot(home, id, day, target, pin, answers, revision, die_at=None, cut=None):
+    """One slot of the real routine around a stand-in for the run that item 3.7 builds. Returns what run_due returns.
+
+    answers are those of the fixer, one for each finding. die_at is the event at which the process dies, and cut a failure
+    as Cut takes it.
+    """
+    def event(name):
+        with open(home.parent / "events", "a", encoding="utf-8") as log:
+            log.write(name + "\n")
+        if name == die_at:
+            os.kill(os.getpid(), signal.SIGKILL)
+
+    def run(pair, when):
+        source = pathlib.Path(pair[0].folder, cleaner.RULES).read_bytes()
+        if hashlib.sha256(source).hexdigest() != pin:
+            return "blocked", routine.UNPINNED
+        level = tomllib.loads(source.decode())["cleaners"][pair[1]]["level"]
+        file = suspension.place(home, pair[1], target)
+        if reason := suspension.admit(file, level):
+            return "blocked", reason
+        event("detector")
+        if level != "propose":
+            return "noop", level
+        facts = {"level": level, "time": when, "revision": revision, "rules": pin}
+        for answer in answers:
+            suspension.mark(file, facts)
+            event("marked")
+            event("fixer")
+            if answer == "killed":
+                os.kill(os.getpid(), signal.SIGKILL)
+            if answer == "unjudged":
+                raise RuntimeError("the engine's own call that judges the permission")
+            if answer == "forbidden":
+                suspension.suspend(file, facts)
+                event("suspended")
+                return "blocked", FORBIDDEN
+            event(answer)
+            suspension.clear(file)
+            if answer == "failed":
+                return "failed", "the fixer failed"
+        if answer == "allowed":
+            event("goes on")
+        return "noop", "the end of the stand-in"
+
+    def callback(pair, when):
+        try:
+            disposition, reason = run(pair, when)
+        except Exception as error:
+            disposition, reason = "failed", type(error).__name__
+        return {"disposition": disposition, "transmission": "not_sent", "reason": reason}
+
+    with mock.patch.object(routine, "_refusal", allowing_propose), \
+            mock.patch.object(suspension, "os", Cut(*cut) if cut else os):
+        return routine.run_due(home / "state" / revision, id, at(day), callback, run=(revision, "simulated"))
+
+
+class Suspension(Base):
+    """Table S. Only the run inside a slot is a stand-in; the slots, the rules and the store are the real ones."""
+
+    def setUp(self):
+        super().setUp()
+        self.home, self.slug = self.folder / "home", "team/one"
+        (self.home / "state").mkdir(parents=True)
+        patch = mock.patch.object(routine, "_refusal", allowing_propose)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.install()
+
+    def install(self, revision=ENGINE, slug=None, day=24):
+        """What `clock add` leaves of a pair: its copy, its state and its pin."""
+        self.slug, self.revision, self.state = slug or self.slug, revision, self.home / "state" / revision
+        copy = self.home / "pairs/docs-refs" / self.slug.lower() / revision
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        self.repo = self.target(copy.relative_to(self.folder))
+        self.at_level("propose")
+        id = routine.enroll(self.state, self.repo, "docs-refs", EXAMPLE, at(day, "19:00"), (self.slug, self.pin()))
+        self.ids[self.state, str(self.repo)] = id
+
+    def at_level(self, level, outputs=None):
+        """Merge the valid rules of this level, or the same with other outputs. go pins what is merged."""
+        outputs = outputs or {"propose": "{ pr = 1 }", "report": "{ issue = 1 }", "shadow": "{}"}[level]
+        self.rules(level=level, more=f"outputs = {outputs}\n")
+
+    def pin(self):
+        return hashlib.sha256((self.repo / cleaner.RULES).read_bytes()).hexdigest()
+
+    def go(self, day, *answers, pin=None, die_at=None, cut=None):
+        """(state, reason, events) of one slot. A kill ends it held."""
+        args = (self.home, self.id(), day, self.slug, pin or self.pin(), answers or ("allowed",), self.revision, die_at, cut)
+        log = self.folder / "events"
+        log.write_text("")
+        if die_at or "killed" in answers or cut and cut[2] == KILL:
+            process = self.process(one_slot, *args)
+            process.join(30)
+            self.assertEqual(process.exitcode, -signal.SIGKILL)
+            row = next(row for row in self.status(at(day))["slots"] if row["slot"] == slot(day))
+            self.assertEqual((row["state"], row["hold"]), ("interrupted", True))
+            end = "held", ""
+        else:
+            done = one_slot(*args)
+            self.assertFalse(self.status(at(day))["held"])
+            end = done["state"], done["reason"]
+        return *end, log.read_text().split("\n")[:-1]
+
+    def file(self, slug=None, name="docs-refs"):
+        return suspension.place(self.home, name, slug or self.slug)
+
+    def cause(self):
+        held = suspension.found(self.file())
+        return held and held["cause"]
+
+    def forbidden(self, day=25):
+        self.assertEqual(self.go(day, "forbidden"), ("blocked", FORBIDDEN, ["detector", "marked", "fixer", "suspended"]))
+
+    def stays(self, day, reason=FORBIDDEN):
+        """This slot ends blocked with no detector, and what suspends the pair is as it was."""
+        before = self.file().read_bytes()
+        self.assertEqual(self.go(day), ("blocked", reason, []))
+        self.assertEqual(self.file().read_bytes(), before)
+
+    def goes_on(self, day):
+        """This slot at propose reaches the end of its run, and nothing suspends the pair after it."""
+        self.assertEqual(self.go(day)[2], ["detector", "marked", "fixer", "allowed", "goes on"])
+        self.assertIsNone(self.cause())
+
+    def lifted(self, day, level="report"):
+        self.at_level(level)
+        self.assertEqual(self.go(day), ("noop", level, ["detector"]))
+        self.assertFalse(self.file().exists())
+
+    def test_s01_the_record_has_five_facts_and_no_path(self):
+        self.forbidden()
+        self.assertEqual(json.loads(self.file().read_text()), {
+            "cause": "forbidden", "level": "propose", "time": slot(25), "revision": ENGINE, "rules": self.pin()})
+        self.assertEqual([file.name for file in self.file().parent.iterdir()], ["docs-refs,team,one.json"])
+        self.assertEqual([path.stat().st_mode & 0o777 for path in (self.file(), self.file().parent)], [0o600, 0o700])
+
+    def test_s02_the_same_rules_stay_blocked(self):
+        self.forbidden()
+        self.stays(28)
+
+    def test_s03_report_lifts_it(self):
+        self.forbidden()
+        self.lifted(28)
+
+    def test_s04_shadow_lifts_it(self):
+        self.forbidden()
+        self.lifted(28, "shadow")
+
+    def test_s05_report_that_is_not_pinned_lifts_nothing(self):
+        self.forbidden()
+        old = self.pin()
+        self.at_level("report")
+        self.assertEqual(self.go(28, pin=old), ("blocked", routine.UNPINNED, []))
+        self.assertEqual(self.cause(), "forbidden")
+
+    def test_s06_report_with_a_pull_request_is_invalid_and_lifts_nothing(self):
+        self.forbidden()
+        self.at_level("report", "{ issue = 1, pr = 1 }")
+        self.assertEqual(self.go(28), ("blocked", "invalid rules file", []))
+        self.assertEqual(self.cause(), "forbidden")
+
+    def test_s07_other_rules_at_propose_lift_nothing(self):
+        self.forbidden()
+        self.at_level("propose", "{ pr = 2 }")
+        self.stays(28)
+
+    def test_s08_a_lower_level_that_no_run_saw_lifts_nothing(self):
+        self.forbidden()
+        self.at_level("report")
+        self.at_level("propose")
+        self.stays(28)
+
+    def test_s09_propose_goes_on_after_a_run_at_report(self):
+        self.forbidden()
+        self.lifted(28)
+        self.at_level("propose")
+        self.goes_on(29)
+
+    def test_s10_resume_a_new_install_a_new_revision_and_another_spelling_lift_nothing(self):
+        self.forbidden()
+        routine.pause(self.state, self.id())
+        routine.resume(self.state, self.id())
+        self.stays(28)
+        with mock.patch.object(cleaner, "ROOT", self.home / "engine" / ENGINE):
+            routine.clock_remove(self.home, self.folder / "units", self.id(), at(28, "19:00"))
+        self.assertFalse(self.repo.exists())
+        self.install(day=28)
+        self.stays(29)
+        self.install(NEXT, "Team/ONE", 29)
+        self.stays(30)
+        self.assertEqual(len(list(self.file().parent.iterdir())), 1)
+
+    def test_s11_another_repository_and_another_cleaner_run(self):
+        self.forbidden()
+        suspension.mark(self.file("team/one-docs"), FACTS)
+        for slug, name in (("team/two", "docs-refs"), ("team/one", "docs-orphans"), ("team-one/docs", "docs-refs")):
+            with self.subTest(slug=slug, name=name):
+                self.assertEqual(suspension.admit(self.file(slug, name), "propose"), "")
+        self.install(slug="team/two")
+        self.goes_on(28)
+
+    def test_s12_a_record_that_is_malformed_or_cannot_be_read_blocks(self):
+        self.forbidden()
+        whole = json.loads(self.file().read_text())
+        texts = [b"", b"{", b"[]", b"null", b"\xff", b"[" * 100000, *(json.dumps(record).encode() for record in (
+            whole | {"level": "none"}, whole | {"cause": "x"}, whole | {"time": "2026-12-25"}, whole | {"rules": None},
+            whole | {"more": 1}, {key: whole[key] for key in whole if key != "level"}))]
+        for text in texts:
+            self.file().write_bytes(text)
+            for level in ("propose", "report", "shadow"):
+                with self.subTest(text=text[:40], level=level):
+                    self.assertEqual(suspension.admit(self.file(), level), UNREADABLE)
+        self.stays(28, UNREADABLE)
+        self.file().unlink()
+        self.file().symlink_to("nowhere")
+        self.assertEqual(suspension.admit(self.file(), "report"), UNREADABLE)
+        self.file().unlink()
+        self.file().mkdir()
+        self.assertEqual(self.go(29), ("blocked", UNREADABLE, []))
+        self.file().rmdir()
+        self.assertEqual(self.go(30, cut=("open", "before", PermissionError)), ("blocked", UNREADABLE, []))
+
+    def test_s12_a_level_given_twice_blocks(self):
+        self.forbidden()
+        text = self.file().read_text()
+        for day, second in ((28, "merge-delayed"), (29, "propose")):
+            with self.subTest(second=second):
+                self.file().write_text(text.replace('"level": "propose"', f'"level": "propose", "level": "{second}"'))
+                self.stays(day, UNREADABLE)
+
+    def test_s12_a_rules_hash_that_is_no_sha256_blocks_also_at_report(self):
+        self.forbidden()
+        whole = json.loads(self.file().read_text())
+        self.at_level("report")
+        for day, rules in ((28, "c" * 40), (29, "c" * 63), (30, "C" * 64)):
+            with self.subTest(rules=rules):
+                self.file().write_text(json.dumps(whole | {"rules": rules}))
+                self.stays(day, UNREADABLE)
+
+    def test_s13_one_missing_file_error_does_not_hide_the_record(self):
+        self.forbidden()
+        self.assertEqual(self.go(28, cut=("open", "before", FileNotFoundError)), ("blocked", FORBIDDEN, []))
+
+    def test_s14_no_record_by_two_looks_runs(self):
+        self.goes_on(25)
+
+    def test_s30_only_a_strictly_lower_level_lifts(self):
+        levels = "shadow", "report", "propose", "merge-delayed", "merge-silent"
+        for (old, level), (new, now) in itertools.product(enumerate(levels), repeat=2):
+            for save in (suspension.mark, suspension.suspend):
+                with self.subTest(level=level, now=now, save=save.__name__):
+                    save(self.file(), FACTS | {"level": level})
+                    self.assertEqual(suspension.admit(self.file(), now) == "", new < old)
+                    self.assertEqual(self.file().exists(), new >= old)
+
+    def test_s31_what_status_gets(self):
+        self.assertIsNone(suspension.found(self.file()))
+        self.assertFalse(self.file().parent.exists())
+        self.forbidden()
+        self.assertEqual(suspension.found(self.file()), json.loads(self.file().read_text()) | {
+            "lifted_by": ("shadow", "report")})
+        self.file().write_text("{")
+        self.assertEqual(suspension.found(self.file()), {"cause": "unreadable", "lifted_by": ()})
+
+    def test_s33_lower_rules_that_let_nothing_run_lift_nothing(self):
+        self.forbidden()
+        self.at_level("report", "{ issue = 0 }")
+        self.assertEqual(self.go(28), ("blocked", "report without an issue budget", []))
+        self.rules(enabled="false")
+        self.assertEqual(self.go(29), ("blocked", "disabled in the rules", []))
+        self.assertEqual(self.cause(), "forbidden")
 
 
 if __name__ == "__main__":
