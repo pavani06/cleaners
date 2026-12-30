@@ -45,18 +45,26 @@ jobs:
       fail-fast: false
       matrix:
         part:
-          - name: live-commands
-            tests: "test_live.Commands test_live.Proof"
-          - name: live-rest
-            tests: "test_live.Approved test_live.Cage test_live.Collected test_live.Copies test_live.Failures test_live.Guide test_live.Minutes test_live.Slots test_live.Together test_live.Tokens test_live.Told"
+          - name: live-e
+            tests: "test_live.Commands.test_e test_live.Proof"
+          - name: live-h1
+            tests: "test_live.Commands.test_h1 test_live.Slots"
+          - name: live-h2
+            tests: "test_live.Commands.test_h2 test_live.Commands.test_h3 test_live.Commands.test_h4 test_live.Commands.test_h5 test_live.Commands.test_h6 test_live.Commands.test_h7 test_live.Commands.test_h8 test_live.Commands.test_h9 test_live.Minutes"
+          - name: live-mid
+            tests: "test_live.Copies test_live.Failures"
+          - name: live-small
+            tests: "test_live.Approved test_live.Cage test_live.Collected test_live.Guide test_live.Together test_live.Tokens test_live.Told test_live.Commands.test_o test_live.Commands.test_q test_live.Commands.test_s test_live.Commands.test_the"
           - name: cleaner-inputs
             tests: "test_cleaner.Inputs"
           - name: cleaner-delivery
             tests: "test_cleaner.Factory test_cleaner.Init test_cleaner.Report test_cleaner.Run test_cleaner.Shipped test_delivery"
           - name: routine
             tests: "test_routine"
-          - name: sweep
-            tests: "test_sweep"
+          - name: sweep-a
+            tests: "test_sweep.Rows.test_h test_sweep.Rows.test_k"
+          - name: sweep-b
+            tests: "test_sweep.Rows.test_l test_sweep.Rows.test_n test_sweep.Rows.test_w test_sweep.Guards test_sweep.Loops"
           - name: pilot
             tests: "test_pilot"
           - name: rest
@@ -96,12 +104,16 @@ jobs:
           spec.loader.exec_module(mod)
           ids = [name for name, _ in mod.find()]
           parts = {
-              "live-commands": "test_live.Commands test_live.Proof",
-              "live-rest": "test_live.Approved test_live.Cage test_live.Collected test_live.Copies test_live.Failures test_live.Guide test_live.Minutes test_live.Slots test_live.Together test_live.Tokens test_live.Told",
+              "live-e": "test_live.Commands.test_e test_live.Proof",
+              "live-h1": "test_live.Commands.test_h1 test_live.Slots",
+              "live-h2": "test_live.Commands.test_h2 test_live.Commands.test_h3 test_live.Commands.test_h4 test_live.Commands.test_h5 test_live.Commands.test_h6 test_live.Commands.test_h7 test_live.Commands.test_h8 test_live.Commands.test_h9 test_live.Minutes",
+              "live-mid": "test_live.Copies test_live.Failures",
+              "live-small": "test_live.Approved test_live.Cage test_live.Collected test_live.Guide test_live.Together test_live.Tokens test_live.Told test_live.Commands.test_o test_live.Commands.test_q test_live.Commands.test_s test_live.Commands.test_the",
               "cleaner-inputs": "test_cleaner.Inputs",
               "cleaner-delivery": "test_cleaner.Factory test_cleaner.Init test_cleaner.Report test_cleaner.Run test_cleaner.Shipped test_delivery",
               "routine": "test_routine",
-              "sweep": "test_sweep",
+              "sweep-a": "test_sweep.Rows.test_h test_sweep.Rows.test_k",
+              "sweep-b": "test_sweep.Rows.test_l test_sweep.Rows.test_n test_sweep.Rows.test_w test_sweep.Guards test_sweep.Loops",
               "pilot": "test_pilot",
               "rest": "test_guides test_onboarding test_outcomes test_run_tests test_validate test_value",
           }
