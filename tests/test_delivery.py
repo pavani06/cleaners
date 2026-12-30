@@ -1445,5 +1445,148 @@ Merge it to accept the correction. Close it without merging to refuse it: this f
                     self.ends("failed", fixer=False)
 
 
+class ProposalSweepAnswers(Proposing):
+    """The rows of the table of failures that need no failing call. -k ProposalSweep runs them too, on any Python."""
+
+    def answers(self, row, where, reply, disposition, writes=(), refs=None):
+        with self.subTest(row, where=where):
+            self.lab.start(refs=refs, twist=replying(where, reply))
+            return self.ends(disposition, writes)
+
+    def step(self, step):
+        """How far the saved intent says it came, and whether the confirming read went out."""
+        self.assertEqual((self.lab.saved()["step"], "number" in self.lab.saved()), (step, step == "pull"))
+        self.assertEqual(self.lab.read()["log"][-1][0], "GET" if step == "pull" else "POST")
+
+    def test_x9_a_read_before_the_intent_that_fails_or_names_another_place_sends_nothing(self):
+        def at(name, **fields):
+            return {"ref": f"refs/heads/{name}", "object": {"type": "commit", "sha": self.lab.base}} | fields
+
+        about = {"full_name": SLUG, "default_branch": "main"}
+        for where, wrong in (
+                ("", [[], {}, less(about, "full_name"), less(about, "default_branch"), about | {"full_name": "x/y"}]),
+                (f"/git/matching-refs/heads/{branch()}", [{}, None, [{}], [at("x")]]),
+                ("/git/ref/heads/main", [[], {}, less(at("main"), "ref"), less(at("main"), "object"), at("other")])):
+            for reply in ((500, {}), (404, {}), (None, None), *((200, data) for data in wrong)):
+                self.answers(f"X9 {reply}", where, reply, "failed")
+                self.assertIsNone(self.lab.saved())
+
+    def test_x10_content_that_github_names_otherwise_or_refuses_asks_for_no_branch(self):
+        for number, where in enumerate(WRITES[:3], 1):
+            for reply in ((201, {"sha": "9" * 40}), (201, {}), (201, []), (422, {}), (None, None)):
+                self.answers(f"X10 {reply}", where, reply, "failed", WRITES[:number])
+                self.step("intent")
+
+    def test_x11_a_branch_that_github_names_otherwise_or_refuses_asks_for_no_pull_request(self):
+        right = {"ref": f"refs/heads/{branch()}", "object": {"type": "commit", "sha": self.lab.proposed()}}
+        for reply in ((201, right | {"ref": "refs/heads/x"}), (201, right | {"object": {"type": "commit", "sha": "9" * 40}}),
+                      (201, {}), (201, []), (422, {}), (None, None)):
+            self.answers(f"X11 {reply}", "/git/refs", reply, "uncertain", WRITES[:4])
+            self.step("intent")
+
+    def test_x12_x13_x14_x17_a_pull_request_that_the_reply_or_the_read_shows_otherwise_is_never_created(self):
+        right = remote_pull(1, branch(), sha=self.lab.proposed())
+        base, head = right["base"], right["head"]
+        wrong = {"base branch": right | {"base": base | {"ref": "other"}},
+                 "base repository": right | {"base": base | {"repo": {"full_name": "x/y"}}},
+                 "branch": right | {"head": head | {"ref": "x"}}, "commit": right | {"head": head | {"sha": "9" * 40}},
+                 "head repository": right | {"head": head | {"repo": {"full_name": "x/One"}}},
+                 "head repository null": right | {"head": head | {"repo": None}},
+                 "no number": less(right, "number"), "no head": less(right, "head"), "no object": ["x"]}
+        for where, rows, bad, step in (("/pulls", ("X12", "X17"), 422, "branch"), ("/pulls/1", ("X14", "X17"), 404, "pull")):
+            for what, reply in {**{what: (201 if where == "/pulls" else 200, data) for what, data in wrong.items()},
+                                "refused": (bad, {}), "500": (500, {}), "no reply": (None, None)}.items():
+                got = self.answers(f"{rows[0]} {what}", where, reply, "uncertain", WRITES)
+                self.step(step)
+                if what == "500":  # and nothing of what cleaner.github says of an issue
+                    self.assertRegex(got["reason"], r"looks \(GitHub answered (GET|POST) with status 500\)$")
+            for what, fields in misplaced(1):
+                self.answers(f"{rows[1]} {what}", where, lambda data: data | fields, "uncertain", WRITES)
+                self.step(step)
+        another = remote_pull(2, branch(), sha=self.lab.proposed())
+        self.answers("X13", "/pulls", (201, another), "uncertain", WRITES)
+        self.step("pull")
+        self.answers("X14 another number", "/pulls/1", (200, another), "uncertain", WRITES)
+
+    def test_x18_a_commit_of_the_right_hash_and_another_tree_or_parent_asks_for_no_branch(self):
+        base, other = {"sha": self.lab.base}, {"sha": "8" * 40}
+        for fields in ({"tree": other}, {"tree": None}, {"parents": [other]}, {"parents": []}, {"parents": [base, other]}):
+            self.answers(f"X18 {fields}", "/git/commits", lambda data: data | fields, "failed", WRITES[:3])
+
+    def test_x19_an_answer_whose_url_names_another_repository_stops_the_send_there(self):
+        away = {"url": "https://api.github.com/repos/Else/Where/git/x"}
+        for where, disposition, writes in (
+                ("", "failed", []), ("/git/ref/heads/main", "failed", []), ("/git/blobs", "failed", WRITES[:1]),
+                ("/git/trees", "failed", WRITES[:2]), ("/git/commits", "failed", WRITES[:3]),
+                ("/git/refs", "uncertain", WRITES[:4])):
+            self.answers("X19", where, lambda data: data | away, disposition, writes)
+        for name in (branch(), branch(n=12)):  # the exact entry, and one of a longer name
+            self.answers(f"X19 {name}", f"/git/matching-refs/heads/{branch()}", lambda data: [data[0] | away], "failed",
+                         refs={name: self.lab.proposed()})
+
+    def test_x20_a_list_with_a_branch_not_asked_for_or_at_no_readable_commit_sends_nothing(self):
+        def at(name, sha=self.lab.proposed(), kind="commit"):
+            return {"ref": f"refs/heads/{name}", "object": {"type": kind, "sha": sha}}
+
+        for row, listed in {"another": [at("other")], "another beside it": [at("other"), at(branch())],
+                            "sha null": [at(branch(), None)], "39 digits": [at(branch(), "1" * 39)],
+                            "a tag": [at(branch(), kind="tag")], "no object": ["x"], "no ref": [{}]}.items():
+            self.answers(f"X20 {row}", f"/git/matching-refs/heads/{branch()}", (200, listed), "failed",
+                         refs={branch(): self.lab.proposed()})
+        self.answers("X20 request 3", "/git/ref/heads/main", (200, at("main", None)), "failed")
+
+    def test_x21_absent_addresses_other_letter_case_and_a_longer_branch_are_no_contradiction(self):
+        def bare(data):
+            if isinstance(data, list):
+                return [bare(one) for one in data]
+            fields = less(data, "url", "html_url", "tree", "parents") if isinstance(data, dict) else None
+            return data if fields is None else {name: bare(value) for name, value in fields.items()}
+
+        def shouted(data):
+            if isinstance(data, list):
+                return [shouted(one) for one in data]
+            return data | {field: data[field].replace(SLUG, SLUG.upper()).replace("https://", "HTTPS://")
+                           for field in ("url", "html_url") if field in data}
+
+        for row, change in (("absent", bare), ("other letter case", shouted)):
+            with self.subTest("X21", addresses=row):
+                self.lab.start(remote_pull(1, "p"), twist=lambda rest, status, data: (status, change(data)))
+                self.ends("created", WRITES)
+        self.lab.start(refs={branch(n=12): self.lab.tips[1]})
+        with self.subTest("X21 -12 for -1"):
+            self.ends("created", WRITES)
+
+    def test_n1_to_n6_the_run_after_a_released_slot_goes_by_what_github_holds(self):
+        def pull(state):
+            return remote_pull(1, branch(), state, sha=self.lab.proposed())
+
+        there = {branch(): self.lab.proposed()}
+        for row, pulls, refs, stands, moved in (
+                ("N1", [], {}, ("created", WRITES), ("created", WRITES)),
+                ("N2", [], there, ("created", ["/pulls"]), ("blocked",)),
+                ("N4", [pull("open")], there, ("reused", [], False), ("reused", [], False)),
+                ("N5", [pull("closed")], there, ("local_only", [], False), ("local_only", [], False)),
+                ("N6", [pull("merged")], there, ("created", WRITES), ("created", WRITES))):
+            for tip, end in zip(self.lab.tips, (stands, moved)):
+                with self.subTest(row, moved=tip != self.lab.tips[0]):
+                    self.lab.start(*pulls, refs=refs | {"main": tip})
+                    self.lab.base = tip
+                    self.ends(*end)
+                    if end == ("blocked",):
+                        self.assertIn(branch(), self.ends(*end)["reason"])  # and so at each later run
+                    self.assertEqual(branch(n=2) in self.lab.read()["refs"], row == "N6")
+        with self.subTest("N1 content that no branch names"):
+            self.lab.start(twist=replying("/git/commits", (None, None)))
+            self.ends("failed", WRITES[:3])
+            self.lab.twist = lambda rest, status, data: (status, data)
+            self.ends("created", WRITES)
+        with self.subTest("N3"):
+            self.lab.start(refs=there)
+            got = self.ends("blocked", fix=lambda line: self.lab.fix(line, {"src/a.py": b"another answer\n"}))
+            self.assertIn(branch(), got["reason"])
+            self.ends("created", WRITES, found=[SECOND])
+            self.assertEqual(self.lab.read()["refs"][branch()], there[branch()])
+
+
 if __name__ == "__main__":
     unittest.main()
