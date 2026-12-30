@@ -777,7 +777,9 @@ USAGE = """usage, with the time of this machine in UTC:
     python3 routine.py clock add <home> <units> <owner/repo> <cleaner> <schedule> <rules hash>
     python3 routine.py clock run|settle <home> <id>
     python3 routine.py clock remove <home> <units> <id>
-    python3 routine.py proof [--daily] <home> <first-day> <revision> <id>..."""
+    python3 routine.py proof [--daily] <home> <first-day> <revision> <id>...
+    python3 routine.py judge <home> <owner/repo> <cleaner> [true|false <code>]
+    python3 routine.py minutes <home> <owner/repo> <cleaner> <kind>=<minutes so far>..."""
 
 
 def _utc():
@@ -1509,6 +1511,125 @@ def _tried(folder, id, clock):
             sum(map(outcomes.by_person, slots.values())))
 
 
+# What the owner says of one pair of the clock: which findings are right, and its minutes. It is in <home>/value/, one file for
+# each pair, which only these commands read and write.
+
+NO_PAIR = "the clock of this home never had this pair"
+SHARED = "another pair of this home gives its notes the same name, so nobody can tell their findings apart"
+NO_ENTRIES = "what you recorded for this pair cannot be read"
+NO_FINDING = "this pair has no finding with this code"
+KINDS = ("saved", "setup", "triage", "recovery", "upkeep")  # as the owner types them; outcomes calls saved `avoided`
+SPENT = f"give each kind once, as <kind>=<minutes so far>, a whole number; the kinds are {', '.join(KINDS)}"
+
+
+def _pair(home, target, name):
+    """(its installs as [(revision, id)], what the names of its notes end with, the name of its entries) of this pair."""
+    def ending(target, name):
+        return f"-{target}-{name}.txt".replace("/", "-")
+    states, pair = Path(home, "state"), (target.lower(), name)
+    rows = [(revision, row["id"], (row["target"].lower(), row["cleaner"]))
+            for revision in ([] if _gone(states) else sorted(os.listdir(states))) for row in _clock_pairs(states / revision)]
+    installs = [(revision, id) for revision, id, other in rows if other == pair]
+    if not installs:
+        raise Refused(NO_PAIR)
+    if any(other != pair and ending(*other) == ending(*pair) for _, _, other in rows):
+        raise Refused(SHARED)
+    return installs, ending(*pair), f"{name},{pair[0].replace('/', ',')}.json"
+
+
+def _found(home, installs, end):
+    """{code: line} of every finding in the notes of these installs, in the order they were first seen, each line the last one.
+
+    The code is of the line with a line end, which no line has, in place of its line number. Only a line with one `: `, the one
+    after that number, is changed so: in any other the number may be part of a name. What follows a note's last line end is
+    still being written.
+    """
+    found, notes = {}, []
+    for revision in {revision for revision, _ in installs}:
+        runs = Path(home, "engine", revision, "runs")
+        notes += [runs / name for name in os.listdir(runs) if name[name.find("-"):].lower() == end]
+    for note in sorted(notes, key=lambda note: note.name):  # which begins with its time
+        for line in note.read_bytes().split(b"\n")[:-1]:
+            same = re.sub(rb":[0-9]+: ", b"\n", line) if line.count(b": ") == 1 else line
+            found[hashlib.sha256(same).hexdigest()[:12]] = line
+    return found
+
+
+def _whole(entries):
+    """Whether these are entries as the commands write them: every key, code, judgment, kind and number."""
+    import outcomes
+    return (isinstance(entries, dict) and entries.keys() == {"judgments", "minutes"}
+            and all(isinstance(part, dict) for part in entries.values())
+            and all(re.fullmatch("[0-9a-f]{12}", code) and isinstance(judgment, list) and len(judgment) == 2
+                    and isinstance(outcomes._instant(judgment[0]), datetime) and isinstance(judgment[1], bool)
+                    for code, judgment in entries["judgments"].items())
+            and all(kind in KINDS and type(number) is int and 0 <= number < 10 ** 9
+                    for kind, number in entries["minutes"].items()))
+
+
+def _entries(folder, file):
+    """What the owner recorded: {"judgments": {code: [time, whether it is false]}, "minutes": {kind: number}}, the last judgment
+    given at the end. Nothing when a listing does not have the file, so no missing-file error passes for that."""
+    if file not in os.listdir(folder):
+        return {"judgments": {}, "minutes": {}}
+    entries = _saved(folder, file, _once_each)
+    if not _whole(entries):
+        raise Refused(NO_ENTRIES)
+    return entries
+
+
+def _recorded(home, file):
+    """_entries without a change, from a home that may have none."""
+    if _gone(Path(home, "value")):
+        return {"judgments": {}, "minutes": {}}
+    with _opened(Path(home, "value"), os.O_RDONLY | os.O_DIRECTORY) as folder:
+        return _entries(folder, file)
+
+
+@contextlib.contextmanager
+def _recording(home, file):
+    """The entries, saved when the block ends and as they were when it raises."""
+    os.makedirs(Path(home, "value"), 0o700, exist_ok=True)
+    with _opened(Path(home, "value"), os.O_RDONLY | os.O_DIRECTORY) as folder, _locked(folder, fcntl.LOCK_EX):
+        entries = _entries(folder, file)
+        yield entries
+        _save(folder, file, entries)
+
+
+def judge(home, target, name, clock, verdict=None, code=None):
+    """List the pair's findings or, with a verdict, true or false, record it for the one with this code. Returns the lines to
+    print. The list has text of the target, so it is for the owner's screen alone."""
+    def said(judgment):
+        return "false" if judgment[1] else "true"
+    installs, end, file = _pair(home, target, name)
+    found = _found(home, installs, end)
+    if verdict:
+        if code not in found and code not in _recorded(home, file)["judgments"]:  # before the folder is made
+            raise Refused(NO_FINDING)
+        with _recording(home, file) as entries:
+            before = entries["judgments"].pop(code, None)  # one that is given again goes to the end
+            entries["judgments"][code] = [_now(clock).isoformat(), verdict == "false"]
+        return [f"{code} {verdict}" + (f", was {said(before)}" if before else "")]
+    judged = _recorded(home, file)["judgments"]
+    left = [code for code in found if code not in judged]
+    lines = [f"{code} {said(judged[code]) if code in judged else '-'} "
+             + "".join(c if c.isprintable() else ascii(c)[1:-1] for c in found[code].decode("utf-8", "surrogateescape"))
+             for code in [*(code for code in judged if code in found), *left]]
+    return [*lines, f"{len(left)} still to judge"]
+
+
+def minutes(home, target, name, spent):
+    """Record the pair's minutes so far, each of spent as <kind>=<number>. Returns the lines to print."""
+    given = dict(word.split("=") for word in spent if re.fullmatch(rf"({'|'.join(KINDS)})=[0-9]{{1,9}}", word))
+    if len(given) != len(spent):
+        raise Refused(SPENT)
+    _, _, file = _pair(home, target, name)
+    with _recording(home, file) as entries:
+        before = dict(entries["minutes"])
+        entries["minutes"] |= {kind: int(number) for kind, number in given.items()}
+    return [f"{kind} {entries['minutes'][kind]}, was {before.get(kind, 'unknown')}" for kind in given]
+
+
 UNREAD = "a state of this home could not be read"
 WORDS = (*DISPOSITIONS, "missed", "due", "running", "interrupted")  # the states of a slot, as status has them
 
@@ -1687,6 +1808,10 @@ def main(argv):
                 print(json.dumps(status(state, _utc), indent=2))
             case ["value", state, id, repo, records]:
                 print(json.dumps(value(state, id, _utc, repo, json.loads(Path(records).read_text(encoding="utf-8"))), indent=2))
+            case ["judge", home, target, name] | ["judge", home, target, name, "true" | "false", _]:
+                print(*judge(home, target, name, _utc, *argv[5:]), sep="\n")
+            case ["minutes", home, target, name, _, *_]:
+                print(*minutes(home, target, name, argv[5:]), sep="\n")
             case ["pause", state, id]:
                 pause(state, id)
             case ["resume", state, id]:
