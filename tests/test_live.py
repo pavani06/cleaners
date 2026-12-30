@@ -1429,6 +1429,18 @@ class Minutes(Rows):
                 self.assertFalse((host.book / "called").exists(), "a git command")  # before the look, which has its own
                 self.same(host.look(ended), end | {"exit": ["returned", 1], "out": [], "err": ["<id> is retired"]})
 
+    def test_e10_another_revision_installs_the_pair_before_clock_add_has_the_lock(self):
+        with contextlib.closing(Installs()) as host:
+            source, another = host.second()
+            self.assertEqual(host.left(host.command("engine", host.home, source, another))["exit"], ["returned", 0])
+            look = host.left(self.meanwhile(host, host.add(), host.add(revision=another)))
+            self.assertEqual((look["exit"], look["out"], look["err"]), (
+                ["returned", 1], [], ["another revision has this pair; give `clock remove` there first"]))
+            pairs = [(revision, pair["cleaner"]) for revision in (host.version, another)
+                     for pair in routine._clock_pairs(host.home / "state" / revision)]
+            self.assertEqual(pairs, [(host.version, "docs-refs"), (another, "look")])
+            self.assertEqual((len(os.listdir(host.units)), sorted(os.listdir(host.place))), (2, sorted(["lock", another])))
+
     def test_m6_the_program_is_not_at_its_revision(self):
         def another(host):
             host.git(host.tool, "commit", "-qm", "another", "--allow-empty")
@@ -3118,6 +3130,56 @@ class Commanding(Failing):
 HOWS = FileNotFoundError, RuntimeError, KILL
 
 
+def page(data, table, which=None):
+    """(start, end) in this database of the page with the table's rows, or of the first (0) or the last (-1) of several."""
+    size = int.from_bytes(data[16:18], "big")
+    with contextlib.closing(sqlite3.connect(":memory:")) as db:
+        db.deserialize(data)
+        number, = db.execute("SELECT rootpage FROM sqlite_master WHERE name = ?", (table,)).fetchone()
+
+    def number_at(place, length):
+        return int.from_bytes(data[place:place + length], "big")
+    start = (number - 1) * size
+    if which is not None:  # the root has the numbers of the others, the last one apart
+        assert data[start] == 5, f"{table} has one page"
+        start = (number_at(start + 8 if which else start + number_at(start + 12, 2), 4) - 1) * size
+    assert data[start] == 13 and number_at(start + 3, 2), f"no rows of {table}"
+    return start, start + size
+
+
+def harm(file, how, which=None):
+    """Take this state away, or damage it: how is what is there instead, or the table whose page is zeros. Returns what mends it."""
+    whole = file.read_bytes()
+
+    def write(data):
+        file.write_bytes(data)
+        file.chmod(0o600)
+    if how in ("pairs", "clocks", "slots", "starts"):
+        start, end = page(whole, how, which)
+        write(whole[:start] + bytes(end - start) + whole[end:])
+
+        def mend():
+            """That page alone, because a command may have changed the others."""
+            now = file.read_bytes()
+            assert not any(now[start:end]), "a command wrote in the damaged page"
+            write(now[:start] + whole[start:end] + now[end:])
+        return mend
+    if how == "absent":
+        file.unlink()
+    else:
+        write({"empty": b"", "no database": b"no database", "cut": whole[:len(whole) // 2]}[how])
+    return lambda: write(whole)
+
+
+def earlier(file, id):
+    """120 earlier rows of this pair in slots and in starts, so that each has several pages."""
+    slots = [f"{datetime.fromordinal(datetime(2026, 7, 1).toordinal() + day):%Y-%m-%d}T18:00:00+00:00" for day in range(120)]
+    with contextlib.closing(sqlite3.connect(file)) as db, db:
+        db.executemany("INSERT INTO slots (pair, slot, state, transmission) VALUES (?, ?, 'noop', 'not_sent')",
+                       [(id, slot) for slot in slots])
+        db.executemany("INSERT INTO starts VALUES (?, ?, ?, ?, 'live', 1, 0, 1, NULL)", [(id, slot, slot, "a" * 40) for slot in slots])
+
+
 class Commands(Rows):
     """H: the commands that install and remove, on a home with another pair, which every look shows."""
 
@@ -3410,6 +3472,300 @@ class Commands(Rows):
                     out, err = ((host.book / name).read_text(encoding="utf-8").splitlines() for name in ("stdout", "stderr"))
                     self.assertEqual((end, out[-1:], err), (("returned", 1), [] if said else [routine.UNREAD], said))
                     self.assertEqual(changed(pilot.tree(host.home) | pilot.tree(host.units), before), [])
+
+    # Table Q of the record 2.3r: a state that is absent or cannot be read, or one page of one of its tables
+
+    STATES = "absent", "empty", "no database", "cut", "pairs", "clocks", "slots", "starts"
+    # (the command, its exit code, output and requests on a whole state, its end for each of the states). `done` is the end on a
+    # whole state, so under a table it means that the command does not read it. The other ends are in the test.
+    DAMAGED = {
+        "Q1": ("add", 0, ["<look 2>"], "FETCH", "new empty error error error error done done"),
+        "Q1, the lookup": ("lookup", 1, [], "FETCH", "done empty error error error error done done"),
+        "Q2": ("another pin", 0, ["<look 1>"], "FETCH", "new empty error error error error done done"),
+        "Q3": ("add beside", 0, ["<look 2>"], "FETCH", "done empty error error error error done done"),
+        "Q3, the pair itself": ("add itself beside", 1, [], "", "- empty error error error error done done"),
+        "Q4": ("run", 0, ["2026-12-02T19:00:00+00:00 created: the destination confirms the report"], "FETCH GET GET POST GET",
+               "none empty error error error error fetched fetched"),
+        "Q5": ("settle", 0, ["2026-12-02T19:00:00+00:00 created: the destination confirms the report"], "GET",
+               "none empty error error error done error read"),
+        "Q6": ("remove", 0, [], "", "stranger empty error error error error error done"),
+        "Q7": ("status", 0, None, "", "none empty error error error done error done"),
+        "Q8": ("pause", 0, [], "", "none empty error error error done done done"),
+        "Q9": ("resume", 0, [], "", "none empty error error error done done done"),
+        "Q10": ("retire", 0, [], "", "none empty error error error done error done"),
+        "Q11": ("proof", 1, None, "", "days unread unread unread unread unread unread unread"),
+        "Q12": ("proof --daily", 1, None, "", "days unread unread unread unread unread unread unread")}
+
+    def prepares(self, host, command):
+        """The act of this command of table Q, on a home that is ready for it."""
+        def main(*args):
+            def act():
+                routine._utc = pilot.at(3)
+                return routine.main(["routine.py", *map(str, args)])
+            return act
+        if command in ("add", "lookup"):
+            return host.add(pin="0" if command == "lookup" else None)
+        if command == "settle":
+            self.uncertain(host)
+            host.there(host.issue())
+            return host.command("settle", host.home, host.id, day=3)
+        if command == "remove":
+            return self.removal(host)
+        if command != "add beside":
+            host.installed()
+        if command.endswith("beside"):
+            self.works(host, self.engine(host))
+            return host.add(revision=host.another)
+        if command == "another pin":
+            host.push({".cleaners.toml": (host.remote / ".cleaners.toml").read_text(encoding="utf-8") + "# more\n"})
+            return host.add()
+        if command == "run":
+            host.push({"a.md": "bad\n"})
+            return host.run()
+        if command.startswith("proof"):
+            return main(*command.split(), host.home, "2026-12-02", host.version, host.id)
+        if command == "resume":
+            routine.pause(host.state, host.id)
+        return main(command, host.state, *([] if command == "status" else [host.id]))
+
+    def harmed(self, host, act, how=None, which=None):
+        """(the look after act on a state with this harm, once it is mended, the names in the home and the units that act
+        changed). An id that act printed and nobody knew is <look 2>. how=new leaves the state that act made."""
+        def trees():
+            return {f"{root.name}/{name}": file for root in (host.home, host.units) if root.exists()
+                    for name, file in pilot.tree(root).items()}
+        mend = harm(host.state / "routine.db", "absent" if how == "new" else how, which) if how else lambda: None
+        before = trees()
+        end = sweeping.apart(lambda: host.apart(act), host.out)
+        names = changed(trees(), before)
+        for line in (host.book / "stdout").read_text(encoding="utf-8").splitlines():
+            if re.fullmatch("[0-9a-f]{32}", line):
+                host.words.setdefault(line, "<look 2>")
+        if how != "new":
+            mend()
+        return host.look(end), names
+
+    @staticmethod
+    def after(first, more):
+        """The look more, with what the look first asked for and started before it."""
+        return more | {"requests": first["requests"] + more["requests"], "detectors": first["detectors"] + more["detectors"]}
+
+    def test_q_each_command_and_each_state(self):
+        for row, (command, code, out, asks, ends) in self.DAMAGED.items():
+            days = [*(f"pair 1 2026-12-{day:02} {Proof.NONE}" for day in range(2, 9)), "0 of 7 complete"]
+            if "--daily" in command:
+                days = ["-: 0 of 1 ended with nothing pending; 0 of 7 days complete"]
+            says = {"none": ([], [routine.NO_STATE]), "days": (days, []), "unread": ([*days, routine.UNREAD], []),
+                    "empty": ([], ["the routine state in this folder is empty, so nothing is known of it"]),
+                    "stranger": ([], ["'<look 1>' does not belong to the clock"])}
+            with contextlib.closing(Commanding(lambda host: self.prepares(host, command))) as stage:
+                host, act = stage.host, stage.acting
+                if command.endswith("beside"):
+                    stage.kept[host.home / "state" / host.another] = False
+                before = host.look()
+                whole, again = self.harmed(host, act)[0], self.harmed(host, act)[0]
+                asked = [request[0] for request in whole["requests"][len(before["requests"]):]]
+                self.assertEqual((whole["exit"], asked), (["returned", code], asks.split()), row)
+                if out is not None:
+                    self.assertEqual(whole["out"], out, row)
+                more = whole | {key: whole[key][len(before[key]):] for key in ("requests", "detectors")}
+                for state, end in zip(self.STATES, ends.split()):
+                    if end == "-":  # in test_q3_the_pair_itself_beside_a_state_that_is_absent
+                        continue
+                    with self.subTest(row, command=command, state=state, end=end):
+                        stage.reset()
+                        if end == "new":
+                            none = before | {"pairs": [], "clocks": [], "slots": {}, "starts": {}, "writes": {}}
+                            look, _ = self.harmed(host, act, "new")
+                            self.same(host.plainly(look), host.installs(none, 2)[4])
+                            self.assertEqual((look["exit"], look["out"], look["requests"]), (
+                                ["returned", 0], ["<look 2>"], [*before["requests"], host.fetch()]))
+                            continue
+                        look, names = self.harmed(host, act, state)
+                        if end == "done":
+                            self.same(look, whole)
+                            if state != "absent":  # there the state that act saw is not the one that is back
+                                self.same(self.harmed(host, act)[0], again)
+                            continue
+                        said = says.get(end, ([], ["DatabaseError; read `status` before you go on"]))
+                        stays = copy.deepcopy(before) | {"exit": ["returned", 1], "out": said[0], "err": said[1]}
+                        if end == "fetched":
+                            host.fetched(stays)
+                            stays["files"]["<root>/home/state/<version>/<look 1>.lock"] = ["0o600", ""]
+                            own = f"home/{host.copy.relative_to(host.home)}", f"home/state/{host.version}/{host.id}.lock"
+                            self.assertIn(own[1], names)
+                            names = [name for name in names if not name.startswith(own) and name != f"home/state/{host.version}"]
+                        if end == "read":
+                            stays["requests"] += host.reads([host.issue()], saved=True)
+                        self.assertEqual(names, [])
+                        self.same(look, stays)
+                        self.same(self.harmed(host, act)[0], self.after(look, more))
+
+    def test_q3_the_pair_itself_beside_a_state_that_is_absent(self):
+        with contextlib.closing(Installs()) as host:
+            act = self.prepares(host, "add itself beside")
+            mend, old = harm(host.state / "routine.db", "absent"), host.id
+            end, (new,), err = self.said(host, act)
+            self.assertEqual((end, err), (("returned", 0), []))
+            mend()
+            host.push({"a.md": "bad\n"})
+            ends = [self.said(host, host.command("run", host.home, id, time="19:00", revision=revision))
+                    for id, revision in ((old, host.version), (new, host.another))]
+            self.assertEqual(ends, [(("returned", 0), [f"2026-12-02T19:00:00+00:00 {state}: {SAID[state]}"], [])
+                                    for state in ("created", "reused")])
+            self.assertEqual(sum(request[0] == "POST" for request in host.hub.read()["log"]), 1)
+
+    def test_q_a_page_that_has_only_rows_of_another_pair(self):
+        for command, tables in (("run", ("slots", "starts")), ("settle", ("starts",)), ("remove", ("slots",)),
+                                ("retire", ("slots",))):
+            def prepare(host):
+                earlier(host.state / "routine.db", host.first)
+                return self.prepares(host, command)
+            with contextlib.closing(Commanding(prepare)) as stage:
+                whole, _ = self.harmed(stage.host, stage.acting)
+                self.assertEqual(whole["exit"], ["returned", 0])
+                for table in tables:
+                    with self.subTest(command, table=table):
+                        stage.reset()
+                        self.same(self.harmed(stage.host, stage.acting, table, 0)[0], whole)
+
+    def test_q13_a_page_that_has_only_old_rows_of_the_pair(self):
+        with contextlib.closing(Host(name="look")) as host:
+            earlier(host.state / "routine.db", host.id)
+            before, run = host.look(), host.run()
+
+            def proof():
+                routine._utc = pilot.at(2, "18:30")
+                return routine.main(["routine.py", "proof", "--daily", str(host.home), "2026-12-02", host.version, host.id])
+            unread = ["-: 0 of 1 ended with nothing pending; 0 of 7 days complete", routine.UNREAD]
+            with self.subTest("the last page"):
+                look, names = self.harmed(host, run, "starts", -1)
+                stays = host.not_taken(before) | {"exit": ["returned", 1], "out": [],
+                                                  "err": ["DatabaseError; read `status` before you go on"]}
+                stays["files"]["<root>/home/state/<version>/<id>.lock"] = ["0o600", ""]
+                self.same(look, stays)
+                self.assertNotIn(f"home/state/{host.version}/routine.db", names)
+                before = look
+            with self.subTest("the first page"):
+                def proves(before):
+                    look, names = self.harmed(host, proof, "starts", 0)
+                    self.same(look, before | {"exit": ["returned", 1], "out": unread, "err": []})
+                    self.assertEqual(names, [])
+                proves(before)
+                first, _ = self.harmed(host, run, "starts", 0)
+                self.same(first, host.created(before))
+                again, _ = self.harmed(host, run, "starts", 0)
+                end = host.not_taken(first)
+                end["requests"][-1][4] = True  # this slot's report is there by the second fetch
+                self.same(again, end)
+                proves(again)
+                self.assertNotIn(routine.UNREAD, self.harmed(host, proof)[0]["out"])  # mended
+
+    # Table O of the record 2.3r: the folder at the path of the copy
+
+    STAY, NOT_OURS = "lookup:moved add:moved run:moved remove:stays", "lookup:not-ours add:not-ours"
+    FOLDERS = (  # (row, folder, whether the id is active, None for a home of its own, each command with its end, in this order)
+        ("O1", "own", True, "lookup:hash add:same run:noop remove:gone"),
+        ("O2", "a clone", True, STAY), ("O2", "no refs", True, STAY), ("O3", "the right refs", True, STAY),
+        ("O4", "a spare", True, STAY),
+        ("O5", "no tip", True, f"{NOT_OURS} run:not-ours remove:gone"),
+        ("O5", "a commit", True, f"{NOT_OURS} run:not-ours remove:gone"),
+        ("O6", "own", False, "lookup:hash remove:stays add:new"),
+        ("O7", "a clone", False, f"{NOT_OURS} remove:stays"), ("O7", "no refs", False, f"{NOT_OURS} remove:stays"),
+        ("O8", "the right refs", False, f"{NOT_OURS} remove:stays"),
+        ("O9", "a spare", False, "lookup:hash remove:stays add:new"),
+        ("O10", "no tip", False, f"{NOT_OURS} remove:stays"), ("O10", "a commit", False, f"{NOT_OURS} remove:stays"),
+        ("O11", "a spare of another pair", True, STAY),
+        ("O11", "a spare of another pair", False, "lookup:hash remove:stays add:new"),
+        ("O12", "cut", None, "lookup:hash remove:gone"), ("O12", "cut, no tip", None, f"{NOT_OURS} remove:gone"),
+        ("O12", "of an older id", None, "lookup:hash remove:gone"), ("O12", "of an older id", None, "add:new"))
+
+    def puts(self, host, kind, active):
+        """Put this folder at the path of look's copy. Returns the id that `clock remove` gets, which is active or was removed."""
+        path, spare, lookup = host.copy, host.book / "spare", host.add(pin="0")
+        if kind.startswith("cut"):
+            id = self.cut(host, 1)
+        elif kind == "of an older id":
+            id = host.installed()
+            path.rename(spare)
+            self.works(host, host.remove(id))
+            self.works(host, host.remove(host.installed()))
+            spare.rename(path)
+        else:
+            if kind == "a spare of another pair":
+                two = host.target("two", "team/two")
+                host.commit(two, {".cleaners.toml": (host.remote / ".cleaners.toml").read_text(encoding="utf-8"), "a.md": "two\n"})
+                (host.book / "github.com/team/two.git").symlink_to(two)
+                host.left(host.add(pin="0", target="team/two"))
+                (host.place.with_name("two") / host.version).rename(spare)
+            elif kind == "a spare":
+                host.left(lookup)
+                path.rename(spare)
+            id = host.installed()
+            if kind in ("a clone", "no refs", "the right refs"):
+                host.replaced(kind)
+                path.rename(spare)
+                (host.book / "aside").rename(path)
+            if not active:
+                self.works(host, host.remove(id))
+            if spare.exists():
+                if active:
+                    path.rename(host.book / "aside")
+                spare.rename(path)
+            elif not active:
+                host.left(lookup)
+        if kind.endswith("no tip"):
+            host.git(path, "update-ref", "-d", "refs/cleaners/tip")
+        if kind == "a commit":
+            host.git(path, "commit", "-qm", "own", "--allow-empty")
+        host.words |= {host.first: "<earlier id>", id: "<id>"}
+        return id
+
+    def test_o_each_folder_at_the_path_of_the_copy(self):
+        for row, kind, active, steps in self.FOLDERS:
+            with contextlib.closing(Installs()) as host:
+                id, aside = self.puts(host, kind, active), host.book / "aside"
+                self.assertEqual(aside.exists(), steps == self.STAY, row)
+                for step in steps.split():
+                    with self.subTest(row, folder=kind, active=active, step=step):
+                        command, end = step.split(":")
+                        if (host.copy / "a.md").exists():  # not in the repository without refs, which has a file of its own
+                            (host.copy / "a.md").write_text("mine\n", encoding="utf-8")
+                        (host.copy / ".git/index.lock").touch()
+                        before, number = host.look(), len(host.ids()) + 1
+                        folders = [folder for folder in (host.copy, aside) if folder.exists()]
+                        trees = list(map(pilot.tree, folders))
+                        look = host.left({"lookup": host.add(pin="0"), "add": host.add(), "run": host.run(),
+                                          "remove": host.remove(id, day=4, time="20:00")}[command])
+                        if command == "run":
+                            self.same(look, {
+                                "noop": lambda: host.noop(before),
+                                "moved": lambda: host.not_started(before, routine.MOVED, fetch="no fetch"),
+                                "not-ours": lambda: host.early(before, "blocked", routine.NOT_OURS, fetch="no fetch")}[end]())
+                        else:
+                            says = {"hash": f"{routine.UNPINNED}: at commit <tip> its hash is {host.hash()}",
+                                    "moved": routine.MOVED, "not-ours": routine.NOT_OURS}.get(end)
+                            prints = {"same": ["<id>"], "new": [f"<look {number}>"]}.get(end, [])
+                            self.assertEqual((look["exit"], look["out"], look["err"], look["half"]), (
+                                ["returned", int(says is not None)], prints, [says] if says else [], []))
+                            self.assertEqual(look["requests"][len(before["requests"]):],
+                                             [host.fetch()] if end in ("hash", "same", "new") else [])
+                            stays = copy.deepcopy(before)
+                            if end in ("hash", "same"):
+                                host.fetched(stays)
+                            elif end == "new":
+                                stays = host.installs(before, number)[4]
+                            elif command == "remove":
+                                if active:
+                                    stays = host.removes(before, "<id>")[5]
+                                for kind_of_unit in ("timer", "service"):  # there still after a cut
+                                    stays["files"].pop(f"<root>/units/cleaners-<id>.{kind_of_unit}", None)
+                                stays["copy"] = None if end == "gone" else before["copy"]
+                            self.same(host.plainly(look), host.plainly(stays))
+                        for folder, tree in zip(folders, trees):
+                            if folder == aside or end in ("moved", "not-ours", "stays"):
+                                self.assertEqual(changed(pilot.tree(folder), tree), [])
+                        self.assertEqual(host.copy.exists(), end != "gone")
 
     def test_e4_clock_add_where_another_folder_is(self):
         for how in ("the right refs", "no refs", "a link"):
