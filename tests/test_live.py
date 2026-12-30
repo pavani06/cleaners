@@ -3477,12 +3477,14 @@ class Commands(Rows):
                 with self.subTest(name):
                     moved.rename(aside)
                     change()
-                    self.refuses(host, host.add(), routine.NOT_OURS)
-                    if moved.is_dir() and not moved.is_symlink():
-                        moved.rmdir()
-                    else:
-                        moved.unlink(missing_ok=True)
-                    aside.rename(moved)
+                    try:
+                        self.refuses(host, host.add(), routine.NOT_OURS)
+                    finally:
+                        if moved.is_dir() and not moved.is_symlink():
+                            moved.rmdir()
+                        else:
+                            moved.unlink(missing_ok=True)
+                        aside.rename(moved)
             with self.subTest("it cannot be read"):
                 mark.chmod(0)
                 self.refuses(host, host.add(), routine.NOT_OURS)
@@ -3516,7 +3518,7 @@ class Commands(Rows):
                 look = host.left(add)
                 self.assertEqual((look["exit"], len(look["err"])), (["returned", 1], 1))
                 self.assertRegex(look["err"][0], "does not tell the birth time of a folder$")
-            self.assertEqual(host.far(), (False, 0, 0, 0))
+            self.assertEqual(host.far()[1:], (0, 0, 0))
 
     def test_e10_clock_add_of_a_new_pair_where_a_state_cannot_be_read(self):
         with contextlib.closing(Installs()) as host:
@@ -3527,6 +3529,7 @@ class Commands(Rows):
                 file = state / "routine.db"
                 for name, data in (("empty", b""), ("damaged", b"no database"), ("cut", whole[:len(whole) // 2])):
                     with self.subTest(name, own=state == host.state):
+                        shutil.rmtree(host.home / "pairs/look", ignore_errors=True)  # a row that failed may have made it
                         file.write_bytes(data)
                         before = pilot.tree(host.home)
                         end, out, err = self.said(host, host.add())

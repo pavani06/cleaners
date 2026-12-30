@@ -513,7 +513,7 @@ def enroll(state, repo, cleaner, schedule, clock, clocked=None):
         opened.callback(os.close, target)
         identity = _identity(target)
         if not identity:
-            raise Refused(f"the file system of {repo} does not tell the birth time of a folder")
+            raise Refused(f"the file system of {repo} {NO_BIRTH}")
         if reason := _refusal(target, cleaner, schedule):
             raise Refused(f"cannot enroll {cleaner} for {repo}: {reason}")
         if parent is not None:
@@ -757,6 +757,8 @@ NOT_OURS = "the copy of the target is not as the clock left it"
 STALE = "the copy of the target could not be brought up to date"
 UNPINNED = "the rules file is not the approved one"
 BUSY = "another run of this pair is going on"
+NO_BIRTH = "does not tell the birth time of a folder"
+MARK = "cleaners-copy"  # in the .git of a copy that `clock add` made, where no clone takes it: the identity of that very folder
 NO_REPORT = "no saved report for this slot; look at the destination before you acknowledge it"
 REASONS = {"noop": "nothing to report", "local_only": "the findings are in the local notes",
            "created": "the destination confirms the report", "reused": "the destination already had this report",
@@ -1109,14 +1111,26 @@ def _copy_git(copy, lock, *args, limit=None, env=None):
     return os.fsdecode(printed)
 
 
-def _refresh(copy, target, token, lock, folder=None):
+def _marked(copy):
+    """The identity of the folder at this path when its .git has the mark of that very folder, else None. Follows no link."""
+    with contextlib.suppress(OSError), contextlib.ExitStack() as opened:  # a mark that cannot be read is none
+        folder = opened.enter_context(_opened(copy, HANDLE | os.O_NOFOLLOW))
+        git = opened.enter_context(_opened(".git", HANDLE | os.O_NOFOLLOW, folder))
+        mark = opened.enter_context(_opened(MARK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, git))  # a pipe would block
+        identity = _identity(folder)
+        if identity and os.read(mark, 1000) == identity.encode():
+            return identity
+    return None
+
+
+def _refresh(copy, target, token, lock, folder):
     """Bring the engine's copy to the tip of the default branch of target, an owner/repo. Returns why it must not, or None.
 
     refs/cleaners/tip is where the last whole refresh left the copy, and refs/cleaners/next what the last fetch got. folder is
-    the identity of an enrolled copy. Nothing changes before all of them say that it is the engine's. Any error means that
-    the copy may be behind.
+    the identity of the copy, as its enrollment or its mark has it. Nothing changes before all of them say that it is the
+    engine's. Any error means that the copy may be behind.
     """
-    if folder and not _same(copy, folder):
+    if not _same(copy, folder):
         return MOVED
     refs = dict(line.split() for line in _copy_git(
         copy, lock, "for-each-ref", "--format=%(refname) %(objectname)", "refs/cleaners/").splitlines())
@@ -1210,8 +1224,9 @@ def clock_run(home, id, clock, destination=None):
         return scheduled(state, id, clock, revision, clocked["pin"], clocked["target"], stop, destination)
 
 
-# The host's commands. Each holds one lock from before its first look to its end, and git gets it too. What is half made or
-# half removed has a name that nothing reads, `part` for a folder and `*.new` for a file, until one rename.
+# The host's commands. Each holds one lock from before the first look that counts to its end, and git gets it too. What is
+# half made or half removed has a name that nothing reads, `part` for a folder and `*.new` for a file, until one rename. A copy
+# is the engine's when it is the very folder that its active id enrolled or, with no active id, when it has the mark of itself.
 
 HOME_BUSY = "another command is changing this home"
 
@@ -1296,7 +1311,8 @@ def clock_add(home, units, target, name, schedule, pin, clock):
 
     pin is the approved hash of the target's rules file. Another one than the tip's is refused, and the refusal says what the
     tip has. units is the folder of the person's systemd units; nothing here turns them on. Given again, it finishes an
-    install that was cut, or changes the pin of the same id. Another schedule needs `clock remove` first.
+    install that was cut, or changes the pin of the same id. Another schedule needs `clock remove` first. A folder in the
+    place of the copy that is not the engine's is refused and stays as it is.
     """
     import cleaner
     _parse(schedule)
@@ -1308,19 +1324,26 @@ def clock_add(home, units, target, name, schedule, pin, clock):
     # Small letters, so that two spellings of a repository are one pair.
     states, place = home / "state", home / "pairs" / name / target.lower()
     copy, part = place / revision, place / "part"
+
+    def enrolled():
+        """(revision, pair) for each of the clock's pairs in this home. Refused when a state there cannot be read."""
+        return [(other, pair) for other in ([] if _gone(states) else sorted(os.listdir(states)))
+                for pair in _clock_pairs(states / other)]
     os.makedirs(place, exist_ok=True)
     with _alone(place / "lock") as lock:
         os.makedirs(states, exist_ok=True)
-        folder = None  # the identity of the copy, when this pair is enrolled
-        for other in sorted(os.listdir(states)):
-            for pair in _clock_pairs(states / other):
-                if pair["retired"] or (pair["cleaner"], pair["target"].lower()) != (name, target.lower()):
-                    continue
-                if other != revision:
-                    raise Refused("another revision has this pair; give `clock remove` there first")
-                if pair["schedule"] != schedule:
-                    raise Refused("this pair has another schedule; give `clock remove` first")
-                folder = pair["folder"]
+        folder, others = None, set()  # the identity of the copy, when this pair is enrolled, and those of the other pairs
+        for other, pair in enrolled():
+            if pair["retired"]:
+                continue
+            if (pair["cleaner"], pair["target"].lower()) != (name, target.lower()):
+                others.add(pair["folder"])
+                continue
+            if other != revision:
+                raise Refused("another revision has this pair; give `clock remove` there first")
+            if pair["schedule"] != schedule:
+                raise Refused("this pair has another schedule; give `clock remove` first")
+            folder = pair["folder"]
         cleaner.CAGED = True
         if any(found != expected for _, expected, found in cleaner.run_cases(name)):
             raise Refused(f"the planted cases of {name} do not pass in a cage on this machine")
@@ -1331,9 +1354,16 @@ def clock_add(home, units, target, name, schedule, pin, clock):
                 _copy_git(place, lock, "init", "--quiet", "part")
                 _copy_git(part, lock, "remote", "add", "origin", f"https://github.com/{target}.git")
                 _fetch(part, target, token, lock)
+                with _opened(part, HANDLE) as made, _opened(".git", os.O_RDONLY | os.O_DIRECTORY, made) as git:
+                    if not (identity := _identity(made)):
+                        raise Refused(f"the file system of <home> {NO_BIRTH}")
+                    _save(git, MARK, identity, str)
                 os.rename(part, copy)
-            elif refusal := _refresh(copy, target, token, lock, folder):
-                raise Refused(refusal)
+            else:
+                if not folder and (not (folder := _marked(copy)) or folder in others):
+                    raise Refused(NOT_OURS)
+                if refusal := _refresh(copy, target, token, lock, folder):
+                    raise Refused(refusal)
         except (cleaner.Refused, subprocess.TimeoutExpired):
             raise Refused(STALE) from None
         commit = _copy_git(copy, lock, "rev-parse", "HEAD").strip()
