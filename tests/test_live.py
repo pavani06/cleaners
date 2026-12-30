@@ -124,6 +124,11 @@ class Popen(subprocess.Popen):
             self.host.came_back(self.host.git(self.args[2], "rev-parse", "refs/cleaners/next"))
         return done
 
+    def __exit__(self, kind, *error):
+        if kind:  # the program has killed it. One that it left alive stays here, and the trial hangs
+            self.send_signal(signal.SIGSTOP)
+        super().__exit__(kind, *error)
+
 
 class Host(pilot.Base):
     """The fixture, not a test: a home with one pair, enrolled the day before at report with issue = 1, whose copy is at the
@@ -3128,7 +3133,7 @@ class Commanding(Failing):
     def note(self):
         signal.alarm(120)
         return {"within": self.within(), "far": self.host.far(), "engine": sorted(os.listdir(self.host.home / "engine")),
-                "token": routine._token(self.host.home)}
+                "token": routine._token(self.host.home), "locked": any((self.host.copy / ".git").rglob("*.lock"))}
 
     def reset(self):
         """A folder that is still there stays, because an enrollment knows it by its birth time. A copy that a trial removed is
@@ -3470,8 +3475,16 @@ class Commands(Rows):
         return host.add(day=3)
 
     def test_h11_clock_add_on_a_pair_with_an_uncertain_slot(self):
-        self.assertEqual(self.sweep(self.uncertain, lambda host, before: {self.KEYS[4]: host.plainly(before)},
-                                    hows=(FileNotFoundError, KILL)), [])
+        def prepare(host):
+            act = self.uncertain(host)
+            (host.copy / ".git/index.lock").touch()  # a killed git left it
+            return act
+
+        def rows(host, before):
+            row = host.plainly(before)
+            return {(self.KEYS[4], True): row, (self.KEYS[4], False): row | {"copy": row["copy"] | {"locks": []}}}
+        self.assertEqual(self.sweep(prepare, rows, lambda note: (note["far"], note["locked"]), hows=(FileNotFoundError, KILL)),
+                         [("routine._refresh", "unlink")])
 
     def test_h11_a_state_is_made_anew_only_when_there_is_none(self):
         with contextlib.closing(Installs()) as host:
