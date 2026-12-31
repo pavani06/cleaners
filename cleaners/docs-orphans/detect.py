@@ -37,12 +37,13 @@ for page in reached:  # the list grows as the walk goes
     links = {linked(page, angled or plain) for angled, plain in LINK.findall(text)}
     names = set()
     for between in re.split("`+", text)[1:-1]:  # what stands between two runs of backticks, in a code span or not
-        # As GitHub shows a span: a line break with the next line's indent is one space, and one space leaves each end
-        # only when both ends have one. shortcut: GitHub keeps the indent of a quote's line that has no mark and of a
-        # list item's line indented less than its text; read it so too if a repo wraps a name there.
-        shown = re.sub("^ (.*) $", r"\1", re.sub("\n[ \t]*", " ", between))
+        # As GitHub shows a span: a line break is one space, and one space leaves each end only when both ends have
+        # one. It drops the next line's indent, but keeps it on a lazy line, one with less indent than its list item's
+        # text or without its quote mark. Nothing here tells which line is lazy, so both readings count. shortcut:
+        # under another list item or quote, a lazy line keeps only part of its indent; read that too if a repo has one.
+        shown = [re.sub("^ (.*) $", r"\1", re.sub(gap, " ", between)) for gap in ("\n[ \t]*", "\n")]
         between = between.strip(" \t\n")
-        for name in (between, re.sub("[ \t\n]+", " ", between), shown):  # as it is, for a file with two spaces in its name
+        for name in (between, re.sub("[ \t\n]+", " ", between), *shown):  # as it is, for a file with two spaces in its name
             # shortcut: read from both places, a name can reach a page that only shares it; see check_docs.py.
             names |= {normpath(name), normpath(join(dirname(page), name))}
     # A link to a folder reaches the pages directly in it; a name of a folder reaches nothing.
