@@ -147,6 +147,34 @@ expected = ["two   spaces.md: no page reached from AGENTS.md, CLAUDE.md or a SKI
 "two    spaces.md" = "Named."
 "two   spaces.md" = "Three spaces."
 
+# Each line break goes by itself: in one name GitHub keeps the indent of a lazy line and drops the indent of another.
+# Near misses: the file GitHub shows in each folder, with two spaces where the lazy line starts. The file with two
+# spaces in both places under item/, and with three before third under quote/, catch a reader that takes the indent
+# for any run of spaces.
+[cases.wrapped_over_three_lines]
+expected = [
+  "item/first  second  third.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "quote/first second   third.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.wrapped_over_three_lines.files]
+"item/SKILL.md" = "- See `first\n second\n  third.md` now."
+"item/first  second third.md" = "Named."
+"item/first  second  third.md" = "Two spaces twice."
+"quote/SKILL.md" = "> See `first\n> second\n third.md` now."
+"quote/first second  third.md" = "Named."
+"quote/first second   third.md" = "Three spaces."
+
+# Past three line breaks the detector reads a name two ways only, every indent dropped or every indent kept. Near
+# misses: a name over five lines that GitHub shows one of those ways, in a list item whose next lines have its
+# indent and in one whose next lines are lazy.
+[cases.wrapped_over_five_lines]
+expected = []
+[cases.wrapped_over_five_lines.files]
+"list/SKILL.md" = "- See `one\n  two\n  three\n  four\n  five  six.md` now."
+"list/one two three four five  six.md" = "Named."
+"item/SKILL.md" = "1. See `one\n  two\n  three\n  four\n  five.md` now."
+"item/one   two   three   four   five.md" = "Named."
+
 # Near misses of the card: a page named in backticks from the root, a page reached through a folder link, and a page
 # only a skill names, from the skill's own folder. Also a page in double backticks, a name with two spaces,
 # and the root as the linked folder.
