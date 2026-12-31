@@ -89,6 +89,164 @@ expected = [
 "app/rules.md" = "Rules."
 "app/skills/demo/SKILL.md" = "A skill."
 
+# A name that wraps is read as GitHub shows it: the line break is one space, beside the space before it. Near miss:
+# two  spaces.md, named so. The file with three spaces catches a reader that takes a line break for any run of spaces.
+[cases.wrapped_at_two_spaces]
+expected = ["two   spaces.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.wrapped_at_two_spaces.files]
+"AGENTS.md" = "See `two \nspaces.md` now."
+"two  spaces.md" = "Named."
+"two   spaces.md" = "Three spaces."
+
+# Two spaces elsewhere in a wrapped name stay two, and its line break is one space. Near miss: two  spaces here.md,
+# named so. The file with two spaces in both places catches a reader that takes a line break for any run of spaces.
+[cases.wrapped_after_two_spaces]
+expected = ["two  spaces  here.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.wrapped_after_two_spaces.files]
+"AGENTS.md" = "See `two  spaces\nhere.md` now."
+"two  spaces here.md" = "Named."
+"two  spaces  here.md" = "Two spaces twice."
+
+# One space leaves each end of a span, and only when both ends have one, so each span names a file that starts with one
+# space. Near misses: those two files. The file that starts with two spaces, as the second span is written, catches a
+# reader that trims every space from the ends of both names before it compares them.
+[cases.starts_with_a_space]
+expected = ["  padded page.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.starts_with_a_space.files]
+"AGENTS.md" = "See ` leading\npage.md` and `  padded\npage.md ` now."
+" leading page.md" = "Named."
+" padded page.md" = "Named."
+"  padded page.md" = "Two spaces before the name."
+
+# GitHub drops the next line's indent, in a list item, after a quote mark and as a tab, so it is no part of the name.
+# Near misses: each two  spaces.md. The files with five spaces under list/ and with four under quote/ hold one space
+# more than the line break and that indent can give: they catch a reader that takes the indent for any run of spaces.
+[cases.wrapped_and_indented]
+expected = [
+  "list/two     spaces.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "quote/two    spaces.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.wrapped_and_indented.files]
+"list/SKILL.md" = "- See `two \n  spaces.md` now."
+"list/two  spaces.md" = "Named."
+"list/two     spaces.md" = "Five spaces."
+"quote/SKILL.md" = "> See `two \n> spaces.md` now."
+"quote/two  spaces.md" = "Named."
+"quote/two    spaces.md" = "Four spaces."
+"tab/SKILL.md" = "See `two \n\tspaces.md` now."
+"tab/two  spaces.md" = "Named."
+
+# GitHub keeps the next line's indent on a lazy line, one with less indent than its list item's text or without its
+# quote mark. Nothing tells the detector which line is lazy, so any part of the indent counts. Near miss: the file
+# with four spaces, as GitHub shows the name here. The file with five holds one more than that indent can give.
+[cases.wrapped_on_a_lazy_line]
+expected = ["two     spaces.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.wrapped_on_a_lazy_line.files]
+"AGENTS.md" = "1. See `two \n  spaces.md` now."
+"two    spaces.md" = "Named."
+"two     spaces.md" = "Five spaces."
+
+# Each line break goes by itself: in one name GitHub keeps the indent of a lazy line and drops the indent of another.
+# Near misses: the file GitHub shows in each folder, with two spaces where the lazy line starts. The files with four
+# spaces before third under item/, and with three under quote/, hold one more than that line's indent can give.
+[cases.wrapped_over_three_lines]
+expected = [
+  "item/first  second    third.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "quote/first second   third.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.wrapped_over_three_lines.files]
+"item/SKILL.md" = "- See `first\n second\n  third.md` now."
+"item/first  second third.md" = "Named."
+"item/first  second    third.md" = "Four spaces."
+"quote/SKILL.md" = "> See `first\n> second\n third.md` now."
+"quote/first second  third.md" = "Named."
+"quote/first second   third.md" = "Three spaces."
+
+# A name over five lines, with every next line's indent dropped and with every one kept. Near misses: the name that
+# GitHub shows in each folder, in a list item whose next lines have its indent and in one whose next lines are lazy.
+[cases.wrapped_over_five_lines]
+expected = []
+[cases.wrapped_over_five_lines.files]
+"list/SKILL.md" = "- See `one\n  two\n  three\n  four\n  five  six.md` now."
+"list/one two three four five  six.md" = "Named."
+"item/SKILL.md" = "1. See `one\n  two\n  three\n  four\n  five.md` now."
+"item/one   two   three   four   five.md" = "Named."
+
+# A name over four lines and over five, where only the second line is lazy. Near misses: the name GitHub shows in
+# each folder, with two spaces after a. The files beside each are one step past each end of what a line break can
+# give: one space more than the break and the next line's indent, and no space at all.
+[cases.wrapped_over_more_lines]
+expected = [
+  "four/a   b c d.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "four/a  bc d.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "five/a  b c d    e.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "five/ab c d e.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.wrapped_over_more_lines.files]
+"four/SKILL.md" = "- See `a\n b\n  c\n  d.md` now."
+"four/a  b c d.md" = "Named."
+"four/a   b c d.md" = "One space more."
+"four/a  bc d.md" = "No space."
+"five/SKILL.md" = "- See `a\n b\n  c\n  d\n  e.md` now."
+"five/a  b c d e.md" = "Named."
+"five/a  b c d    e.md" = "One space more."
+"five/ab c d e.md" = "No space."
+
+# Under two blocks GitHub keeps a part of the next line's indent: what is left once the outer one has taken its own.
+# Near misses: the name GitHub shows in each folder, for a list item in a quote, in another list item, and after a
+# tab. The files beside them are one step past an end of that range, and under quote/ also a name that only starts
+# like the one shown.
+[cases.wrapped_under_two_blocks]
+expected = [
+  "quote/red    book.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "quote/redbook.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "quote/red  book.md.old.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "list/red     book.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "tab/red      book.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.wrapped_under_two_blocks.files]
+"quote/SKILL.md" = "> - See `red\n>  book.md` now."
+"quote/red  book.md" = "Named."
+"quote/red    book.md" = "One space more."
+"quote/redbook.md" = "No space."
+"quote/red  book.md.old.md" = "A longer name."
+"list/SKILL.md" = "- outer\n  - See `red\n   book.md` now."
+"list/red  book.md" = "Named."
+"list/red     book.md" = "One space more."
+"tab/SKILL.md" = "> 10. See `red\n   >\tbook.md` now."
+"tab/red    book.md" = "Named."
+"tab/red      book.md" = "One space more."
+
+# Near misses, one per SKILL.md: a span that opens with a space and closes on a line of its own, a name from the
+# root in a page of another folder, a name with letters that mean something in a pattern, and names on one line that
+# start with a space.
+[cases.shown_other_ways]
+expected = []
+[cases.shown_other_ways.files]
+"closed/SKILL.md" = "- See ` two \n  spaces.md\n  ` now."
+"closed/two  spaces.md" = "Named."
+"deep/SKILL.md" = "- See `shelf/red\n book.md` now."
+"shelf/red  book.md" = "Named."
+"odd/SKILL.md" = "- See `notes\n (1).md` now."
+"odd/notes  (1).md" = "Named."
+"plain/SKILL.md" = "See ` leading.md` and `  padded.md ` now."
+"plain/ leading.md" = "Named."
+"plain/ padded.md" = "Named."
+
+# The spaces before a line break stay, and the break is one more. Near miss: the file with three spaces, as GitHub
+# shows the name. The files with two and with four are one step past each end: a reader that counts the spaces
+# before a break loosely takes the first, and one that lets the break give more than one space takes the second.
+[cases.wrapped_at_three_spaces]
+expected = [
+  "three  spaces.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "three    spaces.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.wrapped_at_three_spaces.files]
+"AGENTS.md" = "See `three  \nspaces.md` now."
+"three   spaces.md" = "Named."
+"three  spaces.md" = "One space fewer."
+"three    spaces.md" = "One space more."
+
 # Near misses of the card: a page named in backticks from the root, a page reached through a folder link, and a page
 # only a skill names, from the skill's own folder. Also a page in double backticks, a name with two spaces,
 # and the root as the linked folder.
