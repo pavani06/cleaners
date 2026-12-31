@@ -30,7 +30,7 @@ import cleaner
 
 LEVELS = cleaner.validate.LEVELS
 LIMIT = 1_000_000  # bytes one answer may take
-ABSTAINS = "an abstention"
+ABSTAINS = cleaner.Refused("an abstention")  # as cleaner.REFUSAL: it prints as its words, and no text of an error equals it
 CAGE_FAILED = 125  # how a cage ends that failed itself; any other code but 0 is the fixer's
 # How a caged fixer starts: as `cleaner.py caged` does for a detector, but any error of the cage ends with that code.
 CAGE = f"""import sys

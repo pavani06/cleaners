@@ -66,7 +66,7 @@ jobs:
           - name: cleaner-delivery
             tests: "test_cleaner.Factory test_cleaner.Init test_cleaner.Report test_cleaner.Run test_cleaner.Shipped test_delivery"
           - name: fix
-            tests: "test_fix test_cleaner.Fixes"
+            tests: "test_fix test_cleaner.Fixes test_propose"
           - name: routine
             tests: "test_routine"
           - name: sweep-a
@@ -122,7 +122,7 @@ jobs:
               "live-small": "test_live.Approved test_live.Cage test_live.Collected test_live.Guide test_live.Together test_live.Tokens test_live.Told test_live.Commands.test_o test_live.Commands.test_q test_live.Commands.test_s test_live.Commands.test_the",
               "cleaner-inputs": "test_cleaner.Inputs",
               "cleaner-delivery": "test_cleaner.Factory test_cleaner.Init test_cleaner.Report test_cleaner.Run test_cleaner.Shipped test_delivery",
-              "fix": "test_fix test_cleaner.Fixes",
+              "fix": "test_fix test_cleaner.Fixes test_propose",
               "routine": "test_routine",
               "sweep-a": "test_sweep.Rows.test_h test_sweep.Rows.test_k",
               "sweep-b": "test_sweep.Rows.test_l test_sweep.Rows.test_n test_sweep.Rows.test_w test_sweep.Guards test_sweep.Loops",

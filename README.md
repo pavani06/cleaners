@@ -9,7 +9,7 @@ The project has two parts:
 - **the factory**, which makes a new cleaner and tests whether it gets things right;
 - **the runner**, which runs cleaners on a repository of yours.
 
-Script-only cleaners run in `shadow` (local notes) or `report` (GitHub issues). Neither edits the target checkout. Cleaners do not use AI models, send digests, open fix PRs or merge yet. On Linux you can [rehearse](#rehearse-a-scheduled-run) a scheduled run and put a cleaner [on a schedule](#run-on-a-schedule).
+Script-only cleaners run in `shadow` (local notes), in `report` (GitHub issues) or, on the clock alone, in `propose` ([one pull request with a fix](#let-a-cleaner-propose-a-fix), which only you merge). None edits the target checkout. Cleaners do not use AI models, send digests or merge yet. On Linux you can [rehearse](#rehearse-a-scheduled-run) a scheduled run and put a cleaner [on a schedule](#run-on-a-schedule).
 
 You need Python 3.11 or newer and git. There is nothing to install.
 
@@ -138,7 +138,7 @@ Two copies of one repository, each with its own id, can report the same finding 
 
 ## Run on a schedule
 
-The clock runs a cleaner by itself, at the minute you choose, with no agent in between. It is a timer of systemd, the part of Linux that starts programs, and it calls this project's code directly. Before each run it brings a copy of its own up to the newest version of the repository on GitHub. It never touches the folders you work in. In `report`, what the cleaner finds goes to a real GitHub issue in the repository you name below, by the rules of [Report findings on GitHub](#report-findings-on-github). In `shadow`, it stays in the notes.
+The clock runs a cleaner by itself, at the minute you choose, with no agent in between. It is a timer of systemd, the part of Linux that starts programs, and it calls this project's code directly. Before each run it brings a copy of its own up to the newest version of the repository on GitHub. It never touches the folders you work in. In `report`, what the cleaner finds goes to a real GitHub issue in the repository you name below, by the rules of [Report findings on GitHub](#report-findings-on-github). In `shadow`, it stays in the notes. In `propose`, it can become [a pull request](#let-a-cleaner-propose-a-fix).
 
 One cleaner in one repository is a **pair**. Each pair has its own id and its own timer. Nothing is installed until you give the commands below, and they need Linux with systemd.
 
@@ -160,9 +160,9 @@ A refusal is one line that says why. After any other error, read `status` before
 What to know before you start:
 
 - **The machine must be awake at the minute,** with you signed in: systemd stops your timers when you sign out, unless `loginctl enable-linger` is on for your user. A minute that passed is `missed` and is never replayed.
-- **What stops the runs of a pair until somebody acts.** `status` shows which one it is. `pause` stops them until `resume`. A rules file that differs in any byte from the one you approved stops every pair of that repository, until you approve the new one (step 4 of Install, once for each pair) or the approved bytes are back. A run that was cut short, or that does not know whether its report exists, stops them until you settle it (step 2 of Undo). A change in the program's folder, a commit in the clock's copy or another folder in its place stops them until that folder is as it was. A record of the pair's runs that cannot be read, or that has something twice, stops them until you undo the pair and install it again.
+- **What stops the runs of a pair until somebody acts.** `status` shows which one it is. `pause` stops them until `resume`. A rules file that differs in any byte from the one you approved stops every pair of that repository, until you approve the new one (step 4 of Install, once for each pair) or the approved bytes are back. A run that was cut short, or that does not know whether its report exists, stops them until you settle it (step 2 of Undo). A change in the program's folder, a commit in the clock's copy or another folder in its place stops them until that folder is as it was. A record of the pair's runs that cannot be read, or that has something twice, stops them until you undo the pair and install it again. A fixer that tried what the rules forbid stops them until [rules at a lower level](#let-a-cleaner-propose-a-fix) have run.
 - **When the clock's own records are damaged.** The clock keeps its pairs and their slots in one file for each version. A command that cannot read what it needs there stops with an error: it sends no report and changes no record. A command that does not meet the damage still works, so `pause` can work where `clock run` does not. No command mends the file, and only `proof` reads all of these records (see Inspect). When `proof` prints `a state of this home could not be read`, stop the timers of this `<home>` with the `systemctl` line of Undo (`systemctl --user list-timers` shows them), keep the folder, look on GitHub for a report that may have gone out, and install in a new `<home>`.
-- **The clock's runs are caged.** The detector sees the copy, this project's cleaners and scripts, Python and the system's programs. It writes in the copy alone and has no network, no token and none of your other files. This holds for the clock alone, not for a run by hand, a rehearsal or `cleaner.py test`.
+- **The clock's runs are caged.** The detector, and a fixer like it, sees the copy, this project's cleaners and scripts, Python and the system's programs. It writes in the copy alone and has no network, no token and none of your other files. This holds for the clock alone, not for a run by hand, a rehearsal or `cleaner.py test`.
 - **Do not move or copy `<home>` after an install.** Its records hold full paths, so a command in the new place could act on the old one.
 
 ### Install
@@ -225,13 +225,13 @@ python3 <home>/engine/<revision>/routine.py resume <home>/state/<revision> <id>
 
 ### Inspect
 
-To see every pair of this version, removed ones too, use `status`. It prints each id with `paused`, `held` and its slots, which are its scheduled minutes, each with how it ended and, when a run said one, the reason:
+To see every pair of this version, removed ones too, use `status`. It prints each id with `paused`, `held` and its slots, which are its scheduled minutes, each with how it ended, the `level` that its attempt recorded, or why none is shown, and, when a run said one, the reason. `suspended` says what suspends a pair, or `null`:
 
 ```sh
 python3 <home>/engine/<revision>/routine.py status <home>/state/<revision>
 ```
 
-A good slot is `noop` (nothing to report), `created` (a later look at GitHub found the issue of this report) or `reused` (the same issue was already open). `local_only` is a finding of a cleaner in `shadow`, kept in the notes. `missed`, `blocked` and `failed` mean that this minute's check did not run or did not finish, or that its report was not sent. `uncertain` and `interrupted` stop the pair until you settle them. The findings are in `<home>/engine/<revision>/runs/`.
+A good slot is `noop` (nothing to report), `created` (a later look at GitHub found the issue of this report) or `reused` (the same issue was already open). `local_only` is a finding kept in the notes, of a cleaner in `shadow` or of one in `propose` that had nothing to propose. In `propose`, `created` and `reused` speak of a pull request. `missed`, `blocked` and `failed` mean that this minute's check did not run or did not finish, or that its report was not sent. `uncertain` and `interrupted` stop the pair until you settle them. The findings are in `<home>/engine/<revision>/runs/`.
 
 For one line about the last day that had a slot, use `proof --daily`. For several pairs, write their ids one after another at the end:
 
@@ -274,7 +274,7 @@ Do this for each pair. To change the schedule or the approved version, undo the 
    python3 <home>/engine/<revision>/routine.py pause <home>/state/<revision> <id>
    ```
 
-2. When `status` shows `held` as `true`, settle that slot first. `python3 <home>/engine/<revision>/routine.py clock settle <home> <id>` looks for the report on GitHub and never sends one. When it prints `created`, the slot is settled. When it does not, look at the repository's issues yourself and record what you saw, with the slot as `status` shows it: `python3 <home>/engine/<revision>/routine.py resolve <home>/state/<revision> <id> <slot> failed "no report at the destination"`. When nothing is held, go on.
+2. When `status` shows `held` as `true`, settle that slot first. `python3 <home>/engine/<revision>/routine.py clock settle <home> <id>` looks for the report on GitHub and never sends one. When it prints `created`, the slot is settled. When it does not, look at the repository's issues yourself and record what you saw, with the slot as `status` shows it: `python3 <home>/engine/<revision>/routine.py resolve <home>/state/<revision> <id> <slot> failed "no report at the destination"`. When nothing is held, go on. A slot at `propose` is settled [in another way](#let-a-cleaner-propose-a-fix).
 
 3. Turn the timer off. This one too is a command of the system, and yours to give:
 
@@ -288,7 +288,61 @@ Do this for each pair. To change the schedule or the approved version, undo the 
    python3 <home>/engine/<revision>/routine.py clock remove <home> <units> <id>
    ```
 
-The timer's files and the clock's copy are gone, with any change somebody made in that copy. If another folder was in the place of that copy, it stays there, and `clock add` refuses until you move that folder away. There is one exception: a copy that the clock itself made earlier, for this pair or for another, which somebody set aside and put there. `clock add` can take that one again, also when it only looks up the hash, and the changes made to its files are lost. The history, the program and the token stay in `<home>`. When no pair is left, revoke the token on GitHub.
+The timer's files and the clock's copy are gone, with any change somebody made in that copy. If another folder was in the place of that copy, it stays there, and `clock add` refuses until you move that folder away. There is one exception: a copy that the clock itself made earlier, for this pair or for another, which somebody set aside and put there. `clock add` can take that one again, also when it only looks up the hash, and the changes made to its files are lost. The history, the program and the token stay in `<home>`. When no pair is left, revoke the token on GitHub, and before that [the one to propose](#let-a-cleaner-propose-a-fix), when the pair had one.
+
+## Let a cleaner propose a fix
+
+At `propose`, a pair of the [clock](#run-on-a-schedule) turns one finding into one pull request with the corrected files, and only you merge it. A pair has at most one open at a time. It opens no issue: what it cannot fix stays in the notes. Only the clock proposes: a run by hand and a rehearsal refuse this level. The cleaner needs a fixer, and a `ceiling` of `propose` or higher in its card.
+
+To turn it on, with the clock installed as above:
+
+1. Protect the default branch on GitHub. The token of step 3 can write to any branch without protection. The clock never writes to the default branch, but somebody else who got the token could.
+
+2. In `.cleaners.toml`, by a PR that you merge, say which files the cleaner may write and give it the level and one pull request for each run. A path starts at the root of the repository. `*` and `?` stay inside one name, and a whole `**` stands for any folders. The pull request says which of its files are in `protected`.
+
+   ```toml
+   [paths]
+   allow = ["src/**"]
+   protected = ["src/version.py"]
+
+   [cleaners.unused-imports]
+   enabled = true
+   level = "propose"
+   schedule = "0 18 * * *"
+   outputs = { pr = 1 }
+   ```
+
+3. Store a second token, for this pair alone. Make a fine-grained one for this repository only, with Contents read/write and Pull requests read/write, and nothing more. GitHub adds Metadata read by itself. The command waits as `clock token <home>` does, and the token stays in `<home>/tokens/`, which only your user can read:
+
+   ```sh
+   python3 <home>/engine/<revision>/routine.py clock token <home> <owner/repo> unused-imports
+   ```
+
+4. Approve the new rules, as in step 4 of Install. A pair that the clock did not have yet also needs its timer turned on, as in step 5 there.
+
+The clock opens that token only when there is a finding and every check before that has passed. In a run of the clock, no detector or fixer can reach it. A pair that goes back to `report` never opens it, but the file stays until you take it away, which you can also do before you undo the pair. Then revoke the token on GitHub:
+
+```sh
+python3 <home>/engine/<revision>/routine.py clock token --remove <home> <owner/repo> unused-imports
+```
+
+The fix cases of a card run in `cleaner.py test` and before each run at `propose` only, never before a run at `shadow` or `report`.
+
+**Your answer is the pull request.** Merge it to accept the fix. Close it without merging to refuse it: the same finding is then never proposed again, and it stays in the notes. In `status`, `created` is a new pull request that a later look confirmed, `reused` is one still open, and `local_only` means that nothing could be proposed: you had refused each finding before, or the fixer left it alone. The reason in `status` is short and never quotes your files. What else the run could keep is in a file that ends in `.abstained.txt`, beside the notes: why a finding was left alone, what a check refused, or the error that stopped the run. When the reason in `status` says that a branch holds another commit, delete that branch on GitHub.
+
+**When a slot is `uncertain` or `interrupted`,** a pull request may exist. `clock settle` never settles a proposal. Look at the pull requests of the repository yourself, and settle the slot as `failed`, also when a pull request is there. In the place of `<what-you-saw>`, write what you found, such as `pull request 12 is open`:
+
+```sh
+python3 <home>/engine/<revision>/routine.py resolve <home>/state/<revision> <id> <slot> failed "<what-you-saw>"
+```
+
+The next run with a finding reads every pull request before it proposes again.
+
+**What suspends a pair.** A fixer that names a file the rules do not let it write suspends its cleaner in that repository at once, and nothing is sent. So does a computer that stops while a fixer runs, or an error of the program while it judges the answer, although the cleaner may have done nothing wrong: `status` then gives the cause `undecided`. Under `suspended`, `status` shows the cause and what lifts it.
+
+**How it returns.** Merge rules that give the cleaner a lower level: `report` with `outputs = { issue = 1 }`, or `shadow` without `outputs`. Approve them with `clock add` and let one run happen under them. After that run you may raise the level again, in the same way. Nothing else lifts it: not `resume`, a new install, a new version or time. When the cause is `unreadable`, look at the pair's file in `<home>/suspended/` and delete it yourself.
+
+`proof` counts only days at `report`, so a day at `propose` never completes one.
 
 ## Judge and measure
 

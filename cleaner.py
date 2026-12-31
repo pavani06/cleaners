@@ -93,10 +93,10 @@ sys.exit("write the detector")
 
 class Refused(Exception):
     """Something the person must fix before a cleaner can run."""
+    seen = False  # True only when detect saw a detector end with one line that says why it could not check, and print nothing
 
 
-class Declined(Refused):
-    """A detector said in one line why it could not check, and printed nothing."""
+REFUSAL = Refused("a refusal")  # what a case may expect. It prints as its words, and no text of an error equals it
 
 
 class Undelivered(Refused):
@@ -136,7 +136,9 @@ def detect(cleaner, folder, paths):
         raise Refused(f"the detector took more than {TIMEOUT} seconds") from None
     if done.returncode:
         reason = done.stderr.strip()
-        raise (Declined if one_line(reason) and not done.stdout else Refused)(f"the detector could not check: {reason}")
+        refused = Refused(f"the detector could not check: {reason}")
+        refused.seen = one_line(reason) and not done.stdout
+        raise refused
     return done.stdout.splitlines()
 
 
@@ -163,7 +165,8 @@ def caged(name, program="detect.py"):
 
     copy, python = os.getcwd(), os.path.realpath(sys.executable)
     shown = [folder for folder in ("/usr", "/bin", "/lib", "/lib64", "/nix/store", os.path.realpath(sys.base_prefix),
-                                   str(CLEANERS), str(ROOT / "scripts")) if os.path.isdir(folder)]
+                                   str(CLEANERS), str(ROOT / "scripts"))
+             if folder == str(CLEANERS) or os.path.isdir(folder)]  # isdir hides an error, and all need the cleaners
     user, group = os.getuid(), os.getgid()
     call("unshare", 0x10000000 | 0x00020000 | 0x40000000 | 0x20000000 | 0x08000000)  # user, mount, network, process, IPC
     for file, text in (("setgroups", "deny"), ("uid_map", f"1000 {user} 1"), ("gid_map", f"1000 {group} 1")):
@@ -260,7 +263,7 @@ def load_cases(card):
 def run_cases(name):
     """(case, expected lines, lines found) for each planted case, the lines in one order.
 
-    A refusal is a text in place of the lines, expected or found, and so is what stopped a detector.
+    In place of the lines, a refusal is REFUSAL, expected or found, and what stopped a detector is a text.
     """
     for case, content in load_cases(load_card(name)).items():
         with tempfile.TemporaryDirectory() as folder:
@@ -272,8 +275,8 @@ def run_cases(name):
             try:
                 found = sorted(detect(name, folder, sorted(content["files"])))
             except Refused as error:
-                found = "a refusal" if refuses and isinstance(error, Declined) else str(error)
-        yield case, "a refusal" if refuses else sorted(content["expected"]), found
+                found = REFUSAL if refuses and error.seen else str(error)
+        yield case, REFUSAL if refuses else sorted(content["expected"]), found
 
 
 def every_case(name):
@@ -579,16 +582,17 @@ def own_ledger(path, flags):
 
 
 def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, path=None, begun=None, runs=None,
-            commit=None, target=None):
+            commit=None, target=None, admit=None):
     """Run one cleaner in shadow or report and record the run. Returns its ledger entry and the issue's address or None.
 
     collected is what this run's collector remembers: {} before the first turn. Without it a cleaner whose card names inputs
     ends failed, or blocked when its rules do not list each of them.
-    The last six are for a scheduled run. transport stands in for github. path is the target's own path when repo is only
+    The last seven are for a scheduled run. transport stands in for github. path is the target's own path when repo is only
     the routine's name for its open folder. begun gets the entry once its metadata is valid and before anything is written
     or sent; when it raises, so does this, and nothing was. runs is the routine's name for the open folder of the notes and
     the ledger. There a note whose name is taken raises Occupied, and nothing was written or sent. commit is this program's
-    verified revision, and target the enrolled repository as repo_name writes one: neither is then looked up again. A check
+    verified revision, and target the enrolled repository as repo_name writes one: neither is then looked up again. admit is
+    asked first of all, and a text it gives is why the run ends blocked, with no detector started. A check
     that failed, when it is a scheduled one or its cleaner's card names inputs, sends and reuses nothing, also when it has
     findings.
     """
@@ -599,6 +603,9 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
     needs = None  # what the card names in `inputs`, once it is read
     guard = None  # while the reserved name is checked: the one reason that check fails with, whatever the error
     try:
+        if admit and (reason := admit()):
+            end = "blocked"
+            raise Refused(reason)
         needs = load_card(name)["inputs"]
         if unlisted := validate.unlisted(rule, needs):
             end = "blocked"
@@ -887,7 +894,11 @@ def main(argv):
             case ["run", target]:
                 return 0 if run(target) else 1
             case ["caged", name]:  # private: how detect starts a detector while CAGED
-                return caged(name)
+                try:
+                    return caged(name)
+                except Exception as error:  # a cancellation would pass for a finding, and one line for a refusal
+                    print("the cage failed", error.__class__.__name__, error, sep="\n", file=sys.stderr)
+                    return 1
     except EOFError:
         print("Cancelled.")
         return 0

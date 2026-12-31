@@ -9,7 +9,7 @@ Este projeto tem duas partes:
 - **a fábrica**, que cria um cleaner novo e testa se ele acerta;
 - **o motor**, que roda os cleaners em um repositório seu.
 
-Cleaners feitos só de código rodam em `shadow` (anotações locais) ou `report` (issues no GitHub). Nenhum dos dois altera a pasta do repositório verificado. Os cleaners ainda não usam modelos de IA, enviam resumos, abrem PRs de correção ou fazem merge. No Linux, você pode [ensaiar](#ensaiar-uma-rodada-agendada) uma rodada agendada e deixar um cleaner rodando [por agendamento](#rodar-por-agendamento).
+Cleaners feitos só de código rodam em `shadow` (anotações locais), em `report` (issues no GitHub) ou, só pelo relógio, em `propose` ([um pull request com a correção](#deixar-um-cleaner-propor-uma-correção), em que só você faz o merge). Nenhum altera a pasta do repositório verificado. Os cleaners ainda não usam modelos de IA, enviam resumos ou fazem merge. No Linux, você pode [ensaiar](#ensaiar-uma-rodada-agendada) uma rodada agendada e deixar um cleaner rodando [por agendamento](#rodar-por-agendamento).
 
 Você precisa de Python 3.11 ou mais novo e de git. Não há nada para instalar.
 
@@ -138,7 +138,7 @@ Duas cópias de um repositório, cada uma com seu id, podem relatar o mesmo acha
 
 ## Rodar por agendamento
 
-O relógio roda um cleaner sozinho, no minuto que você escolher, sem nenhum agente no meio. Ele é um timer do systemd, a parte do Linux que inicia programas, e chama direto o código deste projeto. Antes de cada rodada, ele atualiza uma cópia só dele com a versão mais nova do repositório no GitHub. As pastas em que você trabalha não são tocadas. Em `report`, o que o cleaner acha vai para uma issue de verdade no GitHub, no repositório que você indicar abaixo, conforme as regras de [Publicar achados no GitHub](#publicar-achados-no-github). Em `shadow`, fica nas anotações.
+O relógio roda um cleaner sozinho, no minuto que você escolher, sem nenhum agente no meio. Ele é um timer do systemd, a parte do Linux que inicia programas, e chama direto o código deste projeto. Antes de cada rodada, ele atualiza uma cópia só dele com a versão mais nova do repositório no GitHub. As pastas em que você trabalha não são tocadas. Em `report`, o que o cleaner acha vai para uma issue de verdade no GitHub, no repositório que você indicar abaixo, conforme as regras de [Publicar achados no GitHub](#publicar-achados-no-github). Em `shadow`, fica nas anotações. Em `propose`, pode virar [um pull request](#deixar-um-cleaner-propor-uma-correção).
 
 Um cleaner em um repositório é uma **dupla**. Cada dupla tem seu id e seu timer. Nada é instalado até você dar os comandos abaixo, e eles precisam de Linux com systemd.
 
@@ -160,9 +160,9 @@ Uma recusa é uma linha que diz o motivo. Depois de qualquer outro erro, leia o 
 O que saber antes de começar:
 
 - **O computador precisa estar acordado no minuto marcado,** com a sua sessão aberta: o systemd para os seus timers quando você sai da sessão, a não ser que o `loginctl enable-linger` esteja ligado para o seu usuário. Um minuto que passou fica como `missed` e nunca é refeito.
-- **O que para as rodadas de uma dupla até alguém agir.** O `status` mostra qual foi o caso. O `pause` para a dupla até o `resume`. Se o arquivo de regras tiver qualquer byte diferente do que você aprovou, param todas as duplas daquele repositório, até você aprovar o novo (passo 4 de Instalar, uma vez para cada dupla) ou até os bytes aprovados voltarem. Se uma rodada for interrompida, ou não souber se o relatório dela existe, a dupla para até você resolver (passo 2 de Desfazer). Se alguém mudar a pasta do programa, fizer um commit na cópia do relógio ou puser outra pasta no lugar dela, as rodadas param até essa pasta voltar a ser como era. Se o registro das rodadas da dupla não puder ser lido, ou tiver algo em dobro, elas param até você desfazer a dupla e instalar de novo.
+- **O que para as rodadas de uma dupla até alguém agir.** O `status` mostra qual foi o caso. O `pause` para a dupla até o `resume`. Se o arquivo de regras tiver qualquer byte diferente do que você aprovou, param todas as duplas daquele repositório, até você aprovar o novo (passo 4 de Instalar, uma vez para cada dupla) ou até os bytes aprovados voltarem. Se uma rodada for interrompida, ou não souber se o relatório dela existe, a dupla para até você resolver (passo 2 de Desfazer). Se alguém mudar a pasta do programa, fizer um commit na cópia do relógio ou puser outra pasta no lugar dela, as rodadas param até essa pasta voltar a ser como era. Se o registro das rodadas da dupla não puder ser lido, ou tiver algo em dobro, elas param até você desfazer a dupla e instalar de novo. Se um corretor tentou o que as regras proíbem, elas param até uma rodada com [regras em um nível mais baixo](#deixar-um-cleaner-propor-uma-correção).
 - **Quando os registros do próprio relógio estão danificados.** O relógio guarda as duplas e os horários delas em um arquivo para cada versão. Um comando que não consegue ler ali o que precisa para com um erro: não envia relatório e não muda nenhum registro. Um comando que não encontra o dano ainda funciona, então o `pause` pode funcionar onde o `clock run` não funciona. Nenhum comando conserta o arquivo, e só o `proof` lê todos esses registros (veja Conferir). Quando o `proof` mostrar `a state of this home could not be read`, pare os timers desse `<home>` com a linha do `systemctl` de Desfazer (o `systemctl --user list-timers` mostra quais são), guarde a pasta, procure no GitHub um relatório que possa ter saído e instale em um `<home>` novo.
-- **As rodadas do relógio são isoladas.** O detector enxerga a cópia, os cleaners e os scripts deste projeto, o Python e os programas do sistema. Só escreve na cópia e fica sem rede, sem token e sem os seus outros arquivos. Isso vale só para o relógio, não para uma rodada manual, um ensaio ou o `cleaner.py test`.
+- **As rodadas do relógio são isoladas.** O detector, e do mesmo jeito um corretor, enxerga a cópia, os cleaners e os scripts deste projeto, o Python e os programas do sistema. Só escreve na cópia e fica sem rede, sem token e sem os seus outros arquivos. Isso vale só para o relógio, não para uma rodada manual, um ensaio ou o `cleaner.py test`.
 - **Não mova nem copie a pasta `<home>` depois de instalar.** Os registros dela guardam caminhos completos, então um comando dado no lugar novo pode mexer no antigo.
 
 ### Instalar
@@ -225,13 +225,13 @@ python3 <home>/engine/<revision>/routine.py resume <home>/state/<revision> <id>
 
 ### Conferir
 
-Para ver todas as duplas desta versão, também as removidas, use `status`. Ele mostra cada id com `paused`, `held` e os seus horários (`slots`), cada um com o jeito como terminou e, quando a rodada deu um, o motivo:
+Para ver todas as duplas desta versão, também as removidas, use `status`. Ele mostra cada id com `paused`, `held` e os seus horários (`slots`), cada um com o jeito como terminou, o nível (`level`) que a tentativa registrou, ou por que não há nenhum, e, quando a rodada deu um, o motivo. Em `suspended` está o que suspende a dupla, ou `null`:
 
 ```sh
 python3 <home>/engine/<revision>/routine.py status <home>/state/<revision>
 ```
 
-Um horário terminou bem quando está como `noop` (nada a relatar), `created` (uma consulta posterior ao GitHub achou a issue deste relatório) ou `reused` (a mesma issue já estava aberta). `local_only` é um achado de um cleaner em `shadow`, guardado nas anotações. `missed`, `blocked` e `failed` querem dizer que a checagem daquele minuto não rodou ou não chegou ao fim, ou que o relatório dela não foi enviado. `uncertain` e `interrupted` param a dupla até você resolver. Os achados ficam em `<home>/engine/<revision>/runs/`.
+Um horário terminou bem quando está como `noop` (nada a relatar), `created` (uma consulta posterior ao GitHub achou a issue deste relatório) ou `reused` (a mesma issue já estava aberta). `local_only` é um achado guardado nas anotações, de um cleaner em `shadow` ou de um em `propose` que não tinha o que propor. Em `propose`, `created` e `reused` falam de um pull request. `missed`, `blocked` e `failed` querem dizer que a checagem daquele minuto não rodou ou não chegou ao fim, ou que o relatório dela não foi enviado. `uncertain` e `interrupted` param a dupla até você resolver. Os achados ficam em `<home>/engine/<revision>/runs/`.
 
 Para uma linha sobre o último dia que teve um horário, use `proof --daily`. Para várias duplas, escreva os ids um depois do outro, no fim:
 
@@ -274,7 +274,7 @@ Faça isto para cada dupla. Para trocar o horário ou a versão aprovada, desfa�
    python3 <home>/engine/<revision>/routine.py pause <home>/state/<revision> <id>
    ```
 
-2. Se o `status` mostrar `held` como `true`, resolva primeiro o horário que está preso. O comando `python3 <home>/engine/<revision>/routine.py clock settle <home> <id>` procura o relatório no GitHub e nunca envia um. Se ele mostrar `created`, está resolvido. Se não, olhe você as issues do repositório e registre o que viu, com o horário como aparece no `status`: `python3 <home>/engine/<revision>/routine.py resolve <home>/state/<revision> <id> <slot> failed "no report at the destination"`. Se nada estiver preso, siga em frente.
+2. Se o `status` mostrar `held` como `true`, resolva primeiro o horário que está preso. O comando `python3 <home>/engine/<revision>/routine.py clock settle <home> <id>` procura o relatório no GitHub e nunca envia um. Se ele mostrar `created`, está resolvido. Se não, olhe você as issues do repositório e registre o que viu, com o horário como aparece no `status`: `python3 <home>/engine/<revision>/routine.py resolve <home>/state/<revision> <id> <slot> failed "no report at the destination"`. Se nada estiver preso, siga em frente. Um horário em `propose` se resolve [de outro jeito](#deixar-um-cleaner-propor-uma-correção).
 
 3. Desligue o timer. Este também é um comando do sistema, e quem dá é você:
 
@@ -288,7 +288,61 @@ Faça isto para cada dupla. Para trocar o horário ou a versão aprovada, desfa�
    python3 <home>/engine/<revision>/routine.py clock remove <home> <units> <id>
    ```
 
-Os arquivos do timer e a cópia do relógio somem, com qualquer mudança que alguém tenha feito nessa cópia. Se havia outra pasta no lugar dessa cópia, ela fica onde está, e o `clock add` recusa até você tirar essa pasta dali. Há uma exceção: uma cópia que o próprio relógio fez antes, para essa dupla ou para outra, e que alguém guardou e pôs ali. O `clock add` pode usar essa cópia de novo, mesmo quando só procura o hash, e as mudanças feitas nos arquivos dela se perdem. O histórico, o programa e o token continuam em `<home>`. Quando não sobrar nenhuma dupla, revogue o token no GitHub.
+Os arquivos do timer e a cópia do relógio somem, com qualquer mudança que alguém tenha feito nessa cópia. Se havia outra pasta no lugar dessa cópia, ela fica onde está, e o `clock add` recusa até você tirar essa pasta dali. Há uma exceção: uma cópia que o próprio relógio fez antes, para essa dupla ou para outra, e que alguém guardou e pôs ali. O `clock add` pode usar essa cópia de novo, mesmo quando só procura o hash, e as mudanças feitas nos arquivos dela se perdem. O histórico, o programa e o token continuam em `<home>`. Quando não sobrar nenhuma dupla, revogue o token no GitHub e, antes disso, [o de propor](#deixar-um-cleaner-propor-uma-correção), se a dupla tinha um.
+
+## Deixar um cleaner propor uma correção
+
+Em `propose`, uma dupla do [relógio](#rodar-por-agendamento) transforma um achado em um pull request com os arquivos corrigidos, e só você faz o merge. Cada dupla tem no máximo um aberto por vez. Ela não abre issue: o que não consegue corrigir fica nas anotações. Só o relógio propõe: uma rodada manual e um ensaio recusam esse nível. O cleaner precisa de um corretor (`fix.py`) e, na ficha, de um `ceiling` igual a `propose` ou mais alto.
+
+Para ligar, com o relógio já instalado como acima:
+
+1. Proteja a branch padrão no GitHub. O token do passo 3 consegue escrever em qualquer branch sem proteção. O relógio nunca escreve na branch padrão, mas outra pessoa que pegasse o token poderia.
+
+2. No `.cleaners.toml`, por um PR em que você faz o merge, diga quais arquivos o cleaner pode escrever e dê a ele o nível e um pull request por rodada. Um caminho começa na raiz do repositório. `*` e `?` ficam dentro de um nome, e um `**` inteiro vale por quaisquer pastas. O pull request diz quais dos arquivos dele estão em `protected`.
+
+   ```toml
+   [paths]
+   allow = ["src/**"]
+   protected = ["src/version.py"]
+
+   [cleaners.unused-imports]
+   enabled = true
+   level = "propose"
+   schedule = "0 18 * * *"
+   outputs = { pr = 1 }
+   ```
+
+3. Guarde um segundo token, só para esta dupla. Crie um do tipo fine-grained só para este repositório, com leitura e escrita de Contents e de Pull requests, e nada mais. O GitHub acrescenta sozinho a leitura de Metadata. O comando espera como o `clock token <home>`, e o token fica em `<home>/tokens/`, que só o seu usuário consegue ler:
+
+   ```sh
+   python3 <home>/engine/<revision>/routine.py clock token <home> <owner/repo> unused-imports
+   ```
+
+4. Aprove as regras novas, como no passo 4 de Instalar. Se o relógio ainda não tinha essa dupla, ligue também o timer dela, como no passo 5 de lá.
+
+O relógio só abre esse token quando há um achado e todas as checagens anteriores passaram. Numa rodada do relógio, nenhum detector ou corretor chega até ele. Uma dupla que volta para `report` nunca o abre, mas o arquivo fica lá até você tirar, o que também pode ser feito antes de desfazer a dupla. Depois, revogue o token no GitHub:
+
+```sh
+python3 <home>/engine/<revision>/routine.py clock token --remove <home> <owner/repo> unused-imports
+```
+
+Os casos de correção de uma ficha rodam no `cleaner.py test` e antes de cada rodada em `propose`, e só aí: nunca antes de uma rodada em `shadow` ou `report`.
+
+**A sua resposta é o pull request.** Faça o merge para aceitar a correção. Feche sem merge para recusar: o mesmo achado nunca mais é proposto, e continua nas anotações. No `status`, `created` é um pull request novo que uma consulta posterior confirmou, `reused` é um que ainda está aberto, e `local_only` quer dizer que não havia o que propor: cada achado você já tinha recusado antes, ou o corretor deixou como estava. O motivo no `status` é curto e nunca cita os seus arquivos. O resto que a rodada conseguiu guardar está em um arquivo que termina em `.abstained.txt`, ao lado das anotações: por que um achado foi deixado como estava, o que uma checagem recusou ou o erro que parou a rodada. Quando o motivo no `status` disser que uma branch está em outro commit (`holds another commit`), apague essa branch no GitHub.
+
+**Quando um horário está `uncertain` ou `interrupted`,** pode existir um pull request. O `clock settle` nunca resolve uma proposta. Olhe você os pull requests do repositório e resolva o horário como `failed`, mesmo quando houver um pull request lá. No lugar de `<what-you-saw>`, escreva o que encontrou, como `o pull request 12 está aberto`:
+
+```sh
+python3 <home>/engine/<revision>/routine.py resolve <home>/state/<revision> <id> <slot> failed "<what-you-saw>"
+```
+
+A próxima rodada com um achado lê todos os pull requests antes de propor de novo.
+
+**O que suspende uma dupla.** Um corretor que cita um arquivo que as regras não o deixam escrever suspende na hora o cleaner dele naquele repositório, e nada é enviado. O mesmo acontece se o computador parar enquanto um corretor roda, ou se o programa der erro ao julgar a resposta, mesmo que o cleaner não tenha feito nada errado: aí o `status` dá a causa `undecided`. Em `suspended`, o `status` mostra a causa e o que libera a dupla.
+
+**Como ela volta.** Faça o merge de regras que dão ao cleaner um nível mais baixo: `report` com `outputs = { issue = 1 }`, ou `shadow` sem `outputs`. Aprove essas regras com o `clock add` e deixe uma rodada acontecer com elas. Depois dessa rodada, você pode subir o nível de novo, do mesmo jeito. Nada mais libera: nem `resume`, nem instalar de novo, nem versão nova, nem o tempo. Quando a causa for `unreadable`, olhe o arquivo da dupla em `<home>/suspended/` e apague você mesmo.
+
+O `proof` só conta dias em `report`, então um dia em `propose` nunca completa um.
 
 ## Julgar e medir
 

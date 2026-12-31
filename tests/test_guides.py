@@ -181,6 +181,33 @@ class Guides(unittest.TestCase):
         for phrase in (*facts, command):  # a page that leaves one out is caught, by that phrase
             self.assertEqual(lacks(text.replace(phrase, "")), [phrase])
 
+    def test_both_guides_say_how_propose_is_turned_on_what_suspends_a_pair_and_how_it_returns(self):
+        guides = {
+            "README.md": ("Let a cleaner propose a fix", (
+                "a `ceiling` of `propose` or higher", "Only the clock proposes", "needs its timer turned on", "Protect the default branch", "for this repository only, with Contents read/write and Pull "
+                "requests read/write, and nothing more", "Approve the new rules", "before each run at `propose` only",
+                "never before a run at `shadow` or `report`", "never proposed again", "`clock settle` never settles a proposal",
+                "failed \"<what-you-saw>\"", "a branch holds another commit, delete that branch",
+                "you had refused each finding before, or the fixer left it alone",
+                "names a file the rules do not let it write suspends", "a computer that stops while a fixer runs",
+                "Merge rules that give the cleaner a lower level", "let one run happen under them", "Nothing else lifts it")),
+            "README.pt-BR.md": ("Deixar um cleaner propor uma correção", (
+                "um `ceiling` igual a `propose` ou mais alto", "Só o relógio propõe", "ligue também o timer dela", "Proteja a branch padrão", "só para este repositório, com leitura e escrita de Contents e de Pull "
+                "requests, e nada mais", "Aprove as regras novas", "antes de cada rodada em `propose`, e só aí",
+                "nunca antes de uma rodada em `shadow` ou `report`", "nunca mais é proposto", "O `clock settle` nunca resolve uma proposta",
+                "failed \"<what-you-saw>\"", "uma branch está em outro commit (`holds another commit`), apague essa branch",
+                "cada achado você já tinha recusado antes, ou o corretor deixou como estava",
+                "cita um arquivo que as regras não o deixam escrever suspende", "o computador parar enquanto um corretor roda",
+                "Faça o merge de regras que dão ao cleaner um nível mais baixo", "deixe uma rodada acontecer com elas",
+                "Nada mais libera"))}
+        for name, (title, says) in guides.items():
+            section = (ROOT / name).read_text(encoding="utf-8").split(f"\n## {title}\n")[1].split("\n## ")[0]
+            lacks = lambda text: [phrase for phrase in says if phrase not in text]
+            with self.subTest(name):
+                self.assertEqual(lacks(section), [])
+                for phrase in says:  # a guide that leaves one out is caught, by that phrase
+                    self.assertEqual(lacks(section.replace(phrase, "")), [phrase])
+
 
 if __name__ == "__main__":
     unittest.main()

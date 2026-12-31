@@ -1,8 +1,9 @@
 """Run an enrolled cleaner in one repo at its scheduled minute, at most once per slot on this machine.
 
-A systemd timer calls `clock run` for a pair of the clock, which reports to GitHub. `clock add` writes that timer and nothing
-here turns it on. Whoever rehearses calls tick, which has no timer. Both go through run_due. A slot is a scheduled UTC minute,
-written as ISO 8601 text. The state is a folder outside every target. clock is a function that returns an aware datetime.
+A systemd timer calls `clock run` for a pair of the clock, which reports or proposes to GitHub. `clock add` writes that timer
+and nothing here turns it on. Whoever rehearses calls tick, which has no timer. Both go through run_due. A slot is a scheduled
+UTC minute, written as ISO 8601 text. The state is a folder outside every target. clock is a function that returns an aware
+datetime.
 
 For the caller:
 - enroll(state, repo, cleaner, schedule, clock) returns the enrollment's id, a random text. Keep it: every other call takes
@@ -35,6 +36,8 @@ One attempt end to end, over the calls above:
 - clock_run(home, id, clock) is the same for a pair of the clock, which tick refuses: it brings the engine's copy of the
   target up to date, checks the program and the rules file against what was approved, runs the detector in a cage and reports
   to the live destination. Without a destination reconcile reads the live one.
+- At `propose`, which only clock_run runs, an attempt goes through fix.py, suspension.py and proposal.py, in _propose. Its
+  intent is in <id>.report too, as `proposal`. reconcile refuses it, and a person releases such a slot as failed or blocked.
 - One tick at a time in a process: a second one, in another thread or inside the first, is Refused and uses no slot.
 - A stop during a tick, by Ctrl+C or a signal, ends that process: start later scheduled work in a new one. To catch the stop
   and go on in the same process is not supported.
@@ -446,8 +449,9 @@ def _live(folder, pair):
     return False
 
 
-def _refusal(target, cleaner, schedule):
-    """Why the rules in this open target do not allow the cleaner now; empty when they do. Never quotes the rules."""
+def _refusal(target, cleaner, schedule, clocked):
+    """Why the rules in this open target do not allow the cleaner now; empty when they do. Never quotes the rules. clocked says
+    whether the clock runs it, which alone proposes."""
     import cleaner as runner  # here, because cleaner.py will import this module
     repo = _name(target)
     try:
@@ -474,7 +478,7 @@ def _refusal(target, cleaner, schedule):
     if not rule["enabled"]:
         return "disabled in the rules"
     # The same limits cleaner.run sets before run_one, which a scheduled run calls for one pair.
-    if rule["level"] not in ("shadow", "report"):
+    if rule["level"] not in ("shadow", "report") and not (clocked and rule["level"] == "propose"):
         return "unsupported level"
     if rule["level"] == "report" and not rule.get("outputs", {}).get("issue"):
         return "report without an issue budget"
@@ -515,7 +519,7 @@ def enroll(state, repo, cleaner, schedule, clock, clocked=None):
         identity = _identity(target)
         if not identity:
             raise Refused(f"the file system of {repo} {NO_BIRTH}")
-        if reason := _refusal(target, cleaner, schedule):
+        if reason := _refusal(target, cleaner, schedule, clocked is not None):
             raise Refused(f"cannot enroll {cleaner} for {repo}: {reason}")
         if parent is not None:
             _outside(parent, {identity})
@@ -631,7 +635,8 @@ def run_due(state, id, clock, callback, mark="", run=None):
             if None in looks:
                 reason = MOVED
             else:
-                reason = "paused" if fresh["paused"] else _refusal(looks[1], pair["cleaner"], fresh["schedule"])
+                reason = "paused" if fresh["paused"] else _refusal(
+                    looks[1], pair["cleaner"], fresh["schedule"], run is not None)
             due = slot in _expected(fresh["schedule"], fresh["enrolled"], now)
             # The last look fixes the folder callback gets. Only the time of the dispatch comes after it.
             if not reason and (target := _look(attempt, pair)) is None:
@@ -682,7 +687,9 @@ def _writes(folder, db, id, slot):
 def resolve(state, id, slot, disposition, evidence, known_by="person"):
     """Record what a held slot turned out to have done, which frees the id. The slot keeps its own state beside it.
 
-    A slot that ended blocked or failed can only be acknowledged as that, and one that sent nothing created nothing.
+    A slot that ended blocked or failed can only be acknowledged as that, and one that sent nothing created nothing. One of the
+    clock ends otherwise only with its own report of an issue saved, or when its attempt was at `shadow` or `report`, and never
+    while a report is there that cannot be read.
     evidence is a text that says how that is known, such as the address of the report found at the destination. It is
     kept as given: who calls this answers for having looked. known_by is how the report was recognized, when a read did it.
     """
@@ -701,6 +708,13 @@ def resolve(state, id, slot, disposition, evidence, known_by="person"):
             raise Refused(f"a refused or failed check can only be acknowledged as {row['state']}")
         if row["transmission"] == "not_sent" and disposition == "created":
             raise Refused(f"the attempt of {slot} sent nothing, so it created nothing")
+        if disposition not in ("blocked", "failed") and db.execute(  # only a run of the clock has a revision there
+                "SELECT 1 FROM starts WHERE pair = ? AND slot = ? AND revision IS NOT NULL", (id, slot)).fetchone():
+            report = _saved(folder, f"{id}.report")
+            if report is None and not _absent(folder, f"{id}.report") or not (
+                    isinstance(report, dict) and report.get("slot") == slot and "expected" in report) and (
+                    _levels(folder, id) or {}).get(slot) not in ("shadow", "report"):
+                raise Refused(BY_PERSON)  # whoever calls, and whatever known_by claims
         db.execute("UPDATE starts SET writes = ?, known_by = ? WHERE pair = ? AND slot = ?",
                    (_writes(folder, db, id, slot), known_by, id, slot))
         db.execute("UPDATE slots SET state = replace(state, 'started', 'interrupted'), hold = 0, resolution = ?,"
@@ -746,6 +760,33 @@ def status(state, clock):
         return pairs
 
 
+def overview(state, clock):
+    """What the command `status` prints: status, with the `level` that each slot's attempt recorded in the slot, and what
+    suspends each pair in `suspended`."""
+    after, pairs = status(state, clock), None
+    while after != pairs:  # equal on both sides of the reads, so a mark found between them is of no run that ended meanwhile
+        pairs, levels, found = after, {}, {}
+        with _state(state) as folder:
+            home = _home(folder)
+            for pair in pairs:
+                levels[pair["id"]] = _levels(folder, pair["id"])
+                copy = Path(pair["repo"])  # of a pair of the clock it is <home>/pairs/<cleaner>/<owner>/<repo>/<revision>
+                if not pair["retired"] and copy.is_relative_to(home / "pairs"):
+                    import suspension  # here, because a rehearsal needs none of it
+                    found[pair["id"]] = suspension.found(suspension.place(home, pair["cleaner"], "/".join(copy.parts[-3:-1])))
+        after = status(state, clock)
+    for pair in pairs:
+        known, held = levels[pair["id"]], found.get(pair["id"])
+        for slot in pair["slots"]:
+            slot["level"] = NO_RECORD if known is None else known.get(slot["slot"], "no attempt")
+        if held and held["cause"] == "undecided" and any(slot["state"] == "running" for slot in pair["slots"]):
+            held = None  # the mark of the run that goes on
+        pair["suspended"] = held and held | {"reason": suspension.REASONS[held["cause"]], "lifted_by": (
+            f"a run under approved rules at the level {' or '.join(held['lifted_by'])}" if held["lifted_by"] else
+            "you alone: look at this pair's file in <home>/suspended/ and delete it")}
+    return pairs
+
+
 # One scheduled attempt end to end. Only laboratory callers give it a destination. A run of the clock has the live one.
 
 NO_RECORD = "the record of the attempts is unreadable"
@@ -766,6 +807,15 @@ REASONS = {"noop": "nothing to report", "local_only": "the findings are in the l
            "blocked": "the report was refused before anything was sent",
            "failed": "the check or the delivery failed and nothing was sent",
            "uncertain": "the report may exist; the slot is held until that is known"}
+NO_ALLOWANCE = "the rules have no positive outputs.pr, so this cleaner may propose nothing"
+GATED = "the card, its inputs or the globs of paths do not let this cleaner propose; the notes say which"
+NO_CREDENTIAL = "this pair has no credential to propose, or a malformed one; store it with clock token"
+TAKEN = "the name of the next note is taken"
+QUOTE = " ("  # where a reason of proposal stops being fixed text
+BY_PERSON = ("this slot left no report to confirm, and a proposal is never settled as proposed; look at the repository and"
+             " acknowledge the slot as failed or blocked")
+LINES = {"noop": "noop", "local_only": "reported", "reused": "reported", "created": "proposed", "blocked": "blocked",
+         "failed": "failed", "uncertain": "failed"}  # what the ledger's line says of each end at `propose`
 USAGE = """usage, with the time of this machine in UTC:
     python3 routine.py enroll <state> <repo> <cleaner> <schedule>
     python3 routine.py tick <state> <id>
@@ -775,6 +825,7 @@ USAGE = """usage, with the time of this machine in UTC:
     python3 routine.py resolve <state> <id> <slot> failed|blocked <evidence>
     python3 routine.py clock engine <home> <source> <revision>
     python3 routine.py clock token <home>     with the token on standard input
+    python3 routine.py clock token [--remove] <home> <owner/repo> <cleaner>     the pair's own, to propose
     python3 routine.py clock add <home> <units> <owner/repo> <cleaner> <schedule> <rules hash>
     python3 routine.py clock run|settle <home> <id>
     python3 routine.py clock remove <home> <units> <id>
@@ -843,6 +894,14 @@ def _attempts(folder, id, pairs=None):
             for row in rows.values()):
         raise Refused(NO_RECORD)
     return rows
+
+
+def _levels(folder, id):
+    """{slot: the level that its attempt recorded}, or None when that record cannot be read or has a key twice."""
+    try:
+        return {slot: row["level"] for slot, row in _attempts(folder, id, _once_each).items()}
+    except Exception:  # whatever it is, nobody knows the level
+        return None
 
 
 @contextlib.contextmanager
@@ -938,6 +997,17 @@ def _notes(folder):
     return runs
 
 
+def _home(folder):
+    """The home of the clock whose state this open folder is, <home>/state/<revision>."""
+    return Path(os.readlink(_name(folder))).parent.parent  # of a rehearsal's folder too, which may be right below /
+
+
+def _of_pair(name, target):
+    """Where in the home the credential is that this pair alone proposes with. target is an owner/repo in any letter case. The
+    end is fixed, so that no repository's name makes it the `.new` of another pair's save."""
+    return f"tokens/{name},{target.lower().replace('/', ',')}.token"
+
+
 def _attempt(folder, id, repo, name, slot, destination, clocked, facts):
     """The callback of run_due: run this cleaner once, keep its private records and return its receipt.
 
@@ -952,8 +1022,8 @@ def _attempt(folder, id, repo, name, slot, destination, clocked, facts):
 
     try:
         rows = _attempts(folder, id, clocked and _once_each)  # the proof refuses a key that is twice, so no run may mend it
-    except Refused as error:
-        return blocked(str(error))
+    except Refused:  # in fixed words, because an error of this class may quote the target
+        return blocked(NO_RECORD)
     root = Path(repo.folder)
     try:
         if clocked:  # the committed bytes, read once: the ones compared with the pin are the ones obeyed
@@ -968,10 +1038,13 @@ def _attempt(folder, id, repo, name, slot, destination, clocked, facts):
     except (OSError, ValueError, RecursionError, cleaner.Refused):
         rule = None
     if not (rule and rule["enabled"] and (rule["level"] == "shadow" or rule["level"] == "report"
-                                          and rule.get("outputs", {}).get("issue"))):
+                                          and rule.get("outputs", {}).get("issue")
+                                          or clocked and rule["level"] == "propose")):
         return blocked("the rules do not allow this cleaner now")
-    facts["allowed"] = rule["outputs"]["issue"] if rule["level"] == "report" else 0
-    if clocked:  # before any work, so that an attempt that dies leaves it
+    proposes, suspended = rule["level"] == "propose", ""
+    if not proposes:  # how many issues, and a pair that proposes opens none
+        facts["allowed"] = rule["outputs"]["issue"] if rule["level"] == "report" else 0
+    if clocked and not proposes:  # before any work, so that an attempt that dies leaves it
         with _write(folder) as db:
             db.execute("UPDATE starts SET allowed = ? WHERE pair = ? AND slot = ?", (facts["allowed"], id, slot))
     hidden = cleaner.never_read_filter(rules["privacy"].get("never_read", []))
@@ -994,18 +1067,32 @@ def _attempt(folder, id, repo, name, slot, destination, clocked, facts):
                 os.unlink(file, dir_fd=folder)
             raise
 
+    def admit():  # inside the check, so that an error of it ends as the check's own do
+        nonlocal suspended
+        suspended = suspension.admit(suspension.place(_home(folder), name, clocked[2]), rule["level"])
+        return suspended
+
     transport = delivery.recording(github, record)
     try:
         notes = _notes(folder)
     except (OSError, cleaner.Refused):
         return blocked("the notes of this tool could land in an enrolled target")
+    if clocked:
+        import suspension
+    if proposes:
+        try:
+            return _propose(folder, id, root, name, slot, rules, clocked, where, github, begun, Path(_name(notes)), facts)
+        finally:
+            with contextlib.suppress(Exception):
+                os.close(notes)
     try:
         entry, url = cleaner.run_one(name, root, hidden, rule, source, transport=transport, path=str(repo), begun=begun,
                                      runs=Path(_name(notes)), commit=clocked and clocked[0],
-                                     collected={} if clocked else None, target=clocked and f"github.com/{clocked[2]}")
+                                     collected={} if clocked else None, target=clocked and f"github.com/{clocked[2]}",
+                                     admit=admit if clocked else None)
     except Exception as error:
         if isinstance(error, cleaner.Occupied) and transport.transmission == "not_sent":
-            return blocked("the name of the next note is taken")
+            return blocked(TAKEN)
         entry, url = {"outcome": "failed", "level": rule["level"]}, None
     finally:  # also when this process is told to stop
         facts["writes"] = github.writes
@@ -1038,7 +1125,153 @@ def _attempt(folder, id, repo, name, slot, destination, clocked, facts):
             with contextlib.suppress(Exception):  # without this fact the slot ends the same, and supports nothing
                 at_tip = send.tip(entry["repo"]) == cleaner.git(root, "rev-parse", "HEAD").strip()
         facts["at_tip"] = 1 if at_tip else None
-    return receipt | {"reason": REASONS[receipt["disposition"]]}
+    reason = suspended if receipt["disposition"] == "blocked" else ""
+    return receipt | {"reason": reason or REASONS[receipt["disposition"]]}
+
+
+def _quoted(reason):
+    """What an error said, in a list, when this reason of proposal quotes one: in parentheses, after words of its own."""
+    said = reason.partition(QUOTE)[2]
+    return [said.removesuffix(")")] if said else []
+
+
+def _gate(name, rules):
+    """Why the card, its inputs or the globs of paths do not let this cleaner propose, or "" when they do.
+
+    fix.opened asks the same and raises. Asked here first, a refusal is a text, and no error passes for one.
+    """
+    import cleaner
+    import fix
+    card, rule, paths = cleaner.load_card(name), rules["cleaners"][name], rules.get("paths", {})
+    if fix.LEVELS.index(card.get("ceiling", "report")) < fix.LEVELS.index("propose"):
+        return "the card's ceiling does not reach propose"
+    if not card.get("fixes"):
+        return "the cleaner has no fixer"
+    if unlisted := validate.unlisted(rule, card["inputs"]):
+        return f"{cleaner.RULES} does not list {', '.join(unlisted)} in cleaners.{name}.inputs"
+    if wrong := [glob for glob in (*paths.get("allow", []), *paths.get("protected", [])) if not fix.readable(glob)]:
+        return f"{cleaner.RULES}: paths does not take {wrong[0]!r}; use names from the root with *, ? and a whole **"
+    return "" if paths.get("allow") else f"{cleaner.RULES} has no paths.allow, so a fixer may write nothing"
+
+
+def _propose(folder, id, root, name, slot, rules, clocked, where, github, begun, runs, facts):
+    """The rest of _attempt at `propose`: one pull request or none, and the receipt of the slot. Only the clock gets here.
+
+    An error here ends the run failed, whatever its class. What is known already stays, whatever fails after it: a gate's
+    refusal, a forbidden answer, and what proposal.look and proposal.send say, which raise none. Before a send, a second note
+    whose name is taken still ends it blocked, and once the fixer ran one that cannot be written ends it failed, but neither
+    changes a forbidden answer. A ledger line that is not written fails an end that says that all is well and sent nothing.
+    The slot's reason is fixed text and a branch at most. What a gate, a fixer or any error says goes to the second note alone,
+    because it may hold a word of the target.
+    """
+    import cleaner
+    import fix
+    import proposal
+    import suspension
+
+    def note(ending, lines, mode="x"):
+        """Whether the name was free, and these lines are there."""
+        # Named as run_one names one, because `judge` finds the first by its ending.
+        path = runs / f"{now:%Y%m%dT%H%M%S%f}-{clocked[2].replace('/', '-')}-{name}{ending}"
+        try:
+            file = open(path, mode, encoding="utf-8", errors="surrogateescape")
+        except FileExistsError:
+            return False
+        with file:
+            file.write("\n".join(lines) + "\n")
+        return True
+
+    def request(method, path, payload=None):
+        return github(method, path, token, payload)
+
+    def record(data):
+        try:
+            _save(folder, f"{id}.report", {"slot": slot, "destination": where, "proposal": data})
+        except BaseException as error:  # as _attempt's record: the save may have got as far as the rename
+            if data["step"] == "intent":
+                with contextlib.suppress(OSError):
+                    os.unlink(f"{id}.report", dir_fd=folder)
+            late.append(f"{error}" or error.__class__.__name__)
+            raise
+
+    receipt = failed = {"disposition": "failed", "transmission": "not_sent", "reason": REASONS["failed"], "number": None}
+    end, entry, words, late = None, None, [], []  # the second note gets words before a send, and late after it
+    try:
+        now, target = datetime.now().astimezone(), f"github.com/{clocked[2]}"
+        line = {"cleaner": name, "repo": target, "version": clocked[0], "level": "propose", "cost_usd": 0,
+                "evidence": cleaner.is_evidence(name, target, clocked[0])}
+        begun(line)
+        entry = line
+        held = suspension.place(_home(folder), name, clocked[2])
+        marks = {"level": "propose", "time": slot, "revision": clocked[0], "rules": clocked[1]}
+        if suspended := suspension.admit(held, "propose"):
+            receipt = failed | {"disposition": "blocked", "reason": suspended}
+        elif not rules["cleaners"][name].get("outputs", {}).get("pr"):
+            receipt = failed | {"disposition": "blocked", "reason": NO_ALLOWANCE}
+        elif refusal := _gate(name, rules):
+            receipt, words = failed | {"disposition": "blocked", "reason": GATED}, [refusal]
+        else:
+            commit = cleaner.git(root, "rev-parse", "HEAD").strip()
+            with fix.opened(name, rules, root, commit, {}, target) as run:
+                if not run.found:
+                    receipt = failed | {"disposition": "noop", "reason": REASONS["noop"]}
+                elif not note(".txt", run.found):
+                    receipt = failed | {"disposition": "blocked", "reason": TAKEN}
+                elif not (token := _token(_home(folder), _of_pair(name, clocked[2]))):
+                    receipt = failed | {"disposition": "blocked", "reason": NO_CREDENTIAL}
+                else:
+                    known, branches = proposal.look(name, target, run.found, request)
+                    if known:
+                        receipt = known
+                        words = _quoted(known["reason"])  # after it, because the end is known
+                    else:
+                        end = fix.propose(run, branches, lambda: suspension.mark(held, marks), lambda forbidden: (
+                            suspension.suspend(held, marks) if forbidden else suspension.clear(held)))
+    except Exception as error:
+        if receipt is failed and not end:
+            words = [f"{error}" or error.__class__.__name__]
+    if forbidden := end and end.state == "blocked":
+        receipt = failed | {"disposition": "blocked", "reason": suspension.REASONS["forbidden"]}
+    try:
+        if end:
+            words = [text for finding, why in end.abstained for text in (finding, f"    {why}")]
+            if end.state == "abstained":
+                receipt = failed | {"disposition": "local_only", "reason": REASONS["local_only"]}
+            elif end.state == "failed":
+                words.append(end.reason)
+        if words and not note(".abstained.txt", words):
+            receipt = receipt if forbidden else failed | {"disposition": "blocked", "reason": TAKEN}
+        elif end and end.change:
+            receipt = proposal.send(root, name, target, branches[end.change.finding], end.change, clocked[0], request, record)
+    except Exception:
+        if end and not forbidden:
+            receipt = failed
+    said, receipt = receipt["reason"], receipt | {"reason": REASONS[receipt["disposition"]]}
+    try:
+        receipt = receipt | {"reason": said.partition(QUOTE)[0]}
+        if end and end.change and (late := late + _quoted(said)):
+            note(".abstained.txt", late, "a" if words else "x")
+    except Exception:  # the end is known, and matters more than its words
+        pass
+    if entry:
+        try:
+            text = json.dumps({"ts": datetime.now().astimezone().isoformat(timespec="seconds"), **entry,
+                               "outcome": LINES[receipt["disposition"]]}
+                              | ({"pr": receipt["number"]} if receipt["disposition"] == "created" else {}))
+            if validate.check_ledger(text):
+                raise Refused("the ledger line is invalid")
+            with open(runs / "ledger.jsonl", "a", encoding="utf-8", opener=cleaner.own_ledger) as ledger:
+                ledger.write(text + "\n")
+        except Exception:  # as in run_one, an end that says that all is well needs its line
+            if receipt["disposition"] in ("noop", "local_only", "reused"):
+                receipt = failed
+    facts["writes"] = github.writes
+    if receipt["disposition"] == "noop":
+        facts["at_tip"] = 1
+    if receipt["disposition"] == "created":  # only when the reply and the later read agree
+        facts["known_by"] = "reply"
+    number = receipt["number"]
+    return receipt | {"reason": receipt["reason"] + (f": pull request {number}" if number else "")}
 
 
 def _once(state, id, clock, destination, run=None, clocked=None, stop=None):
@@ -1163,9 +1396,9 @@ def _fetch(copy, target, token, lock):
     _copy_git(copy, lock, "update-ref", "refs/cleaners/tip", head)
 
 
-def _token(home):
-    """The report's token, empty when there is none or it is malformed."""
-    file = home / "token"
+def _token(home, name="token"):
+    """The token in this file of the home, the report's by default. Empty when there is none or it is malformed."""
+    file = home / name
     try:
         text = file.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
@@ -1269,6 +1502,26 @@ def clock_token(home, text):
         raise Refused("give the token alone, in one line, on standard input")
     with _alone(Path(home, "lock"), HOME_BUSY), _opened(home, os.O_RDONLY | os.O_DIRECTORY) as folder:
         _save(folder, "token", token, str)
+
+
+def clock_credential(home, target, name, text=None):
+    """Store the token that this pair alone proposes with, an owner/repo and a cleaner's id, as clock_token does the report's.
+    Without text take it away."""
+    import cleaner
+    if not (re.fullmatch(cleaner.SLUG, target) and validate.ID.fullmatch(name)):
+        raise Refused("name the target as owner/repo, and the cleaner by its id")
+    token, place = (text or "").strip(), Path(home, _of_pair(name, target))
+    if text is not None and not re.fullmatch(r"[!-~]+", token):
+        raise Refused("give the token alone, in one line, on standard input")
+    with _alone(Path(home, "lock"), HOME_BUSY):
+        os.makedirs(place.parent, 0o700, exist_ok=True)
+        with _opened(place.parent, os.O_RDONLY | os.O_DIRECTORY) as folder:
+            if token:
+                _save(folder, place.name, token, str)
+            else:
+                for left in (f"{place.name}.new", place.name):  # half a save has the token too
+                    if not _gone(place.with_name(left)):
+                        os.unlink(left, dir_fd=folder)
 
 
 def _clock_pairs(state):
@@ -1458,6 +1711,8 @@ def reconcile(state, id, clock, destination=None):
         report = _saved(folder, f"{id}.report")
         if not isinstance(report, dict) or report.get("slot") != slot:
             raise Refused(NO_REPORT)
+        if "proposal" in report:
+            raise Refused(BY_PERSON)
         if report.get("destination") != where:
             raise Refused("the report of this slot was for another destination")
         if "transmission" not in report:
@@ -1489,12 +1744,12 @@ def value(state, id, clock, repo, records):
             "without_attempt": dict(without)}
 
 
-def _tried(folder, id, clock):
+def _tried(folder, id, clock, pairs=None):
     """(the cleaner of this id, its attempts as outcomes takes them, the repositories of the simulated ones, its slots without
-    an attempt by state, how many of its slots a person settled)."""
+    an attempt by state, how many of its slots a person settled). pairs is as _attempts takes it."""
     import outcomes
     pair = _shown(folder, id, clock)  # before the attempts, so one that starts later is left out
-    rows = _attempts(folder, id)
+    rows = _attempts(folder, id, pairs)
     with contextlib.closing(_load(folder)) as db:
         starts = {row["slot"]: dict(row) for row in
                   db.execute("SELECT slot, at_tip, known_by FROM starts WHERE pair = ?", (id,))}
@@ -1640,7 +1895,8 @@ def worth(home, target, name, clock):
     pair, tried, without, settled = {"cleaner": name, "repo": f"github.com/{target.lower()}"}, [], Counter(), 0
     for revision, id in installs:
         with _state(Path(home, "state", revision)) as folder:
-            _, attempts, _, others, persons = _tried(folder, id, clock)
+            # Of a level that is there twice nobody knows which one the attempt had.
+            _, attempts, _, others, persons = _tried(folder, id, clock, _once_each)
         tried += [attempt | pair for attempt in attempts]
         without, settled = without + others, settled + persons
     entries = _recorded(home, file)
@@ -1832,6 +2088,10 @@ def main(argv):
                 clock_engine(home, source, revision)
             case ["clock", "token", home]:
                 clock_token(home, sys.stdin.read())
+            case ["clock", "token", "--remove", home, target, name]:
+                clock_credential(home, target, name)
+            case ["clock", "token", home, target, name]:
+                clock_credential(home, target, name, sys.stdin.read())
             case ["clock", "add", home, units, target, name, schedule, pin]:
                 print(clock_add(home, units, target, name, schedule, pin, _utc))
             case ["clock", "settle", home, id]:
@@ -1841,7 +2101,7 @@ def main(argv):
             case ["clock", "remove", home, units, id]:
                 clock_remove(home, units, id, _utc)
             case ["status", state]:
-                print(json.dumps(status(state, _utc), indent=2))
+                print(json.dumps(overview(state, _utc), indent=2))
             case ["value", state, id, repo, records]:
                 print(json.dumps(value(state, id, _utc, repo, json.loads(Path(records).read_text(encoding="utf-8"))), indent=2))
             case ["value", home, target, name]:
