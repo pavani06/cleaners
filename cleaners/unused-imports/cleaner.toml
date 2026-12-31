@@ -574,6 +574,8 @@ abstains = true
 
 # Left alone: `import logging` alone does not bring logging.handlers, which is a part of logging with a file of its own.
 # The second line brings it, and the last line uses it. With the second line gone, this program would stop with an error.
+# The fixer cannot tell such a part from a class, or a use from a comment, and does not see another import of the part
+# when it is not the first of its line. So it also leaves alone some imports that could go.
 [fixes.stdlib-that-brings-a-part]
 files = { "app.py" = "import logging\nfrom logging.handlers import SysLogHandler\nprint(logging.handlers)\n" }
 finding = "app.py: SysLogHandler is imported and never used"
