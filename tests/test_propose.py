@@ -936,6 +936,99 @@ class SlotSuspended(Base):
                     self.assertIsNone(home.look(4)["suspended"])
 
 
+class Wired(sweeping.Stage if sweeping else object):
+    """One run at `propose` from where _attempt calls _propose, and then the next day's."""
+    modules = (routine,)
+
+    def __init__(self, files):
+        self.home = Home(files)
+        self.out = self.home.out
+        self.kept = {file: file.read_bytes() for folder in (self.home.state_folder, self.home.tool / "runs")
+                     for file in folder.iterdir()} | {self.home.file: self.home.file.read_bytes()}
+
+    def begin(self, function, called):
+        return (function, called) == ("routine._attempt", "_propose")
+
+    def note(self):
+        return self.home.writes(), any(path.endswith("/pulls/1") for _, path, _ in self.home.read()["log"]), self.stored()
+
+    def stored(self):
+        """Whether the slot's own end is saved."""
+        with routine._state(self.home.state_folder) as folder, contextlib.closing(routine._load(folder)) as db:
+            return bool(db.execute("SELECT 1 FROM slots WHERE slot = ? AND state != 'started'", (pilot.slot(2),)).fetchone())
+
+    def reset(self):
+        for folder in (self.home.state_folder, self.home.tool / "runs"):
+            for file in folder.iterdir():
+                shutil.rmtree(file) if file.is_dir() else file.unlink()
+        shutil.rmtree(self.home.home / "suspended", ignore_errors=True)
+        for file, data in self.kept.items():
+            file.write_bytes(data)
+            file.chmod(0o600)
+
+    def act(self):
+        return self.home.run(2)
+
+    def facts(self, end):
+        first = self.home.look(2) | {"read": self.note()[1]}
+        if first["slot"]["hold"]:
+            self.home.release(2)
+        cause = first["suspended"] and first["suspended"]["cause"]
+        then = sweeping.apart(lambda: self.home.run(3), self.home.folder / "out2")
+        return end[0], first, cause, then, self.home.look(3)
+
+    def close(self):
+        self.home.close()
+
+
+# The functions whose errors _propose takes itself, so none of them leaves the slot without an end.
+OWN_CALLS = ("_propose", "note", "request", "record", "begun", "_home", "_of_pair", "_token", "github", "_save")
+
+
+def right(good, call, before, how, first):
+    """Whether this slot ended as T23 to T29 say. good is how it ends without a failure, and before what note told of it."""
+    (writes, read, stored), slot, state = before, first["slot"], first["slot"]["state"]
+    function = call[0].removeprefix("routine.")
+    if state == "created" and not first["read"] or slot["reason"] == proposal.UNSAVED and first["saved"]:
+        return False
+    if how == KILL:
+        return state == good if stored else state == good or state == "interrupted" and slot["hold"]
+    if state == "interrupted":
+        return slot["hold"] and function not in OWN_CALLS
+    if (function, call[1], how) == ("_save", "unlink", FileNotFoundError) and state == good:
+        return True  # it only says that no leftover is there
+    if good == "blocked":  # a forbidden answer: blocked once it is judged, and before that nothing was tried
+        return state == "failed" or state == "blocked" and first["suspended"]
+    if not writes:
+        return state in ("failed", good) or state == "blocked" and slot["reason"] == proposal.UNSAVED
+    if "/git/refs" not in writes:  # from the call of the branch's request on, nobody knows
+        return state == "failed" or writes[-1] == "/git/commits" and state == "uncertain" and slot["hold"]
+    return state == "uncertain" and slot["hold"] or read and state == good
+
+
+@unittest.skipUnless(sweeping, "the fault sweep needs Python 3.12")
+class SlotSweep(unittest.TestCase):
+    def test_an_error_or_a_kill_at_each_call_of_the_wiring(self):
+        for good, files in (("created", {"src/a.py": "bad abstain\n", "src/b.py": "bad\n"}),
+                            ("blocked", {"src/a.py": "bad forbidden\n"}), ("noop", {"src/a.py": "fine\n"}),
+                            ("local_only", {"src/a.py": "bad abstain\n"})):
+            with self.subTest(good):
+                calls, whole, trials = sweeping.sweep(lambda: Wired(files))
+                self.assertEqual(whole[1]["slot"]["state"], good)
+                wrong = []
+                for number, how, (_, first, cause, then, second) in trials:
+                    call, before = calls[number]
+                    fine = (right(good, call, before, how, first) and then[0] == "returned"
+                            and max(first["pulls"], second["pulls"]) < 2)
+                    if cause:  # the next run finds the mark or the record
+                        fine = fine and second["slot"]["state"] == "blocked"
+                    elif good == "created":
+                        fine = fine and second["slot"]["state"] in ("created", "reused") and second["pulls"] == 1
+                    if not fine:
+                        wrong.append((number, call[:2], how, first["slot"], cause, before, second["slot"]["state"]))
+                self.assertEqual("\n".join(map(str, wrong[:12])), "", len(wrong))
+
+
 class ByHand(Base):
     def test_a_run_by_hand_never_proposes(self):
         home = self.home()
