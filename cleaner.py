@@ -43,7 +43,6 @@ CLEANERS = ROOT / "cleaners"
 RUNS = ROOT / "runs"
 CAGED = False  # whether each detector starts in a cage; only `routine.py clock run` and `clock add` set it
 TIMEOUT = 300  # seconds one detector may take
-CAGE_FAILED = 125  # how `cleaner.py caged` ends when the cage itself failed, as fix.py's does; any other code is the detector's
 API_TIMEOUT = 30  # seconds GitHub may stay silent
 ISSUE_LIMIT = 65536  # local cap on characters in one report
 RULES = ".cleaners.toml"
@@ -138,7 +137,7 @@ def detect(cleaner, folder, paths):
     if done.returncode:
         reason = done.stderr.strip()
         refused = Refused(f"the detector could not check: {reason}")
-        refused.seen = one_line(reason) and not done.stdout and not (CAGED and done.returncode == CAGE_FAILED)
+        refused.seen = one_line(reason) and not done.stdout
         raise refused
     return done.stdout.splitlines()
 
@@ -894,13 +893,17 @@ def main(argv):
             case ["run", target]:
                 return 0 if run(target) else 1
             case ["caged", name]:  # private: how detect starts a detector while CAGED
-                return caged(name)
+                try:
+                    return caged(name)
+                except Exception as error:  # a cancellation would pass for a finding, and one line for a refusal
+                    print("the cage failed", error.__class__.__name__, error, sep="\n", file=sys.stderr)
+                    return 1
     except EOFError:
         print("Cancelled.")
         return 0
     except (Refused, OSError) as error:
         print(error, file=sys.stderr)
-        return CAGE_FAILED if argv[1:2] == ["caged"] else 1
+        return 1
     print(__doc__, file=sys.stderr)
     return 2
 

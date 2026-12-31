@@ -3,8 +3,7 @@
 A cleaner is one maintenance problem, one card and one detector. It is done on the bench when the ten lines of
 "Done when" hold and a reviewer of another model than its writer's has passed it. Words: the card is
 `cleaners/<id>/cleaner.toml`; the bench is a worktree of your own, outside the main checkout; a near miss is a case
-that looks like the problem and prints nothing; to refuse is to exit non-zero, never with 125 (in the clock's cage
-that is the cage's own failure), with one line of reason.
+that looks like the problem and prints nothing; to refuse is to exit non-zero with one line of reason.
 
 ## Done when
 1. The card's `problem` is one sentence that names what is printed. Everything it does not name stays silent.

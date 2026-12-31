@@ -8,6 +8,7 @@ import contextlib
 import datetime
 import hashlib
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -56,6 +57,7 @@ finding = "src/a.py: bad"
 allow = ["src/**"]
 abstains = true
 '''
+REFUSES = CARD + '[cases.c]\nrefuses = true\nfiles = { "src/a.py" = "refuse\\n" }\n'
 DETECT = """import pathlib, sys
 for path in sys.stdin.read().splitlines():
     if path.startswith('src/') and pathlib.Path(path).is_file():
@@ -295,6 +297,7 @@ ABSTAINED = "src/a.py: bad\n    private: two candidates\n"  # what the second no
 CREATED = f"{proposal.CREATED}: pull request 1"
 HOWS = (OSError, RuntimeError, FileExistsError, fix.Blocked, fix.Failed, cleaner.Occupied, cleaner.Undelivered,
         routine.Refused)
+CAGE_ERRORS = "OSError", "RuntimeError", "EOFError", "cleaner.Refused"
 WRITES = hub.WRITES
 SAID = routine.REASONS
 OPENED = []  # every open of a file in <home>/tokens/ while a test runs
@@ -409,10 +412,15 @@ class Slot(Base):
             return real(command, **options)
         return mock.patch.object(subprocess, "run", run)
 
+    def no_cage(self, name, how="OSError"):
+        """An act for `starting`: the cage itself cannot be made, because this call of it raises."""
+        code = (f"import os, sys\nsys.path.insert(0, sys.argv.pop(1))\nimport cleaner\ndef fails(*_): raise {how}('no {name}')"
+                f"\nos.{name} = fails\nsys.exit(cleaner.main(sys.argv))")
+        return lambda real, command, options: real(
+            [sys.executable, "-c", code, str(cleaner.ROOT), "caged", NAME], **options)
+
     def test_r_no_error_passes_for_what_a_planted_case_expects(self):
         """The detector never runs for that case, whose name the second note has. Near miss: it runs, and refuses."""
-        refuses = CARD + '[cases.c]\nrefuses = true\nfiles = { "src/a.py" = "refuse\\n" }\n'
-
         def planted(card, *stand, caged=False, fails=None):
             home = self.home(planted=True)
             real = home.run
@@ -430,12 +438,6 @@ class Slot(Base):
                 raise how(words)
             return act
 
-        def no_cage(name):
-            """The cage itself cannot be made, because this call of it raises."""
-            code = (f"import os, sys\nsys.path.insert(0, sys.argv.pop(1))\nimport cleaner\ndef fails(*_): raise OSError('no {name}')"
-                    f"\nos.{name} = fails\nsys.exit(cleaner.main(sys.argv))")
-            return lambda real, command, options: real(
-                [sys.executable, "-c", code, str(cleaner.ROOT), "caged", NAME], **options)
         for how in (cleaner.Refused, cleaner.Occupied):
             with self.subTest("an abstention", how=how):  # the fifth start is the first look of fixes.left
                 planted(CARD, 5, raising(how, "an abstention"), fails="fixes.left")
@@ -448,13 +450,53 @@ class Slot(Base):
         for name, how, words in (("the class of a real one alone", type(real.exception), "injected"),
                                  ("the text alone", cleaner.Refused, "a refusal")):
             with self.subTest("a refusal", by=name):
-                planted(refuses, 3, raising(how, words), fails="c")
-        for name in ("fork", "execv"):
-            with self.subTest("a refusal", by="a cage that failed", call=name):
-                planted(refuses, 3, no_cage(name), caged=True, fails="c")
-        for caged in (False, True):
-            with self.subTest("a real refusal", caged=caged):
-                planted(refuses, caged=caged)
+                planted(REFUSES, 3, raising(how, words), fails="c")
+        for name, how in itertools.product(("fork", "execv"), CAGE_ERRORS):
+            with self.subTest("a refusal", by="a cage that failed", call=name, how=how):
+                planted(REFUSES, 3, self.no_cage(name, how), caged=True, fails="c")
+
+    def test_r_a_real_refusal_counts_whatever_its_code(self):
+        """In the cage and out of it, at each level, and for `clock add`, which has a cage alone."""
+        for code, caged in itertools.product((1, 125, 126), (False, True)):
+            with self.subTest(code=code, caged=caged):
+                home = self.home(planted=True)
+                real = home.run
+                home.run = lambda day: real(day, caged=caged)
+                folder = home.tool / "cleaners/look"
+                (folder / "cleaner.toml").write_text(REFUSES)
+                (folder / "detect.py").write_text(DETECT.replace(
+                    "sys.exit('private words')", f"sys.exit(print('private words', file=sys.stderr) or {code})"))
+                with mock.patch.object(cleaner, "version", lambda: home.revision):
+                    if caged:
+                        with self.subTest("clock add", code=code):
+                            try:
+                                added = routine.clock_add(home.home, home.folder / "units", SLUG, NAME, "0 18 * * *",
+                                                          home.hash(), pilot.at(1, "23:40"))
+                            except routine.Refused as error:
+                                added = error
+                            self.assertEqual(added, home.id)
+                    self.ends(home, "created", CREATED, note=NOTE, writes=WRITES)
+                    home.push({"src/a.py": "fine\n"})
+                    for day, level in ((3, "report"), (4, "shadow")):
+                        home.level(level)
+                        self.ends(home, "noop", SAID["noop"], day=day, level=level)
+
+    def test_r_a_cage_that_fails_is_no_finding(self):
+        """At the first look at the target, whatever the class of the error. Near miss: the last day, without one."""
+        for case, path in (("a file with a cancelled command's word", "Cancelled."), ("an open proposal", "src/a.py")):
+            home = self.home({path: "original\n"})
+            if path == "Cancelled.":
+                home.level(allow='["Cancelled."]')
+            else:
+                home.change(pulls=[hub.remote_pull(1, branch())])
+            real = home.run
+            home.run = lambda day: real(day, caged=True)
+            for day, (name, how) in enumerate(itertools.product(("fork", "execv"), CAGE_ERRORS), 2):
+                with self.subTest(case, call=name, how=how), self.starting(1, self.no_cage(name, how)):
+                    OPENED.clear()
+                    self.ends(home, "failed", SAID["failed"], day=day, words=f"no {name}", tokens=False)
+                    self.assertEqual(OPENED, [])
+            self.ends(home, "noop", SAID["noop"], day=20, tokens=False)
 
     def test_d_what_the_detector_and_the_fixer_say(self):
         for text, state, reason, words in (
