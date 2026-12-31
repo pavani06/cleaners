@@ -69,6 +69,14 @@ def once(real, number=1, error=OSError):
     return call
 
 
+def expired(words):
+    return subprocess.TimeoutExpired(words, 300)
+
+
+def undecoded(words):
+    return UnicodeDecodeError("utf-8", b"x", 0, 1, words)
+
+
 class Lab(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -290,6 +298,15 @@ class Answers(Lab):
         with self.subTest("the engine cannot start it"):
             self.ends("failed", GOOD, "start", during=mock.patch.object(fix.subprocess, "Popen", broken))
 
+    def test_n3_an_error_that_looks_like_the_fixers_own(self):
+        """Its class says nothing: the time is not over, and the answer can be read."""
+        for name, place in (("max", mock.patch.object(fix, "max", once(max, error=expired), create=True)),
+                            ("wait", mock.patch.object(subprocess.Popen, "wait", once(subprocess.Popen.wait, error=expired))),
+                            ("loads", mock.patch.object(fix.json, "loads", once(json.loads, error=fix.Failed))),
+                            ("_answer", mock.patch.object(fix, "_answer", once(fix._answer, error=fix.Failed)))):
+            with self.subTest(name):
+                self.assertIn("injected", self.ends("failed", "give({'docs/a.md': 'x'})", "start", during=place).reason)
+
     def test_n4_what_the_fixer_is_given(self):
         os.environ["CLEANERS_SECRET"] = "inert"
         self.addCleanup(os.environ.pop, "CLEANERS_SECRET")
@@ -392,6 +409,8 @@ class Answers(Lab):
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
         import test_sweep  # it skips where Python cannot name each call
         warnings.simplefilter("ignore", ResourceWarning)  # what an error at a close leaves open; unittest puts it back
+        # For a forbidden answer also each class that fix.py names in an except or tells apart.
+        named = (Exception, cleaner.Refused, fix.Failed, RecursionError, expired, undecoded)
         for name, fixer, whole in (("forbidden", "give({'docs/a.md': 'x'})", ["start", True]),
                                    ("abstains", "print(json.dumps({'abstain': 'no'}))", ["start", False]),
                                    ("no answer", "print('{')", ["start", False]), ("dies", "sys.exit('no')", ["start", False])):
@@ -415,7 +434,7 @@ class Answers(Lab):
                 self.assertEqual(told, whole)
                 self.assertGreater(len(calls), 25)
                 for number in range(1, len(calls) + 1):
-                    for how in (OSError, ValueError):
+                    for how in (OSError, ValueError, *(named if name == "forbidden" else ())):
                         with self.subTest(name, call=calls[number - 1][:2], number=number, how=how):
                             ended, told, _ = trial(number, how)
                             self.assertIn(told, (["start"], whole))

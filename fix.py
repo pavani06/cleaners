@@ -57,7 +57,10 @@ class Blocked(cleaner.Refused):
 
 
 class Failed(cleaner.Refused):
-    """The fixer gave no answer that can be used."""
+    """The fixer gave no answer that can be used.
+
+    _start and _answer return it. Raised there it would be an error of the engine, as one of any other class is.
+    """
 
 
 class Rights(typing.NamedTuple):
@@ -252,8 +255,8 @@ def _first(run):
 
 
 def _start(name, folder, asked):
-    """The bytes this cleaner's fixer prints. Raises Failed when it is known that the fixer did not end well; any other error
-    is the engine's."""
+    """The bytes this cleaner's fixer prints, or a Failed when it is known that the fixer did not end well. Any error is the
+    engine's."""
     command = (["-P", "-c", CAGE, str(cleaner.ROOT), name] if cleaner.CAGED  # -P: no module comes from the target's copy
                else [str(cleaner.CLEANERS / name / "fix.py")])
     env = {"PATH": os.environ.get("PATH", ""), "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}  # as detect gives
@@ -268,15 +271,19 @@ def _start(name, folder, asked):
                 while True:
                     left = until - time.monotonic()
                     if left <= 0 or not select.select([fixer.stdout], [], [], left)[0]:
-                        raise late
+                        return late
                     if not (part := os.read(fixer.stdout.fileno(), 65536)):
                         break
                     said += part
                     if len(said) > LIMIT:
-                        raise Failed(f"the fixer printed more than {LIMIT} bytes")
-                fixer.wait(max(0, until - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                raise late from None
+                        return Failed(f"the fixer printed more than {LIMIT} bytes")
+                left = max(0, until - time.monotonic())
+                try:
+                    fixer.wait(left)
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() < until:  # only the clock says that the fixer is late
+                        raise
+                    return late
             finally:
                 try:
                     fixer.kill()
@@ -288,7 +295,7 @@ def _start(name, folder, asked):
             words = told.read().decode("utf-8", "replace").strip()
             if cleaner.CAGED and (code == CAGE_FAILED or code < 0):  # below 0 a signal ended the cage itself
                 raise cleaner.Refused(f"the fixer's cage ended with {code}: {words}")
-            raise Failed(f"the fixer ended with {code}: {words}")
+            return Failed(f"the fixer ended with {code}: {words}")
     return bytes(said)
 
 
@@ -303,14 +310,14 @@ def _parsed(said):
 
 
 def _answer(said):
-    """The files by path, or the reason of an abstention as text. Raises Failed when said is neither of the two objects."""
+    """The files by path, or the reason of an abstention as text, or a Failed when said is neither of the two."""
     try:
         answer = _parsed(said)
     except (ValueError, RecursionError):
         try:
             _parsed(said)
         except (ValueError, RecursionError) as error:
-            raise Failed(f"the fixer's answer is not one JSON object ({type(error).__name__})") from None
+            return Failed(f"the fixer's answer is not one JSON object ({type(error).__name__})")
         raise  # the same bytes can be read, so the engine failed and not the fixer
     if isinstance(answer, dict) and len(answer) == 1:
         files = answer.get("files")
@@ -318,7 +325,7 @@ def _answer(said):
             return files
         if cleaner.one_line(answer.get("abstain")):
             return answer["abstain"]
-    raise Failed("the fixer's answer is neither files with their text nor one line that says why it abstains")
+    return Failed("the fixer's answer is neither files with their text nor one line that says why it abstains")
 
 
 def propose(run, findings, starting, judged):
@@ -330,14 +337,13 @@ def propose(run, findings, starting, judged):
     abstained, state, reason, change = [], "failed", "", None
     try:
         for finding in sorted(set(findings)):
-            try:
-                with _copy(run, {}) as folder:
-                    starting()
-                    said = _start(run.name, folder, {"finding": finding, "allow": run.rights.allow})
-                answer = _answer(said)
-            except Failed:
+            with _copy(run, {}) as folder:
+                starting()
+                said = _start(run.name, folder, {"finding": finding, "allow": run.rights.allow})
+            answer = said if isinstance(said, Failed) else _answer(said)
+            if isinstance(answer, Failed):
                 judged(False)
-                raise
+                raise answer
             if isinstance(answer, dict) and not all([run.rights.may(path) for path in answer]):
                 state, reason = "blocked", FORBIDDEN  # from here on, whatever becomes of its record
                 judged(True)
