@@ -15,10 +15,11 @@ from urllib.parse import unquote
 # shortcut: one level of parentheses in a path; count deeper ones if a repo has them.
 LINK = re.compile(r"\]\((?=[ \t\n]*(?:<([^<>\n]*)>|((?:[^ \t\n()]|\([^ \t\n()]*\))*)))")
 SCHEME = re.compile(r"[a-z][a-z0-9+.-]*:", re.I)
-# A web address without its scheme: two slashes, a plain host name and its end. It is looked for before the target is
-# decoded, as "%2F%2F" starts a path. shortcut: any other target that starts with two slashes still means the root,
-# also with a third slash, a port or a user name; tell those apart if a repo has one.
-HOST = re.compile(r"//[a-z0-9.-]+(?:[/?#]|$)", re.I)
+# A web address without its scheme: two slashes, any user parts ending in "@", then a host, which does not start with
+# ":", up to the path. Looked for before decoding, as "%2F%2F" starts a path, and not with a backslash or "&" before
+# the path, which can stand for another character. shortcut: any other target that starts with two slashes still
+# means the root, as with a third slash or no host, where GitHub marks no other site; read those once that is shown.
+HOST = re.compile(r"//(?:[^/?#@\\&]*@)*[^/?#@:\\&][^/?#@\\&]*(?:[/?#]|$)")
 QUOTE = re.compile(r"^(?:[ \t]*>)+", re.M)  # the marks of a quote, which can split a target or a name
 
 
