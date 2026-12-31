@@ -1,5 +1,7 @@
 # What this cleaner looks for, in one sentence.
 problem = "A name that an import at the top level of a Python file binds and that stands nowhere else in that file."
+# The highest level it may hold: it proposes a fix, and the owner merges.
+ceiling = "propose"
 
 # Near miss: os, imported on the next line and used.
 [cases.never_used]
@@ -350,3 +352,145 @@ refuses = true
 [cases.warning_before_the_reason.files]
 "app.py" = 'digits = "\d"'
 "broken.py" = "def f(:\n"
+
+# What the fixer does, one finding at a time. An import goes only when its module is in Python's standard library.
+
+# The whole line goes, with its comment, and the blank lines around it stay.
+[fixes.stdlib]
+files = { "app.py" = "import sys\n\nimport os.path  # old page\n\nprint(sys.argv)\n" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+expected_files = { "app.py" = "import sys\n\n\nprint(sys.argv)\n" }
+
+# Every line of the statement goes.
+[fixes.stdlib-in-brackets]
+files = { "src/app.py" = "x = 1\nfrom os import (\n    path as p,  # old page\n)\nprint(x)\n" }
+finding = "src/app.py: p is imported and never used"
+allow = ["src/**"]
+expected_files = { "src/app.py" = "x = 1\nprint(x)\n" }
+
+# The byte order mark, the form feed, the accent and the missing last line end stay.
+[fixes.stdlib-bytes-that-stay]
+files = { "app.py" = "\ufeffimport os\r\n\fname = '\u00e9'" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+expected_files = { "app.py" = "\ufeff\fname = '\u00e9'" }
+
+# Both names are unused: each finding takes out its own, here with its alias.
+[fixes.one-of-several]
+files = { "app.py" = "from os import path as p, sep  # old page\n" }
+finding = "app.py: p is imported and never used"
+allow = ["**/*.py"]
+expected_files = { "app.py" = "from os import sep  # old page\n" }
+
+# The last name goes with the comma before it. Accents take two bytes.
+[fixes.one-of-several-last]
+files = { "app.py" = "from os import sep as \u00e9, path as caf\u00e9\nprint(\u00e9)\n" }
+finding = "app.py: caf\u00e9 is imported and never used"
+allow = ["**/*.py"]
+expected_files = { "app.py" = "from os import sep as \u00e9\nprint(\u00e9)\n" }
+
+# One name on each line: its line goes, and a comment on a line of its own stays.
+[fixes.one-of-several-own-line]
+files = { "app.py" = "from os import (\r\n    getcwd,\r\n    path,  # old page\r\n    # kept\r\n    sep,\r\n)\r\ngetcwd(sep)\r\n" }
+finding = "app.py: path is imported and never used"
+allow = ["docs/*", "a?p.py"]
+expected_files = { "app.py" = "from os import (\r\n    getcwd,\r\n    # kept\r\n    sep,\r\n)\r\ngetcwd(sep)\r\n" }
+
+# Left alone: a module from outside the standard library may be imported for what it does.
+[fixes.other-module]
+files = { "app.py" = "from requests import get, post\nget()\n" }
+finding = "app.py: post is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: with a dot before it, json is the project's own.
+[fixes.other-module-relative]
+files = { "app.py" = "from .json import dumps, loads\nloads()\n" }
+finding = "app.py: dumps is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: the repository has a queue.py, and which one is imported cannot be told.
+[fixes.other-module-same-name]
+files = { "app.py" = "from queue import Empty, Queue\nQueue()\n", "lib/queue.py" = "class Queue: pass\n" }
+finding = "app.py: Empty is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: another statement on the line.
+[fixes.shared-line]
+files = { "app.py" = "import os; print(1)\n" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: the backslash joins the import to the line above.
+[fixes.shared-line-by-backslash]
+files = { "app.py" = "print(1); \\\nimport os\n" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: two items bind xml.
+[fixes.dotted]
+files = { "app.py" = "import xml.dom, xml.sax\n" }
+finding = "app.py: xml is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: two items bind os, one of them without a dot.
+[fixes.dotted-and-plain]
+files = { "app.py" = "import os, os.path\n" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: two names on one line of several.
+[fixes.one-of-several-mixed-lines]
+files = { "app.py" = "from os import (\n    getcwd, path,\n    sep,\n)\ngetcwd(sep)\n" }
+finding = "app.py: path is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: no rule says whether the blank before the comma goes.
+[fixes.one-of-several-blank-before-comma]
+files = { "app.py" = "import os , sys\nprint(sys.argv)\n" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: without the last line, the file would gain a last line end.
+[fixes.stdlib-last-line-without-end]
+files = { "app.py" = "import sys\nprint(sys.argv)\nimport os" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: one line higher, the comment would change how Python reads the file.
+[fixes.stdlib-above-an-encoding]
+files = { "app.py" = "import os\n# coding: latin-1\nprint('\u00e9')\n" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: json stands nowhere else, so it would become a new finding.
+[fixes.stdlib-with-the-only-mention]
+files = { "app.py" = "import json\nfrom json import dumps\n" }
+finding = "app.py: dumps is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: one * covers no folder.
+[fixes.not-allowed]
+files = { "src/lib/app.py" = "import os\n" }
+finding = "src/lib/app.py: os is imported and never used"
+allow = ["src/*.py"]
+abstains = true
+
+# Left alone: the engine lets no cleaner write there, whatever the rules allow.
+[fixes.under-github]
+files = { ".github/app.py" = "import os\n" }
+finding = ".github/app.py: os is imported and never used"
+allow = ["**"]
+abstains = true
