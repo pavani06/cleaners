@@ -579,16 +579,17 @@ def own_ledger(path, flags):
 
 
 def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, path=None, begun=None, runs=None,
-            commit=None, target=None):
+            commit=None, target=None, admit=None):
     """Run one cleaner in shadow or report and record the run. Returns its ledger entry and the issue's address or None.
 
     collected is what this run's collector remembers: {} before the first turn. Without it a cleaner whose card names inputs
     ends failed, or blocked when its rules do not list each of them.
-    The last six are for a scheduled run. transport stands in for github. path is the target's own path when repo is only
+    The last seven are for a scheduled run. transport stands in for github. path is the target's own path when repo is only
     the routine's name for its open folder. begun gets the entry once its metadata is valid and before anything is written
     or sent; when it raises, so does this, and nothing was. runs is the routine's name for the open folder of the notes and
     the ledger. There a note whose name is taken raises Occupied, and nothing was written or sent. commit is this program's
-    verified revision, and target the enrolled repository as repo_name writes one: neither is then looked up again. A check
+    verified revision, and target the enrolled repository as repo_name writes one: neither is then looked up again. admit is
+    asked first of all, and a text it gives is why the run ends blocked, with no detector started. A check
     that failed, when it is a scheduled one or its cleaner's card names inputs, sends and reuses nothing, also when it has
     findings.
     """
@@ -599,6 +600,9 @@ def run_one(name, repo, hidden, rule, rules, collected=None, transport=None, pat
     needs = None  # what the card names in `inputs`, once it is read
     guard = None  # while the reserved name is checked: the one reason that check fails with, whatever the error
     try:
+        if admit and (reason := admit()):
+            end = "blocked"
+            raise Refused(reason)
         needs = load_card(name)["inputs"]
         if unlisted := validate.unlisted(rule, needs):
             end = "blocked"

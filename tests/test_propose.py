@@ -302,6 +302,83 @@ sys.addaudithook(lambda event, args: OPENED.append(str(args[0])) if event == "op
 FORBIDDEN, UNDECIDED = suspension.REASONS["forbidden"], suspension.REASONS["undecided"]
 
 
+class Slot(Base):
+    def refused(self, home, reason, day=2, state="blocked", **more):
+        """A gate refused: one fetch and nothing else, not even a look at the credential."""
+        OPENED.clear()
+        with mock.patch.object(cleaner, "detect", side_effect=AssertionError("a detector started")), \
+                mock.patch.object(cleaner, "collect", side_effect=AssertionError("a collection")):
+            look = self.ends(home, state, reason, day=day, tokens=False, **more)
+        self.assertEqual(OPENED, [])
+        return look
+
+    def test_b_a_refused_gate_starts_nothing_and_opens_no_credential(self):
+        home = self.home()
+        for day, (outputs, state) in enumerate((
+                ("", "no key"), ("{}", "absent"), ("{ pr = 0 }", "zero"), ("{ issue = 1 }", "issue")), 2):
+            with self.subTest(state):
+                home.level(outputs=outputs)
+                self.refused(home, routine.NO_ALLOWANCE, day)
+        for day, more in enumerate(({"allow": None}, {"allow": "[]"}, {"allow": '["src/[ab].py"]'},
+                                     {"allow": '["src/**"]\nprotected = ["!x"]'}), 7):
+            with self.subTest(more):
+                home.level(**more)
+                self.refused(home, routine.GATED, day, words="paths")
+        old = home.hash()
+        parsed = {"privacy": {}, "paths": {"allow": ["src/**"]}, "cleaners": {NAME: {"level": "propose"}}}
+        cards = (CARD.replace('"propose"', '"report"'), CARD.split("[fixes")[0], 'inputs = ["github.pulls"]\n' + CARD, CARD)
+        for text, paths in [(text, parsed["paths"]) for text in cards] + [(CARD, paths) for paths in (
+                {}, {"allow": []}, {"allow": ["src/[ab].py"]}, {"allow": ["src/**"], "protected": ["!x"]})]:
+            home.tool.joinpath("cleaners/look/cleaner.toml").write_text(text)
+            loaded = cleaner.tomllib.loads(text) | {"inputs": ["github.pulls"] if "inputs" in text else []}
+            with self.subTest("one gate, asked in two places", paths=paths), \
+                    mock.patch.object(cleaner, "load_card", lambda _: loaded), \
+                    mock.patch.object(cleaner, "copy_commit", side_effect=RuntimeError("past the gates")):
+                rules, said = parsed | {"paths": paths}, routine._gate(NAME, parsed | {"paths": paths})
+                with self.assertRaises(fix.Blocked if said else RuntimeError) as raised:
+                    fix.opened(NAME, rules, home.repo, "HEAD").__enter__()
+                self.assertEqual(f"{raised.exception}", said or "past the gates")
+        home.tool.joinpath("cleaners/look/cleaner.toml").write_text(CARD)
+        home.level(pinned=False)
+        self.refused(home, routine.UNPINNED, 11, line=None, level="no attempt")
+        home.pin()
+        card = home.tool / "cleaners/look/cleaner.toml"
+        for day, (why, text, state, reason) in enumerate((
+                ("ceiling", CARD.replace('"propose"', '"report"'), "blocked", routine.GATED),
+                ("inputs", 'inputs = ["github.pulls"]\n' + CARD, "blocked", routine.GATED),
+                ("`ceiling` is one of", CARD.replace('"propose"', '"shadow"'), "failed", SAID["failed"])), 12):
+            with self.subTest(why), mock.patch.object(cleaner, "version", lambda: home.revision):
+                card.write_text(text)
+                self.refused(home, reason, day, state, words=why)
+        card.write_text(CARD.split("[fixes")[0])
+        (home.tool / "cleaners/look/fix.py").unlink()
+        with mock.patch.object(cleaner, "version", lambda: home.revision):
+            self.refused(home, routine.GATED, 15, words="has no fixer")
+
+    def test_c_a_planted_case_that_fails(self):
+        home = self.home(planted=True)
+        with mock.patch.object(cleaner, "version", lambda: home.revision):
+            (home.tool / "cleaners/look/cleaner.toml").write_text(CARD.replace('"bad abstain\\n"', '"bad\\n"'))
+            OPENED.clear()
+            self.ends(home, "failed", SAID["failed"], words="it fails its own cases (fixes.left)", tokens=False)
+            self.assertEqual(OPENED, [])
+
+class SlotSuspended(Base):
+    """Table S in the real run."""
+
+    def test_a_private_repository_is_fetched_with_the_homes_credential_and_then_a_gate_refuses(self):
+        home, real, asked = self.home(), routine._copy_git, []
+
+        def git(copy, lock, *args, **more):
+            if args[0] == "fetch":
+                asked.append(base64.b64decode(more["env"]["GIT_CONFIG_VALUE_0"].rpartition(" ")[2]).decode())
+            return real(copy, lock, *args, **more)
+        home.level(outputs="{}")
+        OPENED.clear()
+        with mock.patch.object(routine, "_copy_git", git):
+            self.ends(home, "blocked", routine.NO_ALLOWANCE, tokens=False)
+        self.assertEqual((asked, OPENED), ([f"x-access-token:{HOMES}"], []))
+
 class ByHand(Base):
     def test_a_run_by_hand_never_proposes(self):
         home = self.home()
@@ -326,6 +403,25 @@ class ByHand(Base):
 
 
 class Credential(Base):
+    def test_b_a_pair_back_at_report_never_opens_it(self):
+        home, sent = self.home(), []
+        issue = {"number": 1, "id": 1, "node_id": "I", "state": "open", "title": "Cleaner look: findings",
+                 "body": "The cleaner `look` found 1:\n\n    src/a.py: bad",
+                 "url": f"https://api.github.com/repos/{SLUG}/issues/1",
+                 "repository_url": f"https://api.github.com/repos/{SLUG}", "html_url": f"https://github.com/{SLUG}/issues/1"}
+
+        def github(method, path, token, payload=None, went=None):
+            sent.append((method, token))
+            return [{"sha": home.base}] if "commits" in path else [issue]
+        for day, level, state, asked in ((2, "report", "reused", [("GET", HOMES)] * 2), (3, "shadow", "local_only", [])):
+            home.level(level)
+            OPENED.clear()
+            sent.clear()
+            with self.subTest(level), mock.patch.object(cleaner, "github", github):
+                self.ends(home, state, SAID[state], day=day, note=NOTE, level=level)
+                self.assertEqual((OPENED, sent), ([], asked))
+        self.assertTrue(home.own().exists())
+
     def test_e_no_name_is_the_temporary_one_of_another_pair(self):
         slugs = ["Team/one" + end for end in ("", ".new", ".token", ".token.new", ".json", ".json.new", ".abstained", ".txt")]
         for name in (lambda slug: routine._of_pair(NAME, slug), lambda slug: str(suspension.place("", NAME, slug))):

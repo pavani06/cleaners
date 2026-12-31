@@ -36,6 +36,8 @@ One attempt end to end, over the calls above:
 - clock_run(home, id, clock) is the same for a pair of the clock, which tick refuses: it brings the engine's copy of the
   target up to date, checks the program and the rules file against what was approved, runs the detector in a cage and reports
   to the live destination. Without a destination reconcile reads the live one.
+- At `propose`, which only clock_run runs, an attempt goes through fix.py, suspension.py and proposal.py, in _propose. Its
+  intent is in <id>.report too, as `proposal`. reconcile refuses it, and a person releases such a slot as failed or blocked.
 - One tick at a time in a process: a second one, in another thread or inside the first, is Refused and uses no slot.
 - A stop during a tick, by Ctrl+C or a signal, ends that process: start later scheduled work in a new one. To catch the stop
   and go on in the same process is not supported.
@@ -796,6 +798,12 @@ REASONS = {"noop": "nothing to report", "local_only": "the findings are in the l
            "blocked": "the report was refused before anything was sent",
            "failed": "the check or the delivery failed and nothing was sent",
            "uncertain": "the report may exist; the slot is held until that is known"}
+NO_ALLOWANCE = "the rules have no positive outputs.pr, so this cleaner may propose nothing"
+GATED = "the card, its inputs or the globs of paths do not let this cleaner propose; the notes say which"
+TAKEN = "the name of the next note is taken"
+QUOTE = " ("  # where a reason of proposal stops being fixed text
+LINES = {"noop": "noop", "local_only": "reported", "reused": "reported", "created": "proposed", "blocked": "blocked",
+         "failed": "failed", "uncertain": "failed"}  # what the ledger's line says of each end at `propose`
 USAGE = """usage, with the time of this machine in UTC:
     python3 routine.py enroll <state> <repo> <cleaner> <schedule>
     python3 routine.py tick <state> <id>
@@ -1002,8 +1010,8 @@ def _attempt(folder, id, repo, name, slot, destination, clocked, facts):
 
     try:
         rows = _attempts(folder, id, clocked and _once_each)  # the proof refuses a key that is twice, so no run may mend it
-    except Refused as error:
-        return blocked(str(error))
+    except Refused:  # in fixed words, because an error of this class may quote the target
+        return blocked(NO_RECORD)
     root = Path(repo.folder)
     try:
         if clocked:  # the committed bytes, read once: the ones compared with the pin are the ones obeyed
@@ -1018,10 +1026,13 @@ def _attempt(folder, id, repo, name, slot, destination, clocked, facts):
     except (OSError, ValueError, RecursionError, cleaner.Refused):
         rule = None
     if not (rule and rule["enabled"] and (rule["level"] == "shadow" or rule["level"] == "report"
-                                          and rule.get("outputs", {}).get("issue"))):
+                                          and rule.get("outputs", {}).get("issue")
+                                          or clocked and rule["level"] == "propose")):
         return blocked("the rules do not allow this cleaner now")
-    facts["allowed"] = rule["outputs"]["issue"] if rule["level"] == "report" else 0
-    if clocked:  # before any work, so that an attempt that dies leaves it
+    proposes, suspended = rule["level"] == "propose", ""
+    if not proposes:  # how many issues, and a pair that proposes opens none
+        facts["allowed"] = rule["outputs"]["issue"] if rule["level"] == "report" else 0
+    if clocked and not proposes:  # before any work, so that an attempt that dies leaves it
         with _write(folder) as db:
             db.execute("UPDATE starts SET allowed = ? WHERE pair = ? AND slot = ?", (facts["allowed"], id, slot))
     hidden = cleaner.never_read_filter(rules["privacy"].get("never_read", []))
@@ -1044,18 +1055,32 @@ def _attempt(folder, id, repo, name, slot, destination, clocked, facts):
                 os.unlink(file, dir_fd=folder)
             raise
 
+    def admit():  # inside the check, so that an error of it ends as the check's own do
+        nonlocal suspended
+        suspended = suspension.admit(suspension.place(_home(folder), name, clocked[2]), rule["level"])
+        return suspended
+
     transport = delivery.recording(github, record)
     try:
         notes = _notes(folder)
     except (OSError, cleaner.Refused):
         return blocked("the notes of this tool could land in an enrolled target")
+    if clocked:
+        import suspension
+    if proposes:
+        try:
+            return _propose(folder, id, root, name, slot, rules, clocked, where, github, begun, Path(_name(notes)), facts)
+        finally:
+            with contextlib.suppress(Exception):
+                os.close(notes)
     try:
         entry, url = cleaner.run_one(name, root, hidden, rule, source, transport=transport, path=str(repo), begun=begun,
                                      runs=Path(_name(notes)), commit=clocked and clocked[0],
-                                     collected={} if clocked else None, target=clocked and f"github.com/{clocked[2]}")
+                                     collected={} if clocked else None, target=clocked and f"github.com/{clocked[2]}",
+                                     admit=admit if clocked else None)
     except Exception as error:
         if isinstance(error, cleaner.Occupied) and transport.transmission == "not_sent":
-            return blocked("the name of the next note is taken")
+            return blocked(TAKEN)
         entry, url = {"outcome": "failed", "level": rule["level"]}, None
     finally:  # also when this process is told to stop
         facts["writes"] = github.writes
@@ -1088,7 +1113,104 @@ def _attempt(folder, id, repo, name, slot, destination, clocked, facts):
             with contextlib.suppress(Exception):  # without this fact the slot ends the same, and supports nothing
                 at_tip = send.tip(entry["repo"]) == cleaner.git(root, "rev-parse", "HEAD").strip()
         facts["at_tip"] = 1 if at_tip else None
-    return receipt | {"reason": REASONS[receipt["disposition"]]}
+    reason = suspended if receipt["disposition"] == "blocked" else ""
+    return receipt | {"reason": reason or REASONS[receipt["disposition"]]}
+
+
+def _gate(name, rules):
+    """Why the card, its inputs or the globs of paths do not let this cleaner propose, or "" when they do.
+
+    fix.opened asks the same and raises. Asked here first, a refusal is a text, and no error passes for one.
+    """
+    import cleaner
+    import fix
+    card, rule, paths = cleaner.load_card(name), rules["cleaners"][name], rules.get("paths", {})
+    if fix.LEVELS.index(card.get("ceiling", "report")) < fix.LEVELS.index("propose"):
+        return "the card's ceiling does not reach propose"
+    if not card.get("fixes"):
+        return "the cleaner has no fixer"
+    if unlisted := validate.unlisted(rule, card["inputs"]):
+        return f"{cleaner.RULES} does not list {', '.join(unlisted)} in cleaners.{name}.inputs"
+    if wrong := [glob for glob in (*paths.get("allow", []), *paths.get("protected", [])) if not fix.readable(glob)]:
+        return f"{cleaner.RULES}: paths does not take {wrong[0]!r}; use names from the root with *, ? and a whole **"
+    return "" if paths.get("allow") else f"{cleaner.RULES} has no paths.allow, so a fixer may write nothing"
+
+
+def _propose(folder, id, root, name, slot, rules, clocked, where, github, begun, runs, facts):
+    """The rest of _attempt at `propose`: one pull request or none, and the receipt of the slot. Only the clock gets here.
+
+    An error here ends the run failed, whatever its class. What is known already stays, whatever fails after it: a gate's
+    refusal, a forbidden answer, and what proposal.look and proposal.send say, which raise none. Before a send, a second note
+    whose name is taken still ends it blocked, and once the fixer ran one that cannot be written ends it failed, but neither
+    changes a forbidden answer. A ledger line that is not written fails an end that says that all is well and sent nothing.
+    The slot's reason is fixed text and a branch at most. What a gate, a fixer or any error says goes to the second note alone,
+    because it may hold a word of the target.
+    """
+    import cleaner
+    import fix
+    import suspension
+
+    def note(ending, lines, mode="x"):
+        """Whether the name was free, and these lines are there."""
+        try:  # named as run_one names one, because `judge` finds the first by its ending
+            file = open(runs / f"{now:%Y%m%dT%H%M%S%f}-{clocked[2].replace('/', '-')}-{name}{ending}", mode, encoding="utf-8",
+                        errors="surrogateescape")
+        except FileExistsError:
+            return False
+        with file:
+            file.write("\n".join(lines) + "\n")
+        return True
+
+    receipt = failed = {"disposition": "failed", "transmission": "not_sent", "reason": REASONS["failed"], "number": None}
+    entry, words = None, []
+    try:
+        now, target = datetime.now().astimezone(), f"github.com/{clocked[2]}"
+        line = {"cleaner": name, "repo": target, "version": clocked[0], "level": "propose", "cost_usd": 0,
+                "evidence": cleaner.is_evidence(name, target, clocked[0])}
+        begun(line)
+        entry = line
+        held = suspension.place(_home(folder), name, clocked[2])
+        if suspended := suspension.admit(held, "propose"):
+            receipt = failed | {"disposition": "blocked", "reason": suspended}
+        elif not rules["cleaners"][name].get("outputs", {}).get("pr"):
+            receipt = failed | {"disposition": "blocked", "reason": NO_ALLOWANCE}
+        elif refusal := _gate(name, rules):
+            receipt, words = failed | {"disposition": "blocked", "reason": GATED}, [refusal]
+        else:
+            commit = cleaner.git(root, "rev-parse", "HEAD").strip()
+            with fix.opened(name, rules, root, commit, {}, target) as run:
+                if not run.found:
+                    receipt = failed | {"disposition": "noop", "reason": REASONS["noop"]}
+    except Exception as error:
+        if receipt is failed:
+            words = [f"{error}" or error.__class__.__name__]
+    try:
+        if words and not note(".abstained.txt", words):
+            receipt = failed | {"disposition": "blocked", "reason": TAKEN}
+    except Exception:  # what is known already stays
+        pass
+    said, receipt = receipt["reason"], receipt | {"reason": REASONS[receipt["disposition"]]}
+    try:
+        receipt = receipt | {"reason": said.partition(QUOTE)[0]}
+    except Exception:  # the end is known, and matters more than its words
+        pass
+    if entry:
+        try:
+            text = json.dumps({"ts": datetime.now().astimezone().isoformat(timespec="seconds"), **entry,
+                               "outcome": LINES[receipt["disposition"]]}
+                              | ({"pr": receipt["number"]} if receipt["disposition"] == "created" else {}))
+            if validate.check_ledger(text):
+                raise Refused("the ledger line is invalid")
+            with open(runs / "ledger.jsonl", "a", encoding="utf-8", opener=cleaner.own_ledger) as ledger:
+                ledger.write(text + "\n")
+        except Exception:  # as in run_one, an end that says that all is well needs its line
+            if receipt["disposition"] in ("noop", "local_only", "reused"):
+                receipt = failed
+    facts["writes"] = github.writes
+    if receipt["disposition"] == "noop":
+        facts["at_tip"] = 1
+    number = receipt["number"]
+    return receipt | {"reason": receipt["reason"] + (f": pull request {number}" if number else "")}
 
 
 def _once(state, id, clock, destination, run=None, clocked=None, stop=None):
