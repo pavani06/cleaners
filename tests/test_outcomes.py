@@ -1,4 +1,6 @@
+import contextlib
 import copy
+import io
 import json
 import pathlib
 import random
@@ -9,6 +11,12 @@ from datetime import datetime
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import outcomes  # noqa: E402
+import routine  # noqa: E402
+sys.path.insert(0, str(ROOT / "tests"))
+try:
+    import test_value as values  # noqa: E402
+except unittest.SkipTest:  # Python 3.11 has not what its homes need; only ReasonCommands uses them
+    values = None
 
 PAIR = {"cleaner": "docs-refs", "repo": "github.com/example/one"}
 OTHER = PAIR | {"repo": "github.com/example/two"}
@@ -487,6 +495,191 @@ class Privacy(unittest.TestCase):
         self.assertEqual(measured, [])
         self.assertIn("open", AUDIT["events"])
         self.assertEqual(records, before)
+
+
+WRONG, NOTHING, OTHER_FIX, GOOD = "wrong detection", "right, nothing to do", "right, wrong fix", "right, good fix"
+REASONS = [(WRONG, True), (NOTHING, False), (OTHER_FIX, False), (GOOD, False)]  # each with whether the finding is false
+
+
+class ReasonRecords(unittest.TestCase):
+    """J on the records that summarize takes."""
+
+    def test_j2_j3_a_reason_only_with_its_verdict_and_only_in_a_judgment(self):
+        for reason in [reason for reason, _ in REASONS] + ["Wrong detection", "wrong", "", None, True, [WRONG]]:
+            for false in (True, False):
+                with self.subTest(reason=reason, false=false):
+                    records = [seen("a")], [judge(1, false, "a") | {"reason": reason}]
+                    if (reason, false) in REASONS:
+                        self.assertEqual(summary(*records)["findings"], judged([false]))
+                    else:
+                        with self.assertRaisesRegex(ValueError, "^judgment 1: reason is invalid or belongs to the other"):
+                            summary(*records)
+        for records in (dict(observations=[seen("a") | {"reason": GOOD}]), dict(minutes=[spend("setup", 1) | {"reason": GOOD}]),
+                        dict(attempts=[attempt("s1") | {"reason": GOOD}])):
+            with self.subTest(records):
+                with self.assertRaises(Exception) as caught:
+                    summary(**records)
+                self.assertRegex(repr(caught.exception), "^ValueError.*exactly the fields")
+
+    def test_j7_the_count_is_the_same_with_and_without_reasons(self):
+        for wrong, goal in ((2, "met"), (3, "missed")):
+            observations = [seen(f"c{n}") for n in range(12)]
+            plain = [judge(n, n < wrong) for n in range(10)] + [judge(20, True, "c9"), judge(21, False, "c9")]
+            reasons = [record | {"reason": WRONG if record["false"] else REASONS[1 + n % 3][0]} for n, record in enumerate(plain)]
+            got = summary(observations, plain)
+            self.assertEqual((got["findings"]["pending"], got["findings"]["false"], got["findings"]["goal"]), (2, wrong, goal))
+            for records in (reasons, plain[:5] + reasons[5:]):
+                self.assertEqual(summary(observations, records), got)
+
+
+@unittest.skipUnless(values, "the home of the clock needs Python 3.12")
+class ReasonCommands(values.Case if values else unittest.TestCase):
+    """J on the owner's commands, given as typed."""
+
+    def seen(self):
+        """A home whose pair has one finding."""
+        host = self.home()
+        host.runs(2, ends="created")
+        return host
+
+    def lists(self, host, said, left=0):
+        self.does(host, host.owner("judge"), [f"{values.GONE} {said} {values.pilot.FINDING}", f"{left} still to judge"])
+
+    def test_j1_a_judgment_without_a_reason_is_as_it_was(self):
+        host = self.seen()
+        for minute, verdict, was in ((0, "false", ""), (1, "true", ", was false")):
+            clock = f"21:0{minute}"
+            self.does(host, host.owner("judge", verdict, values.GONE, clock=clock), [f"{values.GONE} {verdict}{was}"],
+                      values.entries({values.GONE: [values.stamp(clock=clock), verdict == "false"]}))
+            self.lists(host, verdict)
+
+    def test_j2_j4_each_reason_is_saved_whole_and_a_later_judgment_replaces_it_whole(self):
+        host, was = self.seen(), ""
+        for minute, (reason, false) in enumerate(REASONS):
+            verdict = "false" if false else "true"
+            for more, clock in (((reason,), f"21:{minute}0"), ((), f"21:{minute}1"), ((reason,), f"21:{minute}2")):
+                with self.subTest(more, clock=clock):
+                    said = " ".join([verdict, *(f"({one})" for one in more)])
+                    self.does(host, host.owner("judge", verdict, values.GONE, *more, clock=clock), [f"{values.GONE} {said}{was}"],
+                              values.entries({values.GONE: [values.stamp(clock=clock), false, *more]}))
+                    self.lists(host, said)
+                    was = f", was {said}"
+
+    def test_j3_any_other_reason_is_refused_and_nothing_is_saved(self):
+        host = self.seen()
+        for there in (False, True):
+            if there:
+                host.good(host.owner("judge", "true", values.GONE, NOTHING))
+            for reason, false in REASONS:
+                with self.subTest(reason, there=there):
+                    self.refuses(host, host.owner("judge", "true" if false else "false", values.GONE, reason),
+                                 routine.OTHER_VERDICT)
+            for wrong in (("Wrong detection",), ("wrong",), ("",), ("right,nothing to do",), ("right, good fix ",),
+                          ("wrong", "detection"), (WRONG, WRONG)):
+                for verdict in ("true", "false"):
+                    with self.subTest(wrong, there=there, verdict=verdict):
+                        self.usage(host, host.owner("judge", verdict, values.GONE, *wrong))
+            self.lists(host, f"true ({NOTHING})" if there else "-", 1 - there)
+
+    def test_j3_a_file_with_a_reason_that_no_command_writes_is_refused_and_left(self):
+        host = self.seen()
+        host.good(host.owner("judge", "true", values.GONE, GOOD))
+        for more in ((WRONG,), ("lunch",), (None,), ([GOOD],), (GOOD, GOOD)):
+            (host.home / values.FILE).write_text(json.dumps(values.entries({values.GONE: [values.stamp(), False, *more]})))
+            for number, act in enumerate(host.four(values.GONE)):
+                with self.subTest(more, command=number):
+                    self.refuses(host, act, routine.NO_ENTRIES)
+
+    def test_j3_a_call_in_python_takes_one_reason_and_no_empty_one(self):
+        host = self.seen()
+        host.good(host.owner("judge", "false", values.GONE, WRONG))
+        kept = (host.home / values.FILE).read_bytes()
+        for more, error in (((OTHER_FIX, GOOD), TypeError), ((GOOD, GOOD), TypeError), (("",), routine.Refused)):
+            with self.subTest(more), values.mock.patch.object(routine, "_pair", wraps=routine._pair) as reads:
+                with self.assertRaises(error):
+                    routine.judge(host.home, *values.PAIR, values.pilot.at(2, "21:05"), "true", values.GONE, *more)
+                reads.assert_not_called()  # it is the first to read
+            self.assertEqual((host.home / values.FILE).read_bytes(), kept)
+
+    def test_j5_a_finding_judged_under_two_revisions_has_the_later_judgment(self):
+        home = values.propose.Home({"src/a.py": "bad\n"})
+        self.addCleanup(home.close)
+        code, first = values.code("src/a.py: bad"), home.revision
+        home.run(2)
+        self.assertEqual(values.typed(home, "judge", "false", code, WRONG), (0, [f"{code} false ({WRONG})"], ""))
+        with contextlib.redirect_stdout(io.StringIO()):
+            routine.clock_remove(home.home, home.folder / "units", home.id, values.pilot.at(2, "22:00"))
+        home.another()
+        home.install(day=2)
+        home.run(3)
+        self.assertNotEqual(home.revision, first)
+        self.assertTrue(list((home.tool / "runs").glob("*.txt")))  # it was found under the second one too
+        self.assertEqual(values.typed(home, "judge", "true", code, OTHER_FIX, day=3),
+                         (0, [f"{code} true ({OTHER_FIX}), was false ({WRONG})"], ""))
+        self.assertEqual(values.typed(home, "judge", day=3),
+                         (0, [f"{code} true ({OTHER_FIX}) src/a.py: bad", "0 still to judge"], ""))
+        self.assertEqual(json.loads((home.home / "value/look,team,one.json").read_text()),
+                         values.entries({code: [values.stamp(3), False, OTHER_FIX]}))
+
+    def test_j6_the_same_line_in_another_repository_has_its_own_judgment(self):
+        host, other = self.seen(), ("team/two", "docs-refs")
+        host.runs(2, ends="created", id=host.beside(other[0], {"README.md": values.pilot.BROKEN}))
+        self.does(host, host.owner("judge", "true", values.GONE, GOOD), [f"{values.GONE} true ({GOOD})"],
+                  values.entries({values.GONE: [values.stamp(), False, GOOD]}))
+        self.does(host, host.owner("judge", pair=other), [f"{values.GONE} - {values.pilot.FINDING}", "1 still to judge"])
+        self.does(host, host.owner("judge", "false", values.GONE, WRONG, pair=other), [f"{values.GONE} false ({WRONG})"],
+                  values.entries({values.GONE: [values.stamp(), True, WRONG]}), file="value/docs-refs,team,two.json")
+        self.lists(host, f"true ({GOOD})")
+
+    def test_j6_the_same_line_from_another_cleaner_has_its_own_judgment(self):
+        home = values.propose.Home({"src/a.py": "bad\n"}, names=("wide",))
+        self.addCleanup(home.close)
+        home.run(2)
+        home.push({}, home.rules() + home.rules(name="wide").partition("allow")[2].partition("\n")[2])
+        home.pin()
+        home.install(name="wide")
+        home.credential("token-of-wide", name="wide")
+        home.run(2)
+        code = values.code("src/a.py: bad")
+        values.typed(home, "judge", "true", code, GOOD)
+        self.assertEqual(values.typed(home, "judge", name="wide"), (0, [f"{code} - src/a.py: bad", "1 still to judge"], ""))
+        values.typed(home, "judge", "false", code, WRONG, name="wide")
+        for name, said in (("look", f"true ({GOOD})"), ("wide", f"false ({WRONG})")):
+            self.assertEqual(values.typed(home, "judge", name=name),
+                             (0, [f"{code} {said} src/a.py: bad", "0 still to judge"], ""))
+
+    def test_j7_the_summary_shows_nothing_of_a_reason(self):
+        host = self.seen()
+        for reason, false in REASONS:
+            for more in ((), (reason,)):
+                with self.subTest(more, false=false):
+                    host.good(host.owner("judge", "false" if false else "true", values.GONE, *more))
+                    self.does(host, host.owner("value"), values.summary(1, int(false), groups=[(1, "created 1", "none")]))
+
+    def test_j8_a_cut_at_each_call_leaves_the_earlier_judgment_or_the_new_one_whole(self):
+        class Judging(values.Recording):
+            def __init__(self):
+                super().__init__("judge", True)
+                self.host.good(self.host.owner("judge", "false", values.GONE, WRONG, clock="20:00"))
+                self.kept, self.typed = self.file.read_bytes(), (*self.typed, GOOD)
+        hows, name = (OSError, FileNotFoundError, values.KILL), f"<root>/home/{values.FILE}"
+        old = values.entries({values.GONE: [values.stamp(clock="20:00"), True, WRONG]}, values.FIVE)
+        new = values.entries({values.GONE: [values.stamp(clock="21:00"), False, GOOD]}, values.FIVE)
+        again = values.entries({values.GONE: [values.stamp(clock="21:05"), False, GOOD]}, values.FIVE)
+        said = f"{values.GONE} true ({GOOD}), was "
+        calls, whole, trials = values.sweeping.sweep(Judging, hows)
+        seen = set()
+        for number, how, (first, second) in [(None, None, whole), *trials]:
+            with self.subTest(call=how and calls[number][0], how=how):
+                kept = json.loads(first["files"][name][1])
+                self.assertIn(kept, (old, new))
+                done = kept == new
+                seen.add((how, done))
+                if how != values.KILL:
+                    self.assertIn(first["exit"], [["returned", 1], *[["returned", 0]] * done])
+                self.assertEqual((second["exit"], second["out"], json.loads(second["files"][name][1])),
+                                 (["returned", 0], [said + (f"true ({GOOD})" if done else f"false ({WRONG})")], again))
+        self.assertEqual(seen, {(None, True), *((how, done) for how in hows for done in (False, True))})
 
 
 if __name__ == "__main__":
