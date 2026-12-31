@@ -165,7 +165,8 @@ def caged(name, program="detect.py"):
 
     copy, python = os.getcwd(), os.path.realpath(sys.executable)
     shown = [folder for folder in ("/usr", "/bin", "/lib", "/lib64", "/nix/store", os.path.realpath(sys.base_prefix),
-                                   str(CLEANERS), str(ROOT / "scripts")) if os.path.isdir(folder)]
+                                   str(CLEANERS), str(ROOT / "scripts"))
+             if folder == str(CLEANERS) or os.path.isdir(folder)]  # isdir hides an error, and all need the cleaners
     user, group = os.getuid(), os.getgid()
     call("unshare", 0x10000000 | 0x00020000 | 0x40000000 | 0x20000000 | 0x08000000)  # user, mount, network, process, IPC
     for file, text in (("setgroups", "deny"), ("uid_map", f"1000 {user} 1"), ("gid_map", f"1000 {group} 1")):

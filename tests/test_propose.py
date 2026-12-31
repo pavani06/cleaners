@@ -412,10 +412,11 @@ class Slot(Base):
             return real(command, **options)
         return mock.patch.object(subprocess, "run", run)
 
-    def no_cage(self, name, how="OSError"):
-        """An act for `starting`: the cage itself cannot be made, because this call of it raises."""
-        code = (f"import os, sys\nsys.path.insert(0, sys.argv.pop(1))\nimport cleaner\ndef fails(*_): raise {how}('no {name}')"
-                f"\nos.{name} = fails\nsys.exit(cleaner.main(sys.argv))")
+    def no_cage(self, name, how="OSError", when="True"):
+        """An act for `starting`: while the cage is made, this call raises, each time or when its arguments `a` are these."""
+        code = (f"import os, sys\nsys.path.insert(0, sys.argv.pop(1))\nimport cleaner\nreal = os.{name}\ndef fails(*a, **more):\n"
+                f"    if {when}: raise {how}('no {name}')\n    return real(*a, **more)\n"
+                f"os.{name} = fails\nsys.exit(cleaner.main(sys.argv))")
         return lambda real, command, options: real(
             [sys.executable, "-c", code, str(cleaner.ROOT), "caged", NAME], **options)
 
@@ -454,6 +455,10 @@ class Slot(Base):
         for name, how in itertools.product(("fork", "execv"), CAGE_ERRORS):
             with self.subTest("a refusal", by="a cage that failed", call=name, how=how):
                 planted(REFUSES, 3, self.no_cage(name, how), caged=True, fails="c")
+        for how in ("OSError", "FileNotFoundError", "ValueError"):  # the detector would not refuse, so any refusal is the cage's
+            with self.subTest("a refusal", by="a look at the cleaners' folder that failed", how=how):
+                planted(REFUSES.replace("refuse\\n", "fine\\n"), 3,
+                        self.no_cage("stat", how, "a[0] == str(cleaner.CLEANERS)"), caged=True, fails="c")
 
     def test_r_a_real_refusal_counts_whatever_its_code(self):
         """In the cage and out of it, at each level, and for `clock add`, which has a cage alone."""
