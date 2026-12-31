@@ -49,29 +49,43 @@ expected = ["docs/web.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.m
 "docs/web.md" = "Web."
 "docs/real.md" = "Real."
 
-# Two slashes and a host name are a web address without its scheme, also when a folder has that name, so no link to
-# the page. Near misses, one per wrong reader: docs/root.md for one that drops every target with a leading slash;
-# docs/encoded.md for one that looks for the slashes after decoding, where "%2F%2F" starts a path; docs/query.md
-# for one that looks past the start of the target; docs/three.md and docs/user.md for one that takes any two leading
-# slashes for an address. With a third slash, or a user name and no host, GitHub does not mark the link as leading
-# elsewhere, so the safe reading stays: the root.
+# Two slashes and a host are a web address without its scheme, so no link to the page: also when a folder has the
+# host's name, or a port, a user name or an unusual character stands with it. Near misses, one per wrong reader:
+# docs/root.md for one that drops every target with a leading slash; docs/encoded.md for one that looks for the
+# slashes after decoding, where "%2F%2F" starts a path; docs/query.md for one that looks past the start of the
+# target; docs/three.md, docs/port-alone.md and docs/user-alone.md for one that asks for no host; docs/escape.md
+# and docs/reference.md for one that reads "\/" and "&sol;" as written, where GitHub reads a third slash. With a
+# third slash, or with only a port or a user name, GitHub does not mark the link as leading elsewhere, so the safe
+# reading stays: the root.
 [cases.address_without_a_scheme]
 expected = [
   "docs/host.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "docs/port.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "docs/underscore.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "docs/user.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
   "docs/web.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
 ]
 [cases.address_without_a_scheme.files]
 "AGENTS.md" = '''
 [plain](//example.org/../docs/web.md) [angle](<//example.org/../docs/web.md>) [host](//docs/host.md)
+[port](//example.org:8080/../docs/port.md) [user](//user@example.org/../docs/user.md)
+[underscore](//exa_mple.org/../docs/underscore.md)
 [root](/docs/root.md) [encoded](%2F%2Fexample.org/../docs/encoded.md) [query](docs/query.md?from=//example.org)
-[three](///docs/three.md) [user](//user@/../docs/user.md)'''
+[three](///docs/three.md) [port alone](//:8080/../docs/port-alone.md) [user alone](//user@/../docs/user-alone.md)
+[escape](//\/../docs/escape.md) [reference](//&sol;docs/../docs/reference.md)'''
 "docs/web.md" = "Web."
 "docs/host.md" = "Host."
+"docs/port.md" = "Port."
+"docs/user.md" = "User."
+"docs/underscore.md" = "Underscore."
 "docs/root.md" = "Root."
 "docs/encoded.md" = "Encoded."
 "docs/query.md" = "Query."
 "docs/three.md" = "Three."
-"docs/user.md" = "User."
+"docs/port-alone.md" = "Port alone."
+"docs/user-alone.md" = "User alone."
+"docs/escape.md" = "Escape."
+"docs/reference.md" = "Reference."
 
 # A no-break space is part of a target or a name, so it names another file. Near misses: a tab, which is white space.
 [cases.no_break_space]
