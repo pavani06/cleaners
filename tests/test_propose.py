@@ -320,6 +320,18 @@ class Slot(Base):
         OPENED.clear()
         look = self.ends(home, "noop", SAID["noop"], day=6, tokens=False)
         self.assertEqual((OPENED, look["start"]["at_tip"], look["start"]["writes"]), ([], 1, 0))
+        with self.subTest("an earlier proposal that a kill left"):
+            if not sweeping:
+                self.skipTest("needs Python 3.12")
+            home = self.home()
+            with mock.patch.object(proposal, "agrees", lambda *_: os.kill(os.getpid(), signal.SIGKILL)):
+                self.assertEqual(sweeping.apart(lambda: home.run(2), home.out), ("killed",))
+            self.assertEqual(home.look()["pulls"], 1)
+            home.release(2)
+            home.push({"src/a.py": "fine\n"})
+            OPENED.clear()
+            look = self.ends(home, "noop", SAID["noop"], day=3, tokens=False)
+            self.assertEqual((OPENED, look["start"]["at_tip"], look["start"]["writes"]), ([], 1, 0))
 
     def refused(self, home, reason, day=2, state="blocked", **more):
         """A gate refused: one fetch and nothing else, not even a look at the credential."""
@@ -366,6 +378,7 @@ class Slot(Base):
         card = home.tool / "cleaners/look/cleaner.toml"
         for day, (why, text, state, reason) in enumerate((
                 ("ceiling", CARD.replace('"propose"', '"report"'), "blocked", routine.GATED),
+                ("ceiling", CARD.replace('ceiling = "propose"\n', ""), "blocked", routine.GATED),
                 ("inputs", 'inputs = ["github.pulls"]\n' + CARD, "blocked", routine.GATED),
                 ("`ceiling` is one of", CARD.replace('"propose"', '"shadow"'), "failed", SAID["failed"])), 12):
             with self.subTest(why), mock.patch.object(cleaner, "version", lambda: home.revision):
@@ -374,7 +387,7 @@ class Slot(Base):
         card.write_text(CARD.split("[fixes")[0])
         (home.tool / "cleaners/look/fix.py").unlink()
         with mock.patch.object(cleaner, "version", lambda: home.revision):
-            self.refused(home, routine.GATED, 15, words="has no fixer")
+            self.refused(home, routine.GATED, 16, words="has no fixer")
 
     def test_c_a_planted_case_that_fails(self):
         home = self.home(planted=True)
@@ -482,6 +495,10 @@ class Slot(Base):
                 home = self.home()
                 home.start(hub.remote_pull(7, branch("x")))
                 self.ends(home, "reused", f"{proposal.OPEN}: pull request 7", note=NOTE, tokens=True)
+        with self.subTest("reused", ledger="fails"), mock.patch.object(routine, "open", broken, create=True):
+            home = self.home()
+            home.start(hub.remote_pull(7, branch("x")))
+            self.ends(home, "failed", SAID["failed"], line=None, note=NOTE, tokens=True)
 
     def test_i_no_class_of_an_error_passes_for_a_gate(self):
         for how in HOWS:
@@ -537,6 +554,10 @@ class Slot(Base):
             look = self.ends(home, "blocked", FORBIDDEN, note=BOTH, tokens=True)
             self.assertEqual(look["suspended"]["cause"], "forbidden")
             self.ends(self.home(both), "failed", SAID["failed"], note=BOTH, tokens=True)
+            self.ends(self.home({"src/a.py": "bad abstain\n"}), "failed", SAID["failed"], note=NOTE, tokens=True)
+            home = self.home()
+            home.level(allow=None)
+            self.ends(home, "blocked", routine.GATED, tokens=False)  # a gate's refusal stays once known
 
     def resolves(self, home, day=2):
         """No caller settles this slot as sent, whatever it claims."""
@@ -695,6 +716,17 @@ class Slot(Base):
                         look = self.ends(home, state, reason, note=BOTH if two else NOTE, writes=writes, tokens=True,
                                          words=(ABSTAINED if two else "") + "src/a.py: bad\n", hold=state == "uncertain")
                         self.assertEqual(look["saved"] is None, number == 1)
+
+        def before(folder, name, *args):
+            if name.endswith(".report"):
+                raise OSError("src/a.py: bad")
+            save(folder, name, *args)
+        with self.subTest("the intent, before its rename"), mock.patch.object(routine, "_save", before):
+            self.ends(self.home(), "blocked", proposal.UNSAVED, note=NOTE, words="src/a.py: bad\n", tokens=True)
+        with self.subTest("an error in cutting the reason"), mock.patch.object(routine, "QUOTE", ""):  # no separator raises
+            home = self.home()
+            home.start(twist=hub.replying("/pulls", (None, {})))
+            self.ends(home, "uncertain", SAID["uncertain"], note=NOTE, writes=WRITES, hold=True)
 
     @unittest.skipUnless(sweeping, "needs Python 3.12")
     def test_o_a_kill_leaves_the_targets_text_in_a_temporary_folder_alone(self):
@@ -1135,6 +1167,17 @@ class Credential(Base):
                 self.assertEqual(main("--remove", home.home, SLUG, NAME)[0], 1)
             self.assertTrue(home.own().exists())
             home.own().with_name(home.own().name + ".new").write_text(OWN)
+        with routine._alone(home.home / "lock"):
+            for args in ((home.home, SLUG, NAME), ("--remove", home.home, SLUG, NAME)):
+                self.assertEqual(main(*args, text="another"), (1, f"{routine.HOME_BUSY}\n"))
+        self.assertEqual(home.own().read_text(), OWN)
+        for number in (1, 2):  # nor does one in a look, because the second look finds the file
+            home.credential(OWN)
+            home.own().with_name(home.own().name + ".new").write_text(OWN)
+            with mock.patch.object(routine, "os", routines.Cut("stat", "before", FileNotFoundError, number)):
+                self.assertEqual(main("--remove", home.home, SLUG, NAME), (0, ""))
+            self.assertEqual(list(home.own().parent.iterdir()), [])
+        home.credential(OWN)
         for _ in "again":
             self.assertEqual(main("--remove", home.home, SLUG, NAME), (0, ""))
         self.assertEqual(list(home.own().parent.iterdir()), [])
@@ -1227,6 +1270,24 @@ class Status(Base):
             home.run(2)
         slot = seen[0]["slots"][0]
         self.assertEqual((seen[0]["suspended"], slot["state"], slot["level"]), (None, "running", "propose"))
+        with self.subTest("it began after the first look"):
+            home, status = self.home(), routine.status
+            looks = [status(home.state_folder, pilot.at(2, "18:01"))]
+            with mock.patch.object(fix, "_start", start), \
+                    mock.patch.object(routine, "status", lambda *args: looks.pop() if looks else status(*args)):
+                home.run(2)
+            self.assertEqual((seen[1]["suspended"], seen[1]["slots"][0]["state"]), (None, "running"))
+        with self.subTest("of a pair that a record suspends"):
+            home, admit = self.home({"src/a.py": "bad forbidden\n"}), suspension.admit
+            home.run(2)
+
+            def asked(*args):
+                seen.append(routine.overview(home.state_folder, pilot.at(3, "18:01"))[0])
+                return admit(*args)
+            with mock.patch.object(suspension, "admit", asked):
+                home.run(3)
+            held = seen[2]["suspended"] or {}
+            self.assertEqual((held.get("cause"), seen[2]["slots"][1]["state"]), ("forbidden", "running"))
 
 
 if __name__ == "__main__":
