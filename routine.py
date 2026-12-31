@@ -1,8 +1,9 @@
 """Run an enrolled cleaner in one repo at its scheduled minute, at most once per slot on this machine.
 
-A systemd timer calls `clock run` for a pair of the clock, which reports to GitHub. `clock add` writes that timer and nothing
-here turns it on. Whoever rehearses calls tick, which has no timer. Both go through run_due. A slot is a scheduled UTC minute,
-written as ISO 8601 text. The state is a folder outside every target. clock is a function that returns an aware datetime.
+A systemd timer calls `clock run` for a pair of the clock, which reports or proposes to GitHub. `clock add` writes that timer
+and nothing here turns it on. Whoever rehearses calls tick, which has no timer. Both go through run_due. A slot is a scheduled
+UTC minute, written as ISO 8601 text. The state is a folder outside every target. clock is a function that returns an aware
+datetime.
 
 For the caller:
 - enroll(state, repo, cleaner, schedule, clock) returns the enrollment's id, a random text. Keep it: every other call takes
@@ -446,8 +447,9 @@ def _live(folder, pair):
     return False
 
 
-def _refusal(target, cleaner, schedule):
-    """Why the rules in this open target do not allow the cleaner now; empty when they do. Never quotes the rules."""
+def _refusal(target, cleaner, schedule, clocked):
+    """Why the rules in this open target do not allow the cleaner now; empty when they do. Never quotes the rules. clocked says
+    whether the clock runs it, which alone proposes."""
     import cleaner as runner  # here, because cleaner.py will import this module
     repo = _name(target)
     try:
@@ -474,7 +476,7 @@ def _refusal(target, cleaner, schedule):
     if not rule["enabled"]:
         return "disabled in the rules"
     # The same limits cleaner.run sets before run_one, which a scheduled run calls for one pair.
-    if rule["level"] not in ("shadow", "report"):
+    if rule["level"] not in ("shadow", "report") and not (clocked and rule["level"] == "propose"):
         return "unsupported level"
     if rule["level"] == "report" and not rule.get("outputs", {}).get("issue"):
         return "report without an issue budget"
@@ -515,7 +517,7 @@ def enroll(state, repo, cleaner, schedule, clock, clocked=None):
         identity = _identity(target)
         if not identity:
             raise Refused(f"the file system of {repo} {NO_BIRTH}")
-        if reason := _refusal(target, cleaner, schedule):
+        if reason := _refusal(target, cleaner, schedule, clocked is not None):
             raise Refused(f"cannot enroll {cleaner} for {repo}: {reason}")
         if parent is not None:
             _outside(parent, {identity})
@@ -631,7 +633,8 @@ def run_due(state, id, clock, callback, mark="", run=None):
             if None in looks:
                 reason = MOVED
             else:
-                reason = "paused" if fresh["paused"] else _refusal(looks[1], pair["cleaner"], fresh["schedule"])
+                reason = "paused" if fresh["paused"] else _refusal(
+                    looks[1], pair["cleaner"], fresh["schedule"], run is not None)
             due = slot in _expected(fresh["schedule"], fresh["enrolled"], now)
             # The last look fixes the folder callback gets. Only the time of the dispatch comes after it.
             if not reason and (target := _look(attempt, pair)) is None:
@@ -746,6 +749,33 @@ def status(state, clock):
         return pairs
 
 
+def overview(state, clock):
+    """What the command `status` prints: status, with the `level` that each slot's attempt recorded in the slot, and what
+    suspends each pair in `suspended`."""
+    after, pairs = status(state, clock), None
+    while after != pairs:  # equal on both sides of the reads, so a mark found between them is of no run that ended meanwhile
+        pairs, levels, found = after, {}, {}
+        with _state(state) as folder:
+            home = _home(folder)
+            for pair in pairs:
+                levels[pair["id"]] = _levels(folder, pair["id"])
+                copy = Path(pair["repo"])  # of a pair of the clock it is <home>/pairs/<cleaner>/<owner>/<repo>/<revision>
+                if not pair["retired"] and copy.is_relative_to(home / "pairs"):
+                    import suspension  # here, because a rehearsal needs none of it
+                    found[pair["id"]] = suspension.found(suspension.place(home, pair["cleaner"], "/".join(copy.parts[-3:-1])))
+        after = status(state, clock)
+    for pair in pairs:
+        known, held = levels[pair["id"]], found.get(pair["id"])
+        for slot in pair["slots"]:
+            slot["level"] = NO_RECORD if known is None else known.get(slot["slot"], "no attempt")
+        if held and held["cause"] == "undecided" and any(slot["state"] == "running" for slot in pair["slots"]):
+            held = None  # the mark of the run that goes on
+        pair["suspended"] = held and held | {"reason": suspension.REASONS[held["cause"]], "lifted_by": (
+            f"a run under approved rules at the level {' or '.join(held['lifted_by'])}" if held["lifted_by"] else
+            "you alone: look at this pair's file in <home>/suspended/ and delete it")}
+    return pairs
+
+
 # One scheduled attempt end to end. Only laboratory callers give it a destination. A run of the clock has the live one.
 
 NO_RECORD = "the record of the attempts is unreadable"
@@ -775,6 +805,7 @@ USAGE = """usage, with the time of this machine in UTC:
     python3 routine.py resolve <state> <id> <slot> failed|blocked <evidence>
     python3 routine.py clock engine <home> <source> <revision>
     python3 routine.py clock token <home>     with the token on standard input
+    python3 routine.py clock token [--remove] <home> <owner/repo> <cleaner>     the pair's own, to propose
     python3 routine.py clock add <home> <units> <owner/repo> <cleaner> <schedule> <rules hash>
     python3 routine.py clock run|settle <home> <id>
     python3 routine.py clock remove <home> <units> <id>
@@ -843,6 +874,14 @@ def _attempts(folder, id, pairs=None):
             for row in rows.values()):
         raise Refused(NO_RECORD)
     return rows
+
+
+def _levels(folder, id):
+    """{slot: the level that its attempt recorded}, or None when that record cannot be read or has a key twice."""
+    try:
+        return {slot: row["level"] for slot, row in _attempts(folder, id, _once_each).items()}
+    except Exception:  # whatever it is, nobody knows the level
+        return None
 
 
 @contextlib.contextmanager
@@ -936,6 +975,17 @@ def _notes(folder):
         os.close(runs)
         raise
     return runs
+
+
+def _home(folder):
+    """The home of the clock whose state this open folder is, <home>/state/<revision>."""
+    return Path(os.readlink(_name(folder))).parent.parent  # of a rehearsal's folder too, which may be right below /
+
+
+def _of_pair(name, target):
+    """Where in the home the credential is that this pair alone proposes with. target is an owner/repo in any letter case. The
+    end is fixed, so that no repository's name makes it the `.new` of another pair's save."""
+    return f"tokens/{name},{target.lower().replace('/', ',')}.token"
 
 
 def _attempt(folder, id, repo, name, slot, destination, clocked, facts):
@@ -1163,9 +1213,9 @@ def _fetch(copy, target, token, lock):
     _copy_git(copy, lock, "update-ref", "refs/cleaners/tip", head)
 
 
-def _token(home):
-    """The report's token, empty when there is none or it is malformed."""
-    file = home / "token"
+def _token(home, name="token"):
+    """The token in this file of the home, the report's by default. Empty when there is none or it is malformed."""
+    file = home / name
     try:
         text = file.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
@@ -1269,6 +1319,26 @@ def clock_token(home, text):
         raise Refused("give the token alone, in one line, on standard input")
     with _alone(Path(home, "lock"), HOME_BUSY), _opened(home, os.O_RDONLY | os.O_DIRECTORY) as folder:
         _save(folder, "token", token, str)
+
+
+def clock_credential(home, target, name, text=None):
+    """Store the token that this pair alone proposes with, an owner/repo and a cleaner's id, as clock_token does the report's.
+    Without text take it away."""
+    import cleaner
+    if not (re.fullmatch(cleaner.SLUG, target) and validate.ID.fullmatch(name)):
+        raise Refused("name the target as owner/repo, and the cleaner by its id")
+    token, place = (text or "").strip(), Path(home, _of_pair(name, target))
+    if text is not None and not re.fullmatch(r"[!-~]+", token):
+        raise Refused("give the token alone, in one line, on standard input")
+    with _alone(Path(home, "lock"), HOME_BUSY):
+        os.makedirs(place.parent, 0o700, exist_ok=True)
+        with _opened(place.parent, os.O_RDONLY | os.O_DIRECTORY) as folder:
+            if token:
+                _save(folder, place.name, token, str)
+            else:
+                for left in (f"{place.name}.new", place.name):  # half a save has the token too
+                    if not _gone(place.with_name(left)):
+                        os.unlink(left, dir_fd=folder)
 
 
 def _clock_pairs(state):
@@ -1832,6 +1902,10 @@ def main(argv):
                 clock_engine(home, source, revision)
             case ["clock", "token", home]:
                 clock_token(home, sys.stdin.read())
+            case ["clock", "token", "--remove", home, target, name]:
+                clock_credential(home, target, name)
+            case ["clock", "token", home, target, name]:
+                clock_credential(home, target, name, sys.stdin.read())
             case ["clock", "add", home, units, target, name, schedule, pin]:
                 print(clock_add(home, units, target, name, schedule, pin, _utc))
             case ["clock", "settle", home, id]:
