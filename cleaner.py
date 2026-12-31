@@ -129,16 +129,17 @@ def surely(process):
     wait = process.wait
 
     def known(timeout=None):
-        until, pause = time.monotonic() + (timeout or 0), 0.001
+        until, pause = time.monotonic() + (timeout or 0), 0.0005
         while process.returncode is None:
             ended, status = os.waitpid(process.pid, 0 if timeout is None else os.WNOHANG)
             if ended:
                 process.returncode = os.waitstatus_to_exitcode(status)
-            elif time.monotonic() >= until:
-                raise subprocess.TimeoutExpired(process.args, timeout)
-            else:
+            elif timeout is not None:
+                left = until - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(process.args, timeout)
+                pause = min(pause * 2, left, 0.05)
                 time.sleep(pause)
-                pause = min(pause * 2, 0.05)
         return wait(timeout)
     process.wait = known
     return process
@@ -146,16 +147,18 @@ def surely(process):
 
 def run_detector(command, *, input, timeout, **options):
     """What subprocess.run gives for this command and both its streams, but with the wait of surely."""
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          **options) as process:
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               **options)
+    try:
+        printed, said = surely(process).communicate(input, timeout=timeout)
+    finally:
         try:
-            printed, said = surely(process).communicate(input, timeout=timeout)
-        except BaseException:
-            try:
+            if process.returncode is None:
                 process.kill()
-            except Exception:  # once more, because the wait at the end of `with` has no limit
-                process.kill()
-                raise
+            process.__exit__(None, None, None)
+        except Exception:  # retry the whole cleanup, including a kill or a wait that failed
+            process.kill()
+            process.__exit__(None, None, None)
             raise
     return subprocess.CompletedProcess(command, process.returncode, printed, said)
 

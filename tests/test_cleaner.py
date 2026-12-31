@@ -168,9 +168,31 @@ class Factory(Base):
                 cleaner.surely(process).wait(-1)
             process.kill()
 
+    def test_a_detector_that_ends_after_its_limit_is_late(self):
+        """The clock is the test's own. The engine asks for the last time when no time is left, and not after it."""
+        self.make("closed", "import os; os.close(1); os.close(2)")
+        real = os.waitpid
+        for ends, late in ((0, False), (0.13, False), (0.14, True), (9, True)):
+            now = [0]
+
+            def sleep(seconds):
+                self.assertTrue(0 < seconds <= 0.05, seconds)
+                now[0] += seconds
+
+            def waitpid(pid, options):
+                return (0, 0) if options and now[0] < ends else real(pid, 0)
+            clock = {"monotonic": lambda: now[0], "sleep": sleep}
+            with self.subTest(ends=ends), mock.patch.multiple(time, **clock), mock.patch.object(os, "waitpid", waitpid), \
+                    mock.patch.object(subprocess, "_time", clock["monotonic"]), mock.patch.object(cleaner, "TIMEOUT", 0.13):
+                if late:
+                    with self.assertRaisesRegex(cleaner.Refused, "more than 0.13 seconds"):
+                        cleaner.detect("closed", self.folder, [])
+                else:
+                    self.assertEqual(cleaner.detect("closed", self.folder, []), [])
+                self.assertAlmostEqual(now[0], min(ends, 0.13))
+
     def test_an_error_at_each_call_from_the_start_of_a_detector(self):
-        """It leaves, and no detector is left running and no file open. Popen's __enter__, which Python 3.14 alone names, is not
-        among them: it only returns the process."""
+        """It leaves, and no detector is left running or uncollected, and no file open. The calls of the cleanup are among them."""
         import test_sweep  # it skips where Python cannot name each call
         for name, code, limit in (("prints", "print('a line')", 60), ("refuses", "raise SystemExit('no idea')", 60),
                                   ("slow", "import os, time; os.close(1); os.close(2); time.sleep(0.3); os._exit(3)", 60),
@@ -179,12 +201,12 @@ class Factory(Base):
             self.make(name, code)
 
             def trial(chosen):
-                """How it ends, and the calls in their order, each once before a kill and once after it. The chosen one raises."""
+                """How it ends, and the calls in their order, each once before the cleanup and once in it. The chosen one raises."""
                 seen, started = [], []
 
                 def reach(function, called, place):
-                    if (started or called == "Popen") and called != "__enter__":
-                        call = "kill" in [one[1] for one in seen], called, function, place
+                    if started or called == "Popen":
+                        call = bool({"kill", "__exit__"} & {one[1] for one in seen}), called, function, place
                         if call not in seen:
                             seen.append(call)
                             if call == chosen:
@@ -202,11 +224,12 @@ class Factory(Base):
                         end = str(error)
                 self.assertEqual(os.listdir("/dev/fd"), files)
                 for process in started:
-                    subprocess.Popen.wait(process, 2)  # killed, though nobody may have asked for its end yet
+                    with self.assertRaises(ChildProcessError):  # the system knows it no more
+                        os.waitpid(process.pid, os.WNOHANG)
                 self.assertLess(time.monotonic() - begun, 4)
                 return end, seen
             for call in trial(None)[1]:
-                with self.subTest(name, killed=call[0], call=call[1:]):
+                with self.subTest(name, cleanup=call[0], call=call[1:]):
                     end, seen = trial(call)
                     self.assertTrue(end == "injected" or call not in seen, end)  # a quick one may end before the first pause
 
