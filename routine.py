@@ -800,6 +800,7 @@ REASONS = {"noop": "nothing to report", "local_only": "the findings are in the l
            "uncertain": "the report may exist; the slot is held until that is known"}
 NO_ALLOWANCE = "the rules have no positive outputs.pr, so this cleaner may propose nothing"
 GATED = "the card, its inputs or the globs of paths do not let this cleaner propose; the notes say which"
+NO_CREDENTIAL = "this pair has no credential to propose, or a malformed one; store it with clock token"
 TAKEN = "the name of the next note is taken"
 QUOTE = " ("  # where a reason of proposal stops being fixed text
 LINES = {"noop": "noop", "local_only": "reported", "reused": "reported", "created": "proposed", "blocked": "blocked",
@@ -1117,6 +1118,12 @@ def _attempt(folder, id, repo, name, slot, destination, clocked, facts):
     return receipt | {"reason": reason or REASONS[receipt["disposition"]]}
 
 
+def _quoted(reason):
+    """What an error said, in a list, when this reason of proposal quotes one: in parentheses, after words of its own."""
+    said = reason.partition(QUOTE)[2]
+    return [said.removesuffix(")")] if said else []
+
+
 def _gate(name, rules):
     """Why the card, its inputs or the globs of paths do not let this cleaner propose, or "" when they do.
 
@@ -1148,6 +1155,7 @@ def _propose(folder, id, root, name, slot, rules, clocked, where, github, begun,
     """
     import cleaner
     import fix
+    import proposal
     import suspension
 
     def note(ending, lines, mode="x"):
@@ -1161,8 +1169,11 @@ def _propose(folder, id, root, name, slot, rules, clocked, where, github, begun,
             file.write("\n".join(lines) + "\n")
         return True
 
+    def request(method, path, payload=None):
+        return github(method, path, token, payload)
+
     receipt = failed = {"disposition": "failed", "transmission": "not_sent", "reason": REASONS["failed"], "number": None}
-    entry, words = None, []
+    end, entry, words = None, None, []
     try:
         now, target = datetime.now().astimezone(), f"github.com/{clocked[2]}"
         line = {"cleaner": name, "repo": target, "version": clocked[0], "level": "propose", "cost_usd": 0,
@@ -1170,6 +1181,7 @@ def _propose(folder, id, root, name, slot, rules, clocked, where, github, begun,
         begun(line)
         entry = line
         held = suspension.place(_home(folder), name, clocked[2])
+        marks = {"level": "propose", "time": slot, "revision": clocked[0], "rules": clocked[1]}
         if suspended := suspension.admit(held, "propose"):
             receipt = failed | {"disposition": "blocked", "reason": suspended}
         elif not rules["cleaners"][name].get("outputs", {}).get("pr"):
@@ -1181,14 +1193,35 @@ def _propose(folder, id, root, name, slot, rules, clocked, where, github, begun,
             with fix.opened(name, rules, root, commit, {}, target) as run:
                 if not run.found:
                     receipt = failed | {"disposition": "noop", "reason": REASONS["noop"]}
+                elif not note(".txt", run.found):
+                    receipt = failed | {"disposition": "blocked", "reason": TAKEN}
+                elif not (token := _token(_home(folder), _of_pair(name, clocked[2]))):
+                    receipt = failed | {"disposition": "blocked", "reason": NO_CREDENTIAL}
+                else:
+                    known, branches = proposal.look(name, target, run.found, request)
+                    if known:
+                        receipt = known
+                        words = _quoted(known["reason"])  # after it, because the end is known
+                    else:
+                        end = fix.propose(run, branches, lambda: suspension.mark(held, marks), lambda forbidden: (
+                            suspension.suspend(held, marks) if forbidden else suspension.clear(held)))
     except Exception as error:
-        if receipt is failed:
+        if receipt is failed and not end:
             words = [f"{error}" or error.__class__.__name__]
+    if forbidden := end and end.state == "blocked":
+        receipt = failed | {"disposition": "blocked", "reason": suspension.REASONS["forbidden"]}
     try:
+        if end:
+            words = [text for finding, why in end.abstained for text in (finding, f"    {why}")]
+            if end.state == "abstained":
+                receipt = failed | {"disposition": "local_only", "reason": REASONS["local_only"]}
+            elif end.state == "failed":
+                words.append(end.reason)
         if words and not note(".abstained.txt", words):
-            receipt = failed | {"disposition": "blocked", "reason": TAKEN}
-    except Exception:  # what is known already stays
-        pass
+            receipt = receipt if forbidden else failed | {"disposition": "blocked", "reason": TAKEN}
+    except Exception:
+        if end and not forbidden:
+            receipt = failed
     said, receipt = receipt["reason"], receipt | {"reason": REASONS[receipt["disposition"]]}
     try:
         receipt = receipt | {"reason": said.partition(QUOTE)[0]}

@@ -363,8 +363,85 @@ class Slot(Base):
             self.ends(home, "failed", SAID["failed"], words="it fails its own cases (fixes.left)", tokens=False)
             self.assertEqual(OPENED, [])
 
+    def test_d_what_the_detector_and_the_fixer_say(self):
+        for text, state, reason, words in (
+                ("numbered", "failed", SAID["failed"], "line number"), ("refuse", "failed", SAID["failed"], "private words"),
+                ("bad abstain", "local_only", SAID["local_only"], ABSTAINED),
+                ("bad exit", "failed", SAID["failed"], "private words of the fixer"),
+                ("bad same", "failed", SAID["failed"], "already has"),
+                ("bad forbidden", "blocked", FORBIDDEN, None)):
+            with self.subTest(text):
+                home = self.home({"src/a.py": text + "\n"})
+                look = self.ends(home, state, reason, note=NOTE if text.startswith("bad") else None, words=words,
+                                 tokens=text.startswith("bad"))
+                self.assertEqual(look["suspended"] is not None, text == "bad forbidden")
+                self.assertEqual(look["saved"], None)
+
+    def test_i_no_class_of_an_error_passes_for_a_gate(self):
+        for how in HOWS:
+            for where, note, tokens in (
+                    ((suspension, "admit"), None, False), ((routine, "_gate"), None, False), ((fix, "opened"), None, False),
+                    ((cleaner, "copy_commit"), None, False), ((fix, "look"), None, False), ((routine, "_token"), NOTE, False),
+                    ((proposal, "look"), NOTE, False), ((fix, "propose"), NOTE, True)):
+                home = self.home()
+                with self.subTest(where[1], how=how), mock.patch.object(routine, "_credential", lambda home: HOMES), \
+                        mock.patch.object(*where, side_effect=how("private words")):
+                    self.ends(home, "failed", SAID["failed"], note=note, words="private words", tokens=tokens)
+
+    @unittest.skipUnless(sweeping, "needs Python 3.12")
+    def test_o_a_kill_leaves_the_targets_text_in_a_temporary_folder_alone(self):
+        home = self.home()
+        with mock.patch.object(fix, "_start", lambda *_: os.kill(os.getpid(), signal.SIGKILL)):
+            self.assertEqual(sweeping.apart(lambda: home.run(2), home.out), ("killed",))
+        holds = {file.relative_to(home.state_folder).parts[0][:3] for file in home.state_folder.rglob("*")
+                 if file.is_file() and b"bad" in file.read_bytes()}
+        self.assertEqual(holds, {"tmp"})
+        self.assertNotIn("src/", json.dumps([home.look()["slot"], home.look()["ledger"], home.look()["saved"]]))
+
+    def test_g_the_notes_name_is_taken(self):
+        home = self.home()
+        real = open
+
+        def taken(path, mode="r", *args, **more):
+            if mode == "x":
+                raise FileExistsError
+            return real(path, mode, *args, **more)
+        with mock.patch.object(routine, "open", taken, create=True):
+            self.ends(home, "blocked", routine.TAKEN, tokens=False)
+
+
 class SlotSuspended(Base):
     """Table S in the real run."""
+
+    def cut(self, name, side, how, number=1):
+        return mock.patch.object(suspension, "os", routines.Cut(name, side, how, number))
+
+    def suspended(self, home, reason, day):
+        """Blocked under the same rules, and lifted at report, at shadow."""
+        self.ends(home, "blocked", reason, day=day, tokens=False)
+        home.level("shadow")
+        self.ends(home, "local_only", SAID["local_only"], day=day + 1, level="shadow", note=NOTE)
+        self.assertIsNone(home.look(day + 1)["suspended"])
+
+    def test_s10_s11_s13(self):
+        home = self.home({"src/a.py": "bad forbidden\n"})
+        self.ends(home, "blocked", FORBIDDEN, note=NOTE, tokens=True)
+        routine.pause(home.state_folder, home.id)
+        routine.resume(home.state_folder, home.id)
+        self.ends(home, "blocked", FORBIDDEN, day=3, tokens=False)
+        with self.cut("open", "before", FileNotFoundError):
+            self.assertEqual(home.run(4)["reason"], FORBIDDEN)
+        before = pilot.tree(home.home / "suspended"), pilot.tree(home.home / "tokens")
+        routine.clock_remove(home.home, home.folder / "units", home.id, pilot.at(4, "19:00"))
+        self.assertEqual((pilot.tree(home.home / "suspended"), pilot.tree(home.home / "tokens")), before)
+        home.install(day=4)
+        self.ends(home, "blocked", FORBIDDEN, day=5, tokens=False)
+        routine.clock_remove(home.home, home.folder / "units", home.id, pilot.at(5, "19:00"))
+        home.another()
+        (home.folder / "github.com/team").mkdir()
+        (home.folder / "github.com/team/ONE.git").symlink_to(home.repo)
+        home.install(day=5, slug="team/ONE")
+        self.ends(home, "blocked", FORBIDDEN, day=6, tokens=False)
 
     def test_a_private_repository_is_fetched_with_the_homes_credential_and_then_a_gate_refuses(self):
         home, real, asked = self.home(), routine._copy_git, []
@@ -378,6 +455,46 @@ class SlotSuspended(Base):
         with mock.patch.object(routine, "_copy_git", git):
             self.ends(home, "blocked", routine.NO_ALLOWANCE, tokens=False)
         self.assertEqual((asked, OPENED), ([f"x-access-token:{HOMES}"], []))
+
+    def test_s20_s21_s29(self):
+        for side, reason in (("before", UNDECIDED), ("after", FORBIDDEN)):
+            home = self.home({"src/a.py": "bad forbidden\n"})
+            with self.cut("replace", side, OSError, 2):
+                self.ends(home, "blocked", FORBIDDEN, note=NOTE, tokens=True)
+            self.suspended(home, reason, 3)
+        for how in (OSError, RuntimeError, fix.Failed, fix.Blocked, cleaner.Occupied):
+            with self.subTest(how=how):
+                home = self.home()
+                with mock.patch.object(fix, "_answer", side_effect=how("private")):
+                    look = self.ends(home, "failed", SAID["failed"], note=NOTE, words="private", tokens=True)
+                self.assertEqual(look["suspended"]["cause"], "undecided")
+        self.suspended(home, UNDECIDED, 3)
+
+    @unittest.skipUnless(sweeping, "needs Python 3.12")
+    def test_s25_to_s28_closing(self):
+        for level in ("report", "shadow"):
+            for side, how in (("before", OSError), ("after", OSError), ("before", RuntimeError), ("before", KILL),
+                              ("after", KILL)):
+                with self.subTest(level, side=side, how=how):
+                    home = self.home({"src/a.py": "bad forbidden\n"})
+                    self.ends(home, "blocked", FORBIDDEN, note=NOTE, tokens=True)
+                    home.push({"src/a.py": "fine\n"})
+                    home.level(level)
+                    with self.cut("unlink", side, how), \
+                            mock.patch.object(cleaner, "detect", side_effect=AssertionError("a detector")):
+                        if how == KILL:
+                            self.assertEqual(sweeping.apart(lambda: home.run(3), home.out), ("killed",))
+                            self.assertEqual(home.look(3)["slot"]["state"], "interrupted")
+                            closed = home.look(3)["suspended"] is None
+                            home.release(3)
+                        else:
+                            home.run(3)
+                            self.assertEqual((home.look(3)["slot"]["state"], home.look(3)["slot"]["hold"]), ("failed", False))
+                            closed = home.look(3)["suspended"] is None
+                    self.assertEqual(closed, side == "after")
+                    self.ends(home, "noop", SAID["noop"], day=4, level=level)
+                    self.assertIsNone(home.look(4)["suspended"])
+
 
 class ByHand(Base):
     def test_a_run_by_hand_never_proposes(self):
@@ -421,6 +538,15 @@ class Credential(Base):
                 self.ends(home, state, SAID[state], day=day, note=NOTE, level=level)
                 self.assertEqual((OPENED, sent), ([], asked))
         self.assertTrue(home.own().exists())
+
+    def test_c_neither_program_reaches_it_from_the_cage(self):
+        home = self.home({"src/a.py": "bad look\n"})
+        os.environ["GH_TOKEN"] = OWN
+        real = home.run
+        home.run = lambda day: real(day, caged=True)
+        self.ends(home, "local_only", SAID["local_only"], note=NOTE, words="it found none in True", tokens=True)
+        home = self.home({"src/a.py": "bad look\n"})  # the control: out of the cage it does find it
+        self.ends(home, "local_only", SAID["local_only"], note=NOTE, words="it found a token", tokens=True)
 
     def test_e_no_name_is_the_temporary_one_of_another_pair(self):
         slugs = ["Team/one" + end for end in ("", ".new", ".token", ".token.new", ".json", ".json.new", ".abstained", ".txt")]
