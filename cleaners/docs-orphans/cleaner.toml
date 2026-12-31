@@ -116,6 +116,198 @@ expected = [
 "docs/image.md" = "Image."
 "docs/image-too.md" = "Image too."
 
+# That reading holds only where GitHub shows a link and marks it. Each SKILL.md is a near miss for a reader that takes
+# two slashes and a host for an address wherever they stand; GitHub marks none of them, so the reading of before stays:
+# in a code span (span, with three slashes too; lines, over two lines; both, with a target in angle brackets), in a
+# fenced block (block; tildes; late, late_tildes and late_comment, where a block or a comment opens right after a
+# span) or an indented one (indented; tabbed, with a tab before the target too), in a comment (comment), after an
+# escaped bracket (escaped), taken into a web address written right before (bare, www), in a footnote, whose link
+# GitHub shows without the mark (note), in a title (title), after a reference link (label), in the text of an image
+# (picture), and past a blank line, bare (gap) or in a quote (quoted, beside a quote mark that is shown as code).
+# Beside them, for a reader that refuses too much: span/web.md and block/web.md behind the same link in prose,
+# span/next.md after a line that holds one space, and image/web.md and image/next.md after an image whose text holds
+# brackets.
+[cases.address_outside_a_link]
+expected = [
+  "block/web.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "image/next.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "image/web.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "span/next.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "span/web.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.address_outside_a_link.files]
+"span/SKILL.md" = """
+[x](//example.org/../span/web.md) is written `[x](//example.org/../span/example.md)`
+or `[x](///example.org/../span/three.md)`.
+\u0020
+[next](//example.org/../span/next.md)"""
+"span/web.md" = "Web."
+"span/example.md" = "Shown."
+"span/three.md" = "Shown."
+"span/next.md" = "Next."
+"lines/SKILL.md" = '''
+`code
+[x](//example.org/../lines/example.md)`'''
+"lines/example.md" = "Shown."
+"block/SKILL.md" = '''
+[x](//example.org/../block/web.md) is written:
+```md
+[x](//example.org/../block/example.md)
+
+[x](//example.org/../block/more.md)
+```'''
+"block/web.md" = "Web."
+"block/example.md" = "Shown."
+"block/more.md" = "Shown."
+"tildes/SKILL.md" = '''
+~~~
+
+[x](//example.org/../tildes/example.md)
+~~~'''
+"tildes/example.md" = "Shown."
+"late/SKILL.md" = '''
+Write `a`:
+```
+
+[x](//example.org/../late/example.md)
+```'''
+"late/example.md" = "Shown."
+"late_tildes/SKILL.md" = '''
+Write `a`:
+~~~
+
+[x](//example.org/../late_tildes/example.md)
+~~~'''
+"late_tildes/example.md" = "Shown."
+"late_comment/SKILL.md" = '''
+Write `a`:
+<!--
+
+[x](//example.org/../late_comment/example.md)
+-->'''
+"late_comment/example.md" = "Shown."
+"indented/SKILL.md" = '''
+Text.
+
+    [x](//example.org/../indented/example.md)'''
+"indented/example.md" = "Shown."
+"tabbed/SKILL.md" = "Text.\n\n\t[x](\t//example.org/../tabbed/example.md)"
+"tabbed/example.md" = "Shown."
+"comment/SKILL.md" = '''
+<!--
+
+[x](//example.org/../comment/example.md)
+-->'''
+"comment/example.md" = "Shown."
+"both/SKILL.md" = "`[x](<//example.org/../both/example.md>)`"
+"both/example.md" = "Shown."
+"escaped/SKILL.md" = '\[x](//example.org/../escaped/example.md)'
+"escaped/example.md" = "Shown."
+"bare/SKILL.md" = "http://example.com/[x](//example.org/../bare/example.md)"
+"bare/example.md" = "Shown."
+"www/SKILL.md" = "www.example.com/[x](//example.org/../www/example.md)"
+"www/example.md" = "Shown."
+"note/SKILL.md" = '''
+Text[^1].
+
+[^1]: See [x](//example.org/../note/example.md).'''
+"note/example.md" = "Shown."
+"title/SKILL.md" = '[x](#top "see [y](//example.org/../title/example.md)")'
+"title/example.md" = "Shown."
+"label/SKILL.md" = '''
+[x][label](//example.org/../label/example.md)
+
+[label]: #top'''
+"label/example.md" = "Shown."
+"picture/SKILL.md" = '''
+![a [x](//example.org/../picture/example.md) b][pic]
+
+[pic]: pic.png'''
+"picture/example.md" = "Shown."
+"gap/SKILL.md" = '''
+[x](
+
+//example.org/../gap/example.md)'''
+"gap/example.md" = "Shown."
+"quoted/SKILL.md" = '''
+> [x](
+>
+
+> //example.org/../quoted/example.md)
+
+    > [x](//example.org/../quoted/code.md)'''
+"quoted/example.md" = "Shown."
+"quoted/code.md" = "Shown."
+"image/SKILL.md" = """
+![a [b] c](pic.png) [x](//example.org/../image/web.md)
+\u0020
+[next](//example.org/../image/next.md)"""
+"image/web.md" = "Web."
+"image/next.md" = "Next."
+
+# The same for text that only looks like such a link. GitHub shows none, or one it does not mark, when the text holds
+# a code span (tick), an escaped bracket (closing), a tag (tag), the end of a table cell (cell) or a link of its own
+# (nested), or runs into a list (wrapped); and when the target has more text after it, past a space, a tab or a line
+# break (junk), an escaped parenthesis that leaves it open (paren), the end of a cell (split), parentheses two deep,
+# which leave no host (cut), or stands in angle brackets with text after them (angle), a "](" inside (inside) or an
+# escaped ">" that leaves them open (unclosed). Beside them, for a reader that refuses too much: spaced/web.md, with
+# spaces around the target.
+[cases.address_in_a_broken_link]
+expected = ["spaced/web.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.address_in_a_broken_link.files]
+"tick/SKILL.md" = "[a `b](//example.org/../tick/example.md) c`"
+"tick/example.md" = "Shown."
+"closing/SKILL.md" = '[x\](//example.org/../closing/example.md)'
+"closing/example.md" = "Shown."
+"tag/SKILL.md" = '[a <b title="](//example.org/../tag/example.md)">c</b>'
+"tag/example.md" = "Shown."
+"cell/SKILL.md" = '''
+| [a | b](//example.org/../cell/example.md) |
+|---|---|
+| 1 | 2 |'''
+"cell/example.md" = "Shown."
+"split/SKILL.md" = '''
+|[a](//example.org/../split/example.md#a|b)|
+|-|-|
+|1|2|
+
+|[a](<//example.org/../split/angled.md#a|b>)|
+|-|-|
+|1|2|'''
+"split/example.md" = "Shown."
+"split/angled.md" = "Shown."
+"nested/SKILL.md" = '''
+[see [label] here](//example.org/../nested/example.md)
+
+[label]: #top'''
+"nested/example.md" = "Shown."
+"wrapped/SKILL.md" = '''
+[a
+- b](//example.org/../wrapped/example.md)'''
+"wrapped/example.md" = "Shown."
+"junk/SKILL.md" = """
+[x](//example.org/../junk/example.md more)
+
+[x](//example.org/../junk/tab.md\tmore)
+
+[x](//example.org/../junk/line.md
+more)"""
+"junk/example.md" = "Shown."
+"junk/tab.md" = "Shown."
+"junk/line.md" = "Shown."
+"paren/SKILL.md" = '[a](`b\) c [x](//example.org/../paren/example.md) d`'
+"paren/example.md" = "Shown."
+"angle/SKILL.md" = "[x](<//example.org/../angle/example.md>junk)"
+"angle/example.md" = "Shown."
+"inside/SKILL.md" = "[x](<y](//example.org/../inside/example.md#>)"
+"inside/example.md" = "Shown."
+"unclosed/SKILL.md" = '[x](<//example.org/../unclosed/example.md#\>)'
+"unclosed/example.md" = "Shown."
+"cut/SKILL.md" = "[x](//cut(a(b))@/../cut/example.md)"
+"cut/example.md" = "Shown."
+"spaced/SKILL.md" = "[x]( //example.org/../spaced/web.md )"
+"spaced/web.md" = "Web."
+
 # A no-break space is part of a target or a name, so it names another file. Near misses: a tab, which is white space.
 [cases.no_break_space]
 expected = [
