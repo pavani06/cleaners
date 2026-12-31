@@ -27,6 +27,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unicodedata
 from collections import Counter
@@ -123,15 +124,53 @@ def git(repo, *args):
     return os.fsdecode(done.stdout)
 
 
+def surely(process):
+    """This Popen, whose wait now raises when somebody else collected it. By itself it would say that it ended with 0."""
+    wait = process.wait
+
+    def known(timeout=None):
+        until, pause = time.monotonic() + (timeout or 0), 0.0005
+        while process.returncode is None:
+            ended, status = os.waitpid(process.pid, 0 if timeout is None else os.WNOHANG)
+            if ended:
+                process.returncode = os.waitstatus_to_exitcode(status)
+            elif timeout is not None:
+                left = until - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(process.args, timeout)
+                pause = min(pause * 2, left, 0.05)
+                time.sleep(pause)
+        return wait(timeout)
+    process.wait = known
+    return process
+
+
+def run_detector(command, *, input, timeout, **options):
+    """What subprocess.run gives for this command and both its streams, but with the wait of surely."""
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               **options)
+    try:
+        printed, said = surely(process).communicate(input, timeout=timeout)
+    finally:
+        try:
+            if process.returncode is None:
+                process.kill()
+            process.__exit__(None, None, None)
+        except Exception:  # retry the whole cleanup, including a kill or a wait that failed
+            process.kill()
+            process.__exit__(None, None, None)
+            raise
+    return subprocess.CompletedProcess(command, process.returncode, printed, said)
+
+
 def detect(cleaner, folder, paths):
     """The lines cleaner's detector prints for the files in folder. Raises Refused when it could not check."""
     # Only PATH goes in, so no token of the person's environment reaches a detector.
     env = {"PATH": os.environ.get("PATH", ""), "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     command = [str(ROOT / "cleaner.py"), "caged", cleaner] if CAGED else [str(CLEANERS / cleaner / "detect.py")]
     try:
-        done = subprocess.run([sys.executable, *command], cwd=folder, env=env,
-                              input="\n".join(paths), capture_output=True, text=True, encoding="utf-8",
-                              errors="surrogateescape", timeout=TIMEOUT)
+        done = run_detector([sys.executable, *command], cwd=folder, env=env, input="\n".join(paths), text=True,
+                            encoding="utf-8", errors="surrogateescape", timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
         raise Refused(f"the detector took more than {TIMEOUT} seconds") from None
     if done.returncode:

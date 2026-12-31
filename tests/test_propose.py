@@ -10,6 +10,7 @@ import hashlib
 import io
 import itertools
 import json
+import multiprocessing
 import os
 import pathlib
 import re
@@ -18,11 +19,14 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import test_cleaner as cleaners  # noqa: E402
 import test_delivery as hub  # noqa: E402
+import test_fix as fixing  # noqa: E402
 import test_pilot as pilot  # noqa: E402
 import test_routine as routines  # noqa: E402
 try:
@@ -400,9 +404,10 @@ class Slot(Base):
             self.ends(home, "failed", SAID["failed"], words="it fails its own cases (fixes.left)", tokens=False)
             self.assertEqual(OPENED, [])
 
+    @contextlib.contextmanager
     def starting(self, number, act):
         """The detector's start with this number is act(real, command, options)."""
-        real, count = subprocess.run, []
+        real, count = cleaner.run_detector, []
 
         def run(command, **options):
             if "cwd" in options:
@@ -410,7 +415,8 @@ class Slot(Base):
                 if len(count) == number:
                     return act(real, command, options)
             return real(command, **options)
-        return mock.patch.object(subprocess, "run", run)
+        with cleaners.one_way(), mock.patch.object(cleaner, "run_detector", run):
+            yield
 
     def no_cage(self, name, how="OSError", when="True"):
         """An act for `starting`: while the cage is made, this call raises, each time or when its arguments `a` are these."""
@@ -502,6 +508,99 @@ class Slot(Base):
                     self.ends(home, "failed", SAID["failed"], day=day, words=f"no {name}", tokens=False)
                     self.assertEqual(OPENED, [])
             self.ends(home, "noop", SAID["noop"], day=20, tokens=False)
+
+    def test_t_a_detector_whose_end_nobody_knows(self):
+        """Somebody else collects it, at each start of one in a run. It refused, which Python's own wait then hides."""
+        def lost(real, command, options):
+            pathlib.Path(options["cwd"], "src/a.py").write_text("refuse\n")
+            with fixing.stolen():
+                return real(command, **options)
+        popen = subprocess.Popen
+        # Two planted cases and the first look; at propose also both looks of fixes.one, the one of fixes.left and the second.
+        for (level, starts), caged in itertools.product((("report", 3), ("propose", 7)), (False, True)):
+            for number in range(1, starts + 1):
+                with self.subTest(level, caged=caged, start=number):
+                    home = self.home(planted=True)
+                    home.level(level)
+                    real, second = home.run, number == 7
+                    home.run = lambda day: real(day, caged=caged)
+                    words = "(fixes.one)" if number == 4 else "No child processes"  # a fix case tells its name alone
+                    with self.starting(number, lost):
+                        look = self.ends(home, "failed", SAID["failed"], level=level, note=NOTE if second else None,
+                                         words=words if level == "propose" else None, tokens=second)
+                    self.assertIsNone(look["suspended"])
+                    self.assertIs(subprocess.Popen, popen)
+
+    def test_t_a_parent_that_ignores_the_end_of_its_children(self):
+        """What it starts ignores them too, until `clock` says otherwise. Each end is the one without such a parent."""
+        def apart(act):
+            """act in a process of its own, started by one that ignores SIGCHLD or not. Returns its exit code."""
+            before = signal.signal(signal.SIGCHLD, signal.SIG_IGN if ignores else signal.SIG_DFL)
+            try:
+                process = multiprocessing.get_context("fork").Process(target=lambda: sys.exit(act()))
+                process.start()
+            finally:
+                signal.signal(signal.SIGCHLD, before)
+            process.join()
+            return process.exitcode
+
+        def says(home, day, *args):
+            """routine.py's own command, with no word on the screen of whoever runs the tests."""
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    mock.patch.object(routine, "_utc", pilot.at(day)):
+                code = routine.main(["routine.py", "clock", args[0], *map(str, (home.home, *args[1:]))])
+            (home.folder / "said").write_text(err.getvalue())
+            return code
+
+        @contextlib.contextmanager
+        def at_home(name, *files, card=CARD, fixer=FIX, **more):
+            """A home whose runs are those of the command. Closed after its case, or its patches would hold in the next one."""
+            with self.subTest(name, ignores=ignores, **more), contextlib.closing(Home(*files, planted=card != CARD)) as home, \
+                    mock.patch.object(cleaner, "version", lambda: home.revision):
+                home.cleaner_in(home.tool, NAME, card, fixer)
+                home.run = lambda day: (apart(lambda: says(home, day, "run", home.id)), home.look(day)["slot"])[1]
+                yield home
+        broken = CARD.replace('"fine\\n" }\n[fixes.one]', '"refuse\\n" }\n[fixes.one]')  # it refuses where nothing is due
+        for ignores in (False, True):
+            for level in ("report", "propose"):
+                said = {"level": level, "tokens": False}
+                with at_home("the first look", {"src/a.py": "refuse\n"}, level=level) as home:
+                    home.level(level)
+                    self.ends(home, "failed", SAID["failed"], words="private words" if level == "propose" else None, **said)
+                with at_home("a planted case", {"src/a.py": "fine\n"}, card=broken, level=level) as home:
+                    home.level(level)
+                    self.ends(home, "failed", SAID["failed"], **said,
+                              words="it fails its own cases (b)" if level == "propose" else None)
+            with at_home("the second look", fixer=FIX.replace("'fine\\n'", "'refuse\\n'")) as home:
+                self.ends(home, "failed", SAID["failed"], note=NOTE, words="private words", tokens=True)
+            with at_home("clock add", card=broken) as home:
+                self.assertEqual(apart(lambda: says(home, 1, "add", home.folder / "units", SLUG, NAME, "0 18 * * *",
+                                                    home.hash())), 1)
+                self.assertEqual((home.folder / "said").read_text(),
+                                 f"the planted cases of {NAME} do not pass in a cage on this machine\n")
+
+    def test_t_a_callers_own_way_with_its_children(self):
+        """`clock` changes the signal only where it is ignored: a caller's handler stays, and another thread may call it."""
+        home = self.home()
+
+        def says(codes):
+            with mock.patch.object(sys, "stdin", io.StringIO(HOMES)), contextlib.redirect_stderr(io.StringIO()):
+                codes.append(routine.main(["routine.py", "clock", "token", str(home.home)]))
+
+        def handler(*_):
+            pass
+        self.addCleanup(signal.signal, signal.SIGCHLD, signal.getsignal(signal.SIGCHLD))
+        for thread in (False, True):
+            with self.subTest(thread=thread):
+                signal.signal(signal.SIGCHLD, handler)
+                codes = []
+                if thread:
+                    other = threading.Thread(target=says, args=(codes,))
+                    other.start()
+                    other.join()
+                else:
+                    says(codes)
+                self.assertEqual((codes, signal.getsignal(signal.SIGCHLD)), ([0], handler))
 
     def test_d_what_the_detector_and_the_fixer_say(self):
         for text, state, reason, words in (

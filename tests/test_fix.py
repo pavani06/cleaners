@@ -1,6 +1,7 @@
 """What a fixer may write, and how a run at `propose` ends up to its change. Each test is named after its rows in the case
 tables of the contract's Appendix A, or of the design record for N1 and on."""
 import contextlib
+import errno
 import json
 import os
 import pathlib
@@ -71,6 +72,19 @@ def once(real, number=1, error=OSError):
 
 def expired(words):
     return subprocess.TimeoutExpired(words, 300)
+
+
+@contextlib.contextmanager
+def stolen():
+    """Somebody else collects each process that ends, just before the wait of this one asks the system for it."""
+    real = os.waitpid
+
+    def waitpid(*args):
+        if (got := real(*args))[0]:
+            raise ChildProcessError(errno.ECHILD, os.strerror(errno.ECHILD))
+        return got
+    with mock.patch.object(os, "waitpid", waitpid):
+        yield
 
 
 def undecoded(words):
@@ -372,6 +386,17 @@ class Answers(Lab):
         with self.subTest("a module in the target"):
             self.assertEqual(self.caged(GOOD, files={"src/a.py": "bad\n", "json.py": "raise SystemExit(1)"})[0], "change")
 
+    def test_n25_a_fixer_whose_end_nobody_knows(self):
+        """Somebody else collects it, once it gave a good answer and failed: an error of the engine, which clears no mark."""
+        for ending in ("sys.exit(3)", "os.kill(os.getpid(), 9)"):
+            for run in (self.run_, lambda **more: self.caged(fixer, **more))[:1 + (sys.platform == "linux")]:
+                with self.subTest(ending, run=run.__name__):
+                    fixer = f"{GOOD}sys.stdout.flush(); {ending}"
+                    self.make(fixer)
+                    got, end = run(during=stolen())
+                    self.assertEqual((got, self.told), ("failed", ["start"]), end)
+                    self.assertIn("No child processes", end.reason)
+
     def test_n16_an_answer_read_twice(self):
         forbidden = "give({'docs/a.md': 'x'})\n"
         for error in (ValueError, RecursionError, OSError):
@@ -423,6 +448,7 @@ class Answers(Lab):
                     calls, told = [], []
 
                     def reach(*call):
+                        test_sweep.ended(*call[:2])
                         if told:
                             calls.append(call)
                             if len(calls) == number:
