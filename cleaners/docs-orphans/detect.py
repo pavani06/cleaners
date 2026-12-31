@@ -19,13 +19,13 @@ SCHEME = re.compile(r"[a-z][a-z0-9+.-]*:", re.I)
 # A web address without its scheme is what GitHub marks as another site: two slashes and, before the path, any user
 # parts ending in "@" and a host that does not start with ":" and is not github.com or under it. Looked for before
 # decoding, as "%2F%2F" starts a path, and not past a backslash escape or a character reference, which GitHub reads as
-# another character. shortcut: any other target with two slashes still means the root; read it once that is shown.
+# another character. shortcut: so read only in a link GitHub surely shows, the first group of SURE; the rest it finds,
+# an image and the paragraph or page after a mark that may hide a link, keeps one slash and so its old reading.
 PART = r"(?:\\(?![!-/:-@\[-`{-~]|$)|&(?!#[0-9]{1,8};|#[xX][0-9a-fA-F]{1,8};)|[^/?#@\\&])"  # one character, as written
 HOST = re.compile(rf"(?ia)//(?:{PART}*@)*(?!(?:[^/?#]*\.)?github\.com(?::[0-9]*)?(?:[/?#]|$))(?!:){PART}+(?=[/?#]|$)")
-# An image is no link, and GitHub returns one with such an address empty. So what may be an image's target keeps one
-# slash and its old reading: right after "![" and plain text, or anywhere later in the paragraph when the text after
-# a "![" holds a bracket, a backtick, a backslash or "<", which can hide where it ends.
-IMAGE = re.compile(r"!\[(?:[^\]\[`\\<]*\]\([ \t\n]*<?//+|(?![^\]\[`\\<]*\])(?:.|\n(?!\n))*)")
+T, END = r"[^\]\[`\\<|\n]", r"\]\([ \t]*(?:<[^<>()\n\\|]*>|(?:[^\0- ()\\|<]|\\[^\0- ()])*)[ \t]*\)"
+SURE = re.compile(rf"((?<!\])\[{T}*{END})|!\[(?:{T}|\[{T}*\])*{END}|(?=[`\\\t<]|~~~| {{4}}|!\[|\]:|://|www\.|\]\()"
+                  r"(?:\]\([ \t\n>]*|(?!```|~~~|<)(?:.|\n(?![ \t]*\n)))*(?:(?:```|~~~|<)(?s:.*))?")
 QUOTE = re.compile(r"^(?:[ \t]*>)+", re.M)  # the marks of a quote, which can split a target or a name
 
 
@@ -44,8 +44,8 @@ reached = [doc for doc in docs if doc in ("AGENTS.md", "CLAUDE.md") or basename(
 if docs and not reached:
     sys.exit("the repo has no AGENTS.md, CLAUDE.md or SKILL.md to start from, so every page would be printed")
 for page in reached:  # the list grows as the walk goes
-    text = QUOTE.sub("", Path(page).read_text(encoding="utf-8", errors="replace"))
-    text = IMAGE.sub(lambda found: re.sub(r"(\]\([ \t\n]*<?/)/+", r"\1", found[0]), text)
+    text = Path(page).read_text(encoding="utf-8", errors="replace")
+    text = QUOTE.sub("", SURE.sub(lambda m: m[1] or re.sub(r"(\]\([ \t\n>]*<?/)/+", r"\1", m[0]), text))
     links = {linked(page, angled or plain) for angled, plain in LINK.findall(text)}
     names = set()
     for between in re.split("`+", text)[1:-1]:  # what stands between two runs of backticks, in a code span or not
