@@ -2,7 +2,7 @@
 
 Owner of this page: the general coordination — the agent session
 that keeps order between fronts; when none runs, the maintainer.
-Last checked against its sources: 2026-12-30.
+Last checked against its sources: 2026-12-31.
 
 This is a dated portrait, not a source. It exists so a new agent can resume
 from a fresh clone: read this page, follow each link to the live record, and
@@ -25,15 +25,21 @@ pull request disagree, the live record wins and this page is stale.
   flight. At the check above,
   [mission 2](https://github.com/pavani06/cleaners/issues/40) (scheduled
   cleaners at `report`) has its build on `main` since 2026-12-30
-  ([#81](https://github.com/pavani06/cleaners/pull/81)); its live acceptance
-  ([#46](https://github.com/pavani06/cleaners/issues/46)) is next: the owner
-  answered the gate on 2026-12-30, in a record the owner keeps, and at this
-  check the seven real days had not begun.
+  ([#81](https://github.com/pavani06/cleaners/pull/81)); at this check, its
+  live acceptance ([#46](https://github.com/pavani06/cleaners/issues/46)) is
+  running: the clock has run in the maintainer's three enrolled repositories
+  since 2026-12-31. How many of the seven real days are complete stays in
+  that live record, not here.
   [Mission 3](https://github.com/pavani06/cleaners/issues/60) is approved
-  and now being built in slices, in
+  and being built in slices, in
   [milestone 5](https://github.com/pavani06/cleaners/milestone/5) (A cleaner
   proposes a real fix that the owner merges, and a second cleaner needs no
-  engine change). Re-read both before citing their state.
+  engine change): its first slice
+  ([#95](https://github.com/pavani06/cleaners/pull/95)) and the scheduled run
+  at `propose` ([#97](https://github.com/pavani06/cleaners/pull/97)) are on
+  `main` since 2026-12-31, and no repository has that level enabled. Later
+  slices are still open in that milestone. Re-read both before citing their
+  state.
 
 ## How we know it is working
 
