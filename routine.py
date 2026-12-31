@@ -830,7 +830,7 @@ USAGE = """usage, with the time of this machine in UTC:
     python3 routine.py clock run|settle <home> <id>
     python3 routine.py clock remove <home> <units> <id>
     python3 routine.py proof [--daily] <home> <first-day> <revision> <id>...
-    python3 routine.py judge <home> <owner/repo> <cleaner> [true|false <code>]
+    python3 routine.py judge <home> <owner/repo> <cleaner> [true|false <code> [<reason>]]     a reason in quotes, as the guide has it
     python3 routine.py minutes <home> <owner/repo> <cleaner> <kind>=<minutes so far>...
     python3 routine.py value <home> <owner/repo> <cleaner>"""
 
@@ -1775,6 +1775,7 @@ NO_PAIR = "the clock of this home never had this pair"
 SHARED = "another pair of this home gives its notes the same name, so nobody can tell their findings apart"
 NO_ENTRIES = "what you recorded for this pair cannot be read"
 NO_FINDING = "this pair has no finding with this code"
+OTHER_VERDICT = "this reason belongs to the other verdict; nothing was saved"
 KINDS = ("saved", "setup", "triage", "recovery", "upkeep")  # as the owner types them; outcomes calls saved `avoided`
 SPENT = f"give each kind once, as <kind>=<minutes so far>, a whole number; the kinds are {', '.join(KINDS)}"
 
@@ -1817,8 +1818,9 @@ def _whole(entries):
     import outcomes
     return (isinstance(entries, dict) and entries.keys() == {"judgments", "minutes"}
             and all(isinstance(part, dict) for part in entries.values())
-            and all(re.fullmatch("[0-9a-f]{12}", code) and isinstance(judgment, list) and len(judgment) == 2
+            and all(re.fullmatch("[0-9a-f]{12}", code) and isinstance(judgment, list) and len(judgment) in (2, 3)
                     and isinstance(outcomes._instant(judgment[0]), datetime) and isinstance(judgment[1], bool)
+                    and all(outcomes.fits(reason, judgment[1]) for reason in judgment[2:])
                     for code, judgment in entries["judgments"].items())
             and all(kind in KINDS and type(number) is int and 0 <= number < 10 ** 9
                     for kind, number in entries["minutes"].items()))
@@ -1826,7 +1828,8 @@ def _whole(entries):
 
 def _entries(folder, file):
     """What the owner recorded: {"judgments": {code: [time, whether it is false]}, "minutes": {kind: number}}, the last judgment
-    given at the end. Nothing when a listing does not have the file, so no missing-file error passes for that."""
+    given at the end, and one with a reason has it as a third item. Nothing when a listing does not have the file, so no
+    missing-file error passes for that."""
     if file not in os.listdir(folder):
         return {"judgments": {}, "minutes": {}}
     entries = _saved(folder, file, _once_each)
@@ -1853,11 +1856,21 @@ def _recording(home, file):
         _save(folder, file, entries)
 
 
-def judge(home, target, name, clock, verdict=None, code=None):
-    """List the pair's findings or, with a verdict, true or false, record it for the one with this code. Returns the lines to
-    print. The list has text of the target, so it is for the owner's screen alone."""
+def _reasons(words):
+    """Whether each of these words of a command is a reason that a judgment may have."""
+    import outcomes
+    return all(word in outcomes.REASONS for word in words)
+
+
+def judge(home, target, name, clock, verdict=None, code=None, *reason):
+    """List the pair's findings or, with a verdict, true or false, record it for the one with this code, with the reason when
+    there is one. Returns the lines to print. The list has text of the target, so it is for the owner's screen alone."""
+    import outcomes
+
     def said(judgment):
-        return "false" if judgment[1] else "true"
+        return " ".join(["false" if judgment[1] else "true", *(f"({reason})" for reason in judgment[2:])])
+    if not all(outcomes.fits(one, verdict == "false") for one in reason):
+        raise Refused(OTHER_VERDICT)
     installs, end, file = _pair(home, target, name)
     found = _found(home, installs, end)
     if verdict:
@@ -1865,8 +1878,8 @@ def judge(home, target, name, clock, verdict=None, code=None):
             raise Refused(NO_FINDING)
         with _recording(home, file) as entries:
             before = entries["judgments"].pop(code, None)  # one that is given again goes to the end
-            entries["judgments"][code] = [_now(clock).isoformat(), verdict == "false"]
-        return [f"{code} {verdict}" + (f", was {said(before)}" if before else "")]
+            entries["judgments"][code] = [_now(clock).isoformat(), verdict == "false", *reason]
+        return [f"{code} {said(entries['judgments'][code])}" + (f", was {said(before)}" if before else "")]
     judged = _recorded(home, file)["judgments"]
     left = [code for code in found if code not in judged]
     lines = [f"{code} {said(judged[code]) if code in judged else '-'} "
@@ -1903,7 +1916,8 @@ def worth(home, target, name, clock):
     judged = entries["judgments"]
     summary = outcomes.summarize(
         **pair, observations=[pair | {"case": code} for code in judged | _found(home, installs, end)],
-        judgments=[pair | {"case": code, "ts": ts, "false": false} for code, (ts, false) in judged.items()],
+        judgments=[pair | {"case": code, "ts": ts, "false": false} | ({"reason": reason[0]} if reason else {})
+                   for code, (ts, false, *reason) in judged.items()],
         minutes=[pair | {"id": kind, "kind": "avoided" if kind == "saved" else kind, "minutes": number}
                  for kind, number in entries["minutes"].items()], attempts=tried)
     findings, spent = summary["findings"], summary["minutes"]
@@ -2106,7 +2120,8 @@ def main(argv):
                 print(json.dumps(value(state, id, _utc, repo, json.loads(Path(records).read_text(encoding="utf-8"))), indent=2))
             case ["value", home, target, name]:
                 print(*worth(home, target, name, _utc), sep="\n")
-            case ["judge", home, target, name] | ["judge", home, target, name, "true" | "false", _]:
+            case (["judge", home, target, name] | ["judge", home, target, name, "true" | "false", _]
+                  | ["judge", home, target, name, "true" | "false", _, _]) if _reasons(argv[7:]):
                 print(*judge(home, target, name, _utc, *argv[5:]), sep="\n")
             case ["minutes", home, target, name, _, *_]:
                 print(*minutes(home, target, name, argv[5:]), sep="\n")

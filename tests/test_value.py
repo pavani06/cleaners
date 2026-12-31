@@ -6,6 +6,7 @@ row compares all that a command left, through Host.left and byte by byte, with t
 import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -23,8 +24,10 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import test_live as live  # noqa: E402  needs Python 3.12, and skips this file before it
 import test_guides as guides  # noqa: E402
 import test_pilot as pilot  # noqa: E402
+import test_propose as propose  # noqa: E402
 import test_sweep as sweeping  # noqa: E402
 import cleaner  # noqa: E402
+import outcomes  # noqa: E402
 import routine  # noqa: E402
 
 KILL, SLUG = sweeping.KILL, live.SLUG
@@ -66,6 +69,15 @@ def summary(judged=0, false=0, left=0, goal=None, minutes=(), balance="unknown",
         lines += [f"level report, revision {revision[0] if revision else '<version>'}: {attempts} attempts",
                   f"  support: {support}", f"  apart: {apart}"]
     return [*lines, f"slots without an attempt: {without}", f"settled by a person: {person}"]
+
+
+def typed(home, command, *more, name=propose.NAME, day=2):
+    """(exit code, lines, errors) of one of the owner's commands on a home of test_propose, at 21:00 of this day."""
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(routine, "_utc", pilot.at(day, "21:00")), contextlib.redirect_stdout(out), \
+            contextlib.redirect_stderr(err):
+        code = routine.main(["routine.py", command, str(home.home), propose.SLUG, name, *more])
+    return code, out.getvalue().splitlines(), err.getvalue()
 
 
 class Home(live.Host):
@@ -836,6 +848,75 @@ class Guide(Case):
         found = subprocess.run(["grep", "-n", "-F", "python3 -m unittest discover -s tests -p test_value.py -v", "docs/lab.md"],
                                cwd=guides.ROOT, capture_output=True, text=True)
         self.assertEqual((found.returncode, len(found.stdout.splitlines())), (0, 1))
+
+
+# What the owner may have said of a finding before the next run: nothing, a verdict alone, and one with each reason.
+SAID = [None, ("true",), ("false",), ("false", "wrong detection"), ("true", "right, nothing to do"),
+        ("true", "right, wrong fix"), ("true", "right, good fix")]
+
+
+class Precedent(Case):
+    def test_j9_a_run_at_report_is_the_same_after_any_judgment(self):
+        looks = []
+        for said in SAID:
+            host = self.home()
+            host.runs(2, ends="created")
+            if said:
+                host.good(host.owner("judge", said[0], GONE, *said[1:]))
+            host.push({"README.md": pilot.WORSE})
+            host.runs(3, ends="created")
+            host.runs(4, ends="reused")
+            look = host.look()
+            self.assertEqual(look["files"].pop(f"<root>/home/{FILE}", None) is None, said is None)
+            looks.append(json.loads(re.sub(r"\b[0-9a-f]{40}\b", "<commit>", json.dumps(look))))
+            with self.subTest(said):
+                self.assertEqual([text.count(pilot.FINDING) for _, text in look["notes"]["<version>"]], [1, 1, 1])
+                self.same(looks[-1], looks[0])
+
+
+class PrecedentProposal(propose.Base):
+    CODE = code("src/a.py: bad")
+
+    def test_j9_a_run_at_propose_is_the_same_after_any_judgment(self):
+        logs = []
+        for said in SAID:
+            with self.subTest(said):
+                home = self.home({"src/a.py": "bad abstain\n"})
+                self.ends(home, "local_only", propose.SAID["local_only"], note=propose.NOTE, words=propose.ABSTAINED, tokens=True)
+                if said:
+                    self.assertEqual(typed(home, "judge", said[0], self.CODE, *said[1:])[0], 0)
+                home.push({"src/a.py": "bad\n"})
+                self.ends(home, "created", propose.CREATED, day=3, note=propose.NOTE, writes=propose.WRITES)
+                self.ends(home, "reused", "a proposal of this cleaner is open: pull request 1", day=4, note=propose.NOTE,
+                          tokens=True)
+                logs.append(re.sub(r"\b[0-9a-f]{40}\b", "<object>", json.dumps(home.read()["log"])))
+                self.assertEqual(logs[-1], logs[0])
+
+    def test_j10_a_proposal_closed_without_a_merge_is_no_judgment_and_its_finding_stays_in_the_notes(self):
+        home = self.home()
+        self.ends(home, "created", propose.CREATED, note=propose.NOTE, writes=propose.WRITES)
+        home.change(pulls=[home.read()["pulls"][0] | {"state": "closed"}])
+        self.ends(home, "local_only", propose.proposal.REFUSED, day=3, note=propose.NOTE, tokens=True)
+        self.assertFalse((home.home / "value").exists())
+        self.assertEqual(typed(home, "judge", day=3), (0, [f"{self.CODE} - src/a.py: bad", "1 still to judge"], ""))
+        self.assertIn("findings: 0 judged, 0 false, 1 still to judge", typed(home, "value", day=3)[1])
+
+
+class ProposalMinutes(Case):
+    """Reading and investigating a proposal is triage, undoing one is recovery."""
+    SPENT = {"avoided": [40, 20], "setup": [8], "triage": [5, 7], "recovery": [3, 11], "upkeep": [2]}
+
+    def test_the_balance_is_what_was_saved_less_all_four_costs(self):
+        pair = {"cleaner": "docs-refs", "repo": "github.com/team/one"}
+        records = [pair | {"id": f"{kind} {number}", "kind": kind, "minutes": spent}
+                   for kind, all in self.SPENT.items() for number, spent in enumerate(all)]
+        self.assertEqual(outcomes.summarize(**pair, observations=[], judgments=[], minutes=records, attempts=[])["minutes"], {
+            "avoided": 60, "setup": 8, "triage": 12, "recovery": 14, "upkeep": 2, "saved": 24, "result": "saving"})
+        host = self.home(broken=False)
+        host.runs(2, ends="noop")
+        total = {"setup": 8, "triage": 12, "recovery": 14, "upkeep": 2, "saved": 60}
+        host.good(host.owner("minutes", *words(total)))
+        self.does(host, host.owner("value"), summary(minutes=total, balance="24, saving", groups=[(1, "noop 1", "none")]))
 
 
 if __name__ == "__main__":

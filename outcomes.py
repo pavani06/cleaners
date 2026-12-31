@@ -18,6 +18,13 @@ COSTS = ("setup", "triage", "recovery", "upkeep")
 SUPPORTING = ("noop", "local_only", "created", "reused")
 # The last three are the words of counts_as for an end that it keeps out of support.
 DISPOSITIONS = SUPPORTING + ("blocked", "failed", "uncertain", "confirmed", "unnamed", "resolved")
+# The reasons a judgment may have, each with the verdict it belongs to: whether the finding is false.
+REASONS = {"wrong detection": True, "right, nothing to do": False, "right, wrong fix": False, "right, good fix": False}
+
+
+def fits(reason, false):
+    """Whether this is one of REASONS, on a judgment with this verdict."""
+    return isinstance(reason, str) and REASONS.get(reason) is false
 
 
 def _name(v):
@@ -80,13 +87,15 @@ ATTEMPT = PAIR | {"id": _name, "level": lambda v: isinstance(v, str) and v in va
 
 def _distinct(what, records, checks, key):
     """The records by identity, a repeat once. Raises ValueError, without quoting a value, on a bad or contradictory one."""
-    found = {}
+    found, more = {}, {"reason"} if checks is JUDGMENT else set()  # a field that a record may leave out
     for number, record in enumerate(records, 1):
-        if not isinstance(record, dict) or record.keys() != checks.keys():
+        if not isinstance(record, dict) or record.keys() - more != checks.keys():
             raise ValueError(f"{what} {number}: must have exactly the fields {', '.join(checks)}")
         for field, valid in checks.items():
             if not valid(record[field]):
                 raise ValueError(f"{what} {number}: {field} is missing or invalid")
+        if "reason" in record and not fits(record["reason"], record["false"]):
+            raise ValueError(f"{what} {number}: reason is invalid or belongs to the other verdict")
         if "ts" in record:  # one instant can be written in many ways
             instant = _instant(record["ts"])
             if isinstance(instant, str):
@@ -131,7 +140,8 @@ def summarize(cleaner, repo, observations, judgments, minutes, attempts):
       judgments     case, ts, false (True for a false finding); a later ts revises the case, and the last ten go by each
                     case's latest ts, cases tied at one instant in input order. A ts is YYYY-MM-DDTHH:MM:SS and then Z,
                     +HH:MM or +HH:MM:SS (or -). Seconds, of the clock or of the offset, may have a fraction after a dot
-                    or a comma, exact to the microsecond. Any other form is refused
+                    or a comma, exact to the microsecond. Any other form is refused. A judgment may also have a reason,
+                    one of REASONS that belongs to its verdict, which is checked and changes no count
       minutes       id, kind (avoided, setup, triage, recovery or upkeep), minutes (None when unknown). A rerun repeats
                     the id. Setup counts once per pair. A kind with no record is unknown: a cost of zero is recorded as 0
       attempts      id (one per slot), level, version, disposition (as counts_as gives it), evidence (as in the ledger).
