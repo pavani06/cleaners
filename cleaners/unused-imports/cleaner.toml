@@ -455,9 +455,11 @@ finding = "app.py: Empty is imported and never used"
 allow = ["**/*.py"]
 abstains = true
 
-# Left alone: email comes with Python, but my_plugin is a folder of the project, which a program can add to email.
+# Left alone: email comes with Python, but my_plugin is a folder of the project. A program can tell Python to look for
+# parts of email in the folder plugins too, and then my_plugin, inside it, is imported as if it were a part of email. It
+# is the project's own also when its only Python file is in a folder further down.
 [fixes.other-module-added-folder]
-files = { "app.py" = "from email.my_plugin import start, stop\nstop()\n", "plugins/my_plugin/run.py" = "x = 1\n" }
+files = { "app.py" = "from email.my_plugin import start, stop\nstop()\n", "plugins/my_plugin/first/__init__.py" = "x = 1\n" }
 finding = "app.py: start is imported and never used"
 allow = ["**/*.py"]
 abstains = true
@@ -546,10 +548,27 @@ allow = ["**/*.py"]
 abstains = true
 
 # Left alone: the word json stands in both imports. With the second one gone, the name json would stand nowhere in the
-# file but in its own import.
+# file but in its own import. The first import would then look unused too: the fix would bring a new problem.
 [fixes.stdlib-with-the-only-mention]
 files = { "app.py" = "import json\nfrom json import dumps\n" }
 finding = "app.py: dumps is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: नमस्ते is one word, the short name that the second line gives to math, and the comment beside os is the
+# only other place that holds it. With the import of os gone, the word would stand nowhere but in its own import. That
+# stops the fix also here, where the mark noqa already says that the import of math is kept on purpose.
+[fixes.stdlib-with-the-only-mention-in-signs]
+files = { "app.py" = "import os  # नमस्ते\nimport math as नमस्ते  # noqa\n" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: \r is an old way to end a line. Python's own tools do not agree on whether a line ends there when no \n
+# comes after it, so a file that holds such an \r anywhere is not touched.
+[fixes.stdlib-with-an-old-line-end]
+files = { "app.py" = "import os\nprint(1)\rprint(2)\n" }
+finding = "app.py: os is imported and never used"
 allow = ["**/*.py"]
 abstains = true
 
