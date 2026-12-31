@@ -23,6 +23,7 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import test_delivery as hub  # noqa: E402
+import test_fix as fixing  # noqa: E402
 import test_pilot as pilot  # noqa: E402
 import test_routine as routines  # noqa: E402
 try:
@@ -502,6 +503,28 @@ class Slot(Base):
                     self.ends(home, "failed", SAID["failed"], day=day, words=f"no {name}", tokens=False)
                     self.assertEqual(OPENED, [])
             self.ends(home, "noop", SAID["noop"], day=20, tokens=False)
+
+    def test_t_a_detector_whose_end_nobody_knows(self):
+        """Somebody else collects it, at each start of one in a run. It refused, which Python's own wait then hides."""
+        def lost(real, command, options):
+            pathlib.Path(options["cwd"], "src/a.py").write_text("refuse\n")
+            with fixing.stolen():
+                return real(command, **options)
+        popen = subprocess.Popen
+        # Two planted cases and the first look; at propose also both looks of fixes.one, the one of fixes.left and the second.
+        for (level, starts), caged in itertools.product((("report", 3), ("propose", 7)), (False, True)):
+            for number in range(1, starts + 1):
+                with self.subTest(level, caged=caged, start=number):
+                    home = self.home(planted=True)
+                    home.level(level)
+                    real, second = home.run, number == 7
+                    home.run = lambda day: real(day, caged=caged)
+                    words = "(fixes.one)" if number == 4 else "No child processes"  # a fix case tells its name alone
+                    with self.starting(number, lost):
+                        look = self.ends(home, "failed", SAID["failed"], level=level, note=NOTE if second else None,
+                                         words=words if level == "propose" else None, tokens=second)
+                    self.assertIsNone(look["suspended"])
+                    self.assertIs(subprocess.Popen, popen)
 
     def test_d_what_the_detector_and_the_fixer_say(self):
         for text, state, reason, words in (

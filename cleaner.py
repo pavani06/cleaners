@@ -123,17 +123,38 @@ def git(repo, *args):
     return os.fsdecode(done.stdout)
 
 
+def surely(process):
+    """This Popen, whose wait now raises when somebody else collected it. By itself it would say that it ended with 0."""
+    wait = process.wait
+
+    def known(timeout=None):
+        # shortcut: a system without pidfd_open, as macOS, keeps subprocess's own wait. The clock needs Linux.
+        if process.returncode is None and hasattr(os, "pidfd_open"):
+            if timeout is not None:
+                with open(os.pidfd_open(process.pid), "rb", 0) as end:
+                    if not select.select([end], [], [], max(0, timeout))[0]:
+                        raise subprocess.TimeoutExpired(process.args, timeout)
+            process.returncode = os.waitstatus_to_exitcode(os.waitpid(process.pid, 0)[1])
+        return wait(timeout)
+    process.wait = known
+    return process
+
+
 def detect(cleaner, folder, paths):
     """The lines cleaner's detector prints for the files in folder. Raises Refused when it could not check."""
     # Only PATH goes in, so no token of the person's environment reaches a detector.
     env = {"PATH": os.environ.get("PATH", ""), "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     command = [str(ROOT / "cleaner.py"), "caged", cleaner] if CAGED else [str(CLEANERS / cleaner / "detect.py")]
+    popen = subprocess.Popen
+    subprocess.Popen = lambda *args, **more: surely(popen(*args, **more))  # run takes no Popen of its caller's
     try:
         done = subprocess.run([sys.executable, *command], cwd=folder, env=env,
                               input="\n".join(paths), capture_output=True, text=True, encoding="utf-8",
                               errors="surrogateescape", timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
         raise Refused(f"the detector took more than {TIMEOUT} seconds") from None
+    finally:
+        subprocess.Popen = popen
     if done.returncode:
         reason = done.stderr.strip()
         refused = Refused(f"the detector could not check: {reason}")

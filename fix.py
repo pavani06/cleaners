@@ -268,6 +268,7 @@ def _start(name, folder, asked):
         with subprocess.Popen([sys.executable, *command], cwd=folder, env=env, stdin=given, stdout=subprocess.PIPE,
                               stderr=told) as fixer:
             try:
+                cleaner.surely(fixer)
                 while True:
                     left = until - time.monotonic()
                     if left <= 0 or not select.select([fixer.stdout], [], [], left)[0]:
