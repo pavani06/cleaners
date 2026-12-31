@@ -140,8 +140,8 @@ def detect(cleaner, folder, paths):
     return done.stdout.splitlines()
 
 
-def caged(name):
-    """Become the detector of this cleaner in a cage around the working folder. Returns its exit code; an error starts none.
+def caged(name, program="detect.py"):
+    """Become this program of the cleaner in a cage around the working folder. Returns its exit code; an error starts none.
 
     It sees that folder, the cleaners, Python and the system's programs, and may write in the folder alone. It has no network
     and no other process in sight. All that it starts dies with it, and it dies with the process that called this one.
@@ -190,7 +190,7 @@ def caged(name):
     read_only(b"/", 1, 0, 0x8000)  # AT_RECURSIVE
     read_only(os.fsencode(copy), 0, 1, 0)
     os.chdir(copy)
-    os.execv(python, [python, str(CLEANERS / name / "detect.py")])
+    os.execv(python, [python, str(CLEANERS / name / program)])
 
 
 def new(name):
@@ -217,8 +217,14 @@ def is_case(case):
                     and isinstance(text, str) for path, text in case["files"].items()))
 
 
+def has_fixer(name):
+    """Whether this cleaner has a fix.py."""
+    file = CLEANERS / name / "fix.py"
+    return os.path.lexists(file) or os.path.lexists(file)  # one failed look is no proof that it is not there
+
+
 def load_card(name):
-    """The card, with its `inputs` checked."""
+    """The card, with its `inputs`, its `ceiling` and its fix cases checked."""
     try:
         card = tomllib.loads((CLEANERS / name / "cleaner.toml").read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -228,6 +234,12 @@ def load_card(name):
     asked = card.setdefault("inputs", [])
     if not isinstance(asked, list) or any(need not in INPUTS for need in asked):
         raise Refused(f"cleaner.toml: `inputs` is a list that takes only {', '.join(INPUTS)}")
+    fixer = has_fixer(name)
+    if fixer or "ceiling" in card or "fixes" in card:
+        import fix
+        # As text: `python3 cleaner.py` and fix each have their own copy of Refused.
+        if fault := fix.check_card(card, fixer):
+            raise Refused(f"cleaner.toml: {fault}")
     return card
 
 
@@ -264,9 +276,17 @@ def run_cases(name):
         yield case, "a refusal" if refuses else sorted(content["expected"]), found
 
 
+def every_case(name):
+    """run_cases, and then the fix cases of a cleaner that has them."""
+    yield from run_cases(name)
+    if load_card(name).get("fixes"):
+        import fix
+        yield from fix.planted(name)
+
+
 def test(name):
     failed = False
-    for case, expected, found in run_cases(name):
+    for case, expected, found in every_case(name):
         ok = found == expected
         failed |= not ok
         print(f"{name} / {case}: {'ok' if ok else 'FAILED'}")
@@ -400,9 +420,10 @@ def version():
 
 def is_evidence(name, repo, commit):
     """True when the run can count towards a higher level: a commit holds the cleaner, and repo names one repository."""
-    files = [f"cleaners/{name}/{file}" for file in ("cleaner.toml", "detect.py")]
-    return (validate.COMMIT.fullmatch(commit) is not None and not repo.startswith("local/")
-            and len(git(ROOT, "ls-files", "--", *files).splitlines()) == len(files))
+    if validate.COMMIT.fullmatch(commit) is None or repo.startswith("local/"):
+        return False
+    files = [f"cleaners/{name}/{file}" for file in ("cleaner.toml", "detect.py", *["fix.py"] * has_fixer(name))]
+    return len(git(ROOT, "ls-files", "--", *files).splitlines()) == len(files)
 
 
 def github(method, path, token, payload=None, sent=None):

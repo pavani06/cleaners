@@ -28,7 +28,7 @@ Keep the maintainer's repositories healthy with little work from them.
 
 ## Catalog
 The cleaners in `cleaners/<id>/`. Before you create or change one, read [docs/catalog.md](docs/catalog.md): the done criteria, the line format and the snapshot.
-- A catalog change touches only `cleaners/<id>/cleaner.toml` and `cleaners/<id>/detect.py`. Any other path is an engine change with its own task. The detector imports the standard library only and reads no clock, and its reviewer reads the whole file, because a merged detector is a program every test run executes.
+- A catalog change touches only `cleaners/<id>/cleaner.toml`, `cleaners/<id>/detect.py` and, for a cleaner that fixes, `cleaners/<id>/fix.py`, which the detector's rules below also bind. Any other path is an engine change with its own task. The detector imports the standard library only and reads no clock, and its reviewer reads the whole file, because a merged detector is a program every test run executes.
 - Write it on the bench: a worktree of your own, because `cleaner.py new` creates the folder beside the tool, and a new file that git sees in the main checkout turns every run's `version` to `-dirty` and stops a fleet's dispatch.
 - Catalog PRs merge one by one, as `## Merge` says: their own checks and reviews at their head, and a current test merge. There is no batch and no window.
 - A cleaner on `main` runs nowhere. It reaches a repository through the approved revision and that repository's rules PR, both the owner's.

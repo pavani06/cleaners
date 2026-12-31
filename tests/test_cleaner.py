@@ -1,5 +1,6 @@
 import collections
 import contextlib
+import errno
 import io
 import itertools
 import json
@@ -3108,6 +3109,223 @@ class Report(Base):
         self.assertEqual(self.ledger()[0]["outcome"], "blocked")
         self.assertIn("README.md:2", next(cleaner.RUNS.glob("*.txt")).read_text())
         self.connect.assert_not_called()
+
+
+class Fixes(Base):
+    """C: a card's ceiling and fix cases."""
+    FIXER = ("import json, sys\nasked = json.load(sys.stdin)\ntext = open('README.md').read()\n"
+             "print(json.dumps({'abstain': 'kept'} if 'keep' in text else {'files': {'README.md': 'good'}}))\n")
+    DETECTOR = "import os\nif os.path.exists('README.md') and 'x' in open('README.md').read(): print('README.md')\n"
+    MEND = '[fixes.mend]\nfiles = {"README.md" = "x"}\nfinding = "README.md"\nallow = ["*.md"]\n' \
+           'expected_files = {"README.md" = "good"}\n'
+    LEAVE = '[fixes.leave]\nfiles = {"README.md" = "x keep"}\nfinding = "README.md"\nallow = ["*.md"]\nabstains = true\n'
+
+    def cleaner(self, more=MEND + LEAVE, ceiling="propose", fixer=FIXER, card=CARD, detector=DETECTOR):
+        shutil.rmtree(cleaner.CLEANERS / "look", ignore_errors=True)
+        self.make("look", detector, (f'ceiling = "{ceiling}"\n' if ceiling else "") + card + more)
+        if fixer is not None:
+            (cleaner.CLEANERS / "look/fix.py").write_text(fixer)
+
+    def opened(self):
+        """How the part of a run at propose that this card decides ends, and on how many targets a detector ran."""
+        import fix
+        self.add({"README.md": "x", ".cleaners.toml": "rules"})
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x", "--allow-empty")
+        rules = {"privacy": {"providers": ["claude"]}, "paths": {"allow": ["**"]},
+                 "cleaners": {"look": {"enabled": True, "level": "propose", "outputs": {"pr": 1}}}}
+        real, seen = cleaner.detect, []
+
+        def detect(name, folder, paths):
+            seen.append(".cleaners.toml" in paths)
+            return real(name, folder, paths)
+        with mock.patch.object(cleaner, "detect", detect):
+            try:
+                with fix.opened("look", rules, self.repo, self.git("rev-parse", "HEAD").strip()) as run:
+                    return run.found, sum(seen)
+            except fix.Blocked:
+                return "blocked", sum(seen)
+            except cleaner.Refused:
+                return "failed", sum(seen)
+
+    def test_every_case_passes_and_is_told(self):
+        self.cleaner()
+        self.assertEqual(self.call("test", "look"), (0, "".join(
+            f"look / {case}: ok\n" for case in ("a", "b", "fixes.mend", "fixes.leave"))))
+        self.assertEqual(self.opened(), (["README.md"], 1))
+
+    def test_the_command_itself_runs_them(self):
+        """In a process of its own, where cleaner.py is __main__ and fix imports a second copy of it."""
+        tool = self.folder / "tool"
+        for name in ("cleaner.py", "fix.py", "schema/validate.py"):
+            (tool / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, tool / name)
+        for more, code, word in ((self.MEND + self.LEAVE, 0, "look / fixes.leave: ok"), (self.MEND, 1, "needs a fix case")):
+            self.cleaner(more)
+            shutil.copytree(cleaner.CLEANERS, tool / "cleaners", dirs_exist_ok=True)
+            done = subprocess.run([sys.executable, str(tool / "cleaner.py"), "test"], capture_output=True, text=True)
+            self.assertEqual(done.returncode, code, done)
+            self.assertIn(word, done.stdout + done.stderr)
+            self.assertNotIn("Traceback", done.stderr)
+
+    def test_c1_c2_a_card_that_does_not_reach_propose(self):
+        for more, ceiling, fixer in (("", "propose", None), (self.MEND + self.LEAVE, None, self.FIXER),
+                                     (self.MEND + self.LEAVE, "report", self.FIXER)):
+            with self.subTest(ceiling=ceiling):
+                self.cleaner(more, ceiling, fixer)
+                self.assertEqual(self.opened(), ("blocked", 0))
+                self.assertEqual(self.call("test", "look")[0], 0)
+
+    def test_c3_c6_c7_c8_a_malformed_card(self):
+        both = self.MEND + self.LEAVE
+        numbered = CARD.replace('["README.md"]', '["src/a.py:12: x"]')
+        for name, more in {
+                "c3 no fixer": dict(more="", ceiling="shadow", fixer=None),
+                "c3 shadow": dict(ceiling="shadow"), "c3 no level": dict(ceiling="high"),
+                "c6 no fixing case": dict(more=self.LEAVE), "c6 no abstaining case": dict(more=self.MEND),
+                "c6 no case": dict(more=""), "c6 no fix.py": dict(fixer=None),
+                "c6 no case, no ceiling": dict(more="", ceiling=None), "c6 no fix.py, no ceiling": dict(ceiling=None, fixer=None),
+                "c7 both": dict(more=both + 'expected_files = {"README.md" = "y"}\n'),
+                "c7 neither": dict(more=both.replace("abstains = true\n", "")),
+                "c7 another key": dict(more=both.replace("abstains = true", "abstain = true")),
+                "c7 no finding": dict(more=both.replace('finding = "README.md"\n', "", 1)),
+                "c7 false": dict(more=both.replace("abstains = true", "abstains = false")),
+                "a typo": dict(more=both + "abstain = true\n"), "no allow": dict(more=both.replace('["*.md"]', "[]", 1)),
+                "a glob": dict(more=both.replace("*.md", "[a].md", 1)), "nothing expected": dict(
+                    more=both.replace('expected_files = {"README.md" = "good"}', "expected_files = {}")),
+                "c8 a case": dict(card=numbered),
+                "c8 a finding": dict(more=both.replace('finding = "README.md"', 'finding = "a:1: x"', 1))
+        }.items():
+            with self.subTest(name):
+                self.cleaner(**more)
+                code, out = self.call("test", "look")
+                self.assertEqual((code, out.startswith("cleaner.toml: ")), (1, True), out)
+                self.assertEqual(self.opened(), ("failed", 0))
+                self.rules()
+                self.assertIn("look: FAILED, cleaner.toml: ", self.call("run", self.repo)[1])
+        self.cleaner("", "report", None, numbered, "import os\nif os.path.exists('README.md'): print('src/a.py:12: x')\n")
+        self.assertEqual(self.call("test", "look")[0], 0)
+
+    def test_c4_a_fix_case_that_fails(self):
+        for name, more in {"another answer": dict(more=self.MEND.replace('"good"', '"better"') + self.LEAVE),
+                           "a finding it does not print": dict(
+                               more=self.MEND.replace('finding = "README.md"', 'finding = "other"') + self.LEAVE),
+                           "it abstains": dict(fixer=self.FIXER.replace("'keep' in text", "True")),
+                           "it is forbidden": dict(more=self.MEND.replace('"*.md"', '"src/**"') + self.LEAVE),
+                           "it dies": dict(fixer="raise SystemExit(1)")}.items():
+            with self.subTest(name):
+                self.cleaner(**more)
+                self.assertEqual(self.opened(), ("failed", 0))
+                code, out = self.call("test", "look")
+                self.assertEqual(code, 1)
+                self.assertIn("fixes.mend: FAILED", out)
+                for level in ("shadow", "report"):  # C5
+                    self.assertEqual(len(self.starts(level)), 3)
+
+    def starts(self, level):
+        """The programs that one run at this level starts. It ends reported, with the requests of its level and no fixer."""
+        import fix
+        real, seen, asked = subprocess.run, [], []
+
+        def running(command, *args, **options):
+            if "cwd" in options:
+                seen.append(command[-1])
+            return real(command, *args, **options)
+
+        def github(method, path, token, payload=None):
+            asked.append(method)
+            return ([{"sha": self.git("rev-parse", "HEAD").strip()}] if "commits" in path else {"number": 7} if payload else [])
+        self.git("config", "remote.origin.url", "https://github.com/o/r.git")
+        with mock.patch.object(subprocess, "run", running), mock.patch.dict(os.environ, GH_TOKEN="inert"), \
+                mock.patch.object(fix, "_start", None), contextlib.redirect_stdout(io.StringIO()):
+            entry, _ = cleaner.run_one("look", self.repo, lambda path: False, {"level": level, "outputs": {"issue": 1}}, "rules",
+                                       transport=github)
+        self.assertEqual((entry["outcome"], asked), ("reported", ["GET", "GET", "POST"] if level == "report" else []))
+        self.assertTrue(all(name.endswith("detect.py") for name in seen))
+        return seen
+
+    def test_c9_c10_a_line_number_on_the_target(self):
+        self.cleaner(detector="import os\nif os.path.exists('.cleaners.toml'): print('src/a.py:12: x')\n"
+                              "elif os.path.exists('README.md') and 'x' in open('README.md').read(): print('README.md')\n")
+        self.assertEqual(self.opened(), ("failed", 1))
+        self.assertEqual(len(self.starts("report")), 3)
+        import fix
+        for line, numbered in (("src/a.py:12: x", True), ("a b.py:1:2: x", True), ("a:b.py:3: x", True),
+                               ("a.md: at 10:30: x", False), ("pr#16: x", False), ("a.py: 12: x", False),
+                               ("branch x: 1", False), (":12: x", False), ("a.py:12 x", False)):
+            with self.subTest(line):
+                self.assertEqual(bool(fix.NUMBERED.match(line)), numbered)
+
+    def test_n21_another_line_of_a_fix_case_has_a_number(self):
+        self.cleaner(detector=self.DETECTOR + "if os.path.exists('README.md') and 'keep' in open('README.md').read(): "
+                                              "print('src/a.py:12: second')\n")
+        code, out = self.call("test", "look")
+        self.assertEqual(code, 1)
+        self.assertIn("fixes.mend: ok", out)
+        self.assertIn("fixes.leave: FAILED", out)
+        self.assertEqual(self.opened(), ("failed", 0))
+
+    def test_n18_a_folder_that_nobody_may_list(self):
+        """docs-refs, a card of today, ends as before when its folder can be read by name alone."""
+        shutil.copytree(ROOT / "cleaners/docs-refs", cleaner.CLEANERS / "look")
+        shutil.copytree(ROOT / "scripts", cleaner.CLEANERS.parent / "scripts")
+        self.add({"README.md": "[x](gone.md)", ".cleaners.toml": "rules"})
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x")
+        os.chmod(cleaner.CLEANERS / "look", 0o111)
+        self.addCleanup(os.chmod, cleaner.CLEANERS / "look", 0o755)
+        with self.assertRaises(PermissionError):
+            os.listdir(cleaner.CLEANERS / "look")
+        for level in ("shadow", "report"):
+            with self.subTest(level):
+                self.starts(level)  # reported, with the requests of its level
+
+    def test_n17_one_answer_to_whether_there_is_a_fixer(self):
+        """A tool whose commit holds the card and the detector, and a fix.py that git was told to leave out."""
+        self.cleaner()
+        tool, host, asked = cleaner.CLEANERS.parent, "github.com/o/r", []
+        git = lambda *args: subprocess.run(["git", "-C", str(tool), *QUIET, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                            *args], check=True, capture_output=True)
+        git("init", "-q")
+        (tool / ".git/info/exclude").write_text("*\n")
+        git("add", "-f", "cleaners/look/cleaner.toml", "cleaners/look/detect.py")
+        git("commit", "-qm", "x")
+        self.addCleanup(setattr, cleaner, "ROOT", cleaner.ROOT)
+        cleaner.ROOT = tool
+        commit = cleaner.version()
+        self.assertTrue(cleaner.validate.COMMIT.fullmatch(commit), commit)
+        self.assertFalse(cleaner.is_evidence("look", host, commit))
+
+        def failing(real, error):
+            def call(path, *args, **more):
+                if str(path).endswith("fix.py"):
+                    asked.append(path)
+                    if len(asked) == 1:
+                        raise OSError(error, "injected")  # of the type its number names
+                return real(path, *args, **more)
+            return call
+        for error, (name, ask, due) in itertools.product((errno.ENOENT, errno.EACCES, errno.EIO), (
+                ("evidence", lambda: cleaner.is_evidence("look", host, commit), False),
+                ("card", lambda: cleaner.load_card("look")["ceiling"], "propose"))):
+            asked.clear()
+            with self.subTest(name, error=error), mock.patch.object(os, "lstat", failing(os.lstat, error)), \
+                    mock.patch.object(os, "stat", failing(os.stat, error)):
+                self.assertEqual((ask(), bool(asked)), (due, True))
+            with self.subTest(name, error=error, at="the call"), \
+                    mock.patch.object(os.path, "lexists", side_effect=OSError(error, "injected")), self.assertRaises(OSError):
+                ask()
+        (cleaner.CLEANERS / "look/fix.py").unlink()
+        self.assertFalse(cleaner.has_fixer("look"))
+        self.assertFalse(cleaner.has_fixer("nobody"))
+        self.assertTrue(cleaner.is_evidence("look", host, commit))
+
+    def test_a_fixer_outside_the_commit_is_no_evidence(self):
+        commit, host = "a" * 40, "github.com/o/r"
+        self.assertTrue(cleaner.is_evidence("docs-refs", host, commit))
+        (cleaner.CLEANERS / "docs-refs").mkdir(parents=True)
+        (cleaner.CLEANERS / "docs-refs/fix.py").touch()
+        self.assertFalse(cleaner.is_evidence("docs-refs", host, commit))
+        # And with all three in the commit.
+        with mock.patch.object(cleaner, "git", lambda repo, *args: "\n".join(args[2:]) if args[0] == "ls-files" else 1 / 0):
+            self.assertTrue(cleaner.is_evidence("docs-refs", host, commit))
 
 
 class Shipped(unittest.TestCase):
