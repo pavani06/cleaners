@@ -448,6 +448,7 @@ class Answers(Lab):
                     calls, told = [], []
 
                     def reach(*call):
+                        test_sweep.ended(*call[:2])
                         if told:
                             calls.append(call)
                             if len(calls) == number:

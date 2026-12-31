@@ -27,6 +27,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unicodedata
 from collections import Counter
@@ -128,15 +129,16 @@ def surely(process):
     wait = process.wait
 
     def known(timeout=None):
-        # shortcut: a system without pidfd_open, as macOS, keeps subprocess's own wait. The clock needs Linux.
-        if process.returncode is None and hasattr(os, "pidfd_open"):
-            if timeout is not None:
-                with open(os.pidfd_open(process.pid), "rb", 0) as end:
-                    ended = select.poll()  # select.select takes no file above number 1023
-                    ended.register(end, select.POLLIN)
-                    if not ended.poll(max(0, timeout) * 1000):
-                        raise subprocess.TimeoutExpired(process.args, timeout)
-            process.returncode = os.waitstatus_to_exitcode(os.waitpid(process.pid, 0)[1])
+        until, pause = time.monotonic() + (timeout or 0), 0.001
+        while process.returncode is None:
+            ended, status = os.waitpid(process.pid, 0 if timeout is None else os.WNOHANG)
+            if ended:
+                process.returncode = os.waitstatus_to_exitcode(status)
+            elif time.monotonic() >= until:
+                raise subprocess.TimeoutExpired(process.args, timeout)
+            else:
+                time.sleep(pause)
+                pause = min(pause * 2, 0.05)
         return wait(timeout)
     process.wait = known
     return process
@@ -149,7 +151,11 @@ def run_detector(command, *, input, timeout, **options):
         try:
             printed, said = surely(process).communicate(input, timeout=timeout)
         except BaseException:
-            process.kill()
+            try:
+                process.kill()
+            except Exception:  # once more, because the wait at the end of `with` has no limit
+                process.kill()
+                raise
             raise
     return subprocess.CompletedProcess(command, process.returncode, printed, said)
 

@@ -162,11 +162,23 @@ def apart(act, out):
     return land(launch(act, out), out)
 
 
+def ended(function, called):
+    """The engine asks for the end of a detector or a fixer again and again, as often as it takes. Here that program has ended
+    before the first time, so each run of a stretch makes the same calls."""
+    if (function, called) == ("cleaner.known", "waitpid"):
+        frame = sys._getframe()
+        while frame.f_code.co_name != "known":
+            frame = frame.f_back
+        with contextlib.suppress(ChildProcessError):
+            os.waitid(os.P_PID, frame.f_locals["process"].pid, os.WEXITED | os.WNOWAIT)
+
+
 def record(stage):
     """What act returns, and (call, note) for each call from begin on."""
     calls = []
 
     def reach(*call):
+        ended(*call[:2])
         if calls or stage.begin(*call[:2]):
             calls.append((call, stage.note()))
     return listen(stage.act, stage.modules, reach), calls
@@ -178,6 +190,7 @@ def attempt(stage, calls, number, how):
 
     def reach(*call):
         nonlocal reached
+        ended(*call[:2])
         if reached or stage.begin(*call[:2]):
             reached += 1
             if reached - 1 == number:

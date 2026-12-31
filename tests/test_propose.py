@@ -19,10 +19,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import test_cleaner as cleaners  # noqa: E402
 import test_delivery as hub  # noqa: E402
 import test_fix as fixing  # noqa: E402
 import test_pilot as pilot  # noqa: E402
@@ -402,6 +404,7 @@ class Slot(Base):
             self.ends(home, "failed", SAID["failed"], words="it fails its own cases (fixes.left)", tokens=False)
             self.assertEqual(OPENED, [])
 
+    @contextlib.contextmanager
     def starting(self, number, act):
         """The detector's start with this number is act(real, command, options)."""
         real, count = cleaner.run_detector, []
@@ -412,7 +415,8 @@ class Slot(Base):
                 if len(count) == number:
                     return act(real, command, options)
             return real(command, **options)
-        return mock.patch.object(cleaner, "run_detector", run)
+        with cleaners.one_way(), mock.patch.object(cleaner, "run_detector", run):
+            yield
 
     def no_cage(self, name, how="OSError", when="True"):
         """An act for `starting`: while the cage is made, this call raises, each time or when its arguments `a` are these."""
@@ -574,6 +578,29 @@ class Slot(Base):
                                                     home.hash())), 1)
                 self.assertEqual((home.folder / "said").read_text(),
                                  f"the planted cases of {NAME} do not pass in a cage on this machine\n")
+
+    def test_t_a_callers_own_way_with_its_children(self):
+        """`clock` changes the signal only where it is ignored: a caller's handler stays, and another thread may call it."""
+        home = self.home()
+
+        def says(codes):
+            with mock.patch.object(sys, "stdin", io.StringIO(HOMES)), contextlib.redirect_stderr(io.StringIO()):
+                codes.append(routine.main(["routine.py", "clock", "token", str(home.home)]))
+
+        def handler(*_):
+            pass
+        self.addCleanup(signal.signal, signal.SIGCHLD, signal.getsignal(signal.SIGCHLD))
+        for thread in (False, True):
+            with self.subTest(thread=thread):
+                signal.signal(signal.SIGCHLD, handler)
+                codes = []
+                if thread:
+                    other = threading.Thread(target=says, args=(codes,))
+                    other.start()
+                    other.join()
+                else:
+                    says(codes)
+                self.assertEqual((codes, signal.getsignal(signal.SIGCHLD)), ([0], handler))
 
     def test_d_what_the_detector_and_the_fixer_say(self):
         for text, state, reason, words in (

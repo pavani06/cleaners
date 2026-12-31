@@ -47,6 +47,28 @@ PASSES = "import os, sys\nif not os.path.exists('.cleaners.toml'):\n" \
 QUIET = "-c", "maintenance.auto=false"
 
 
+@contextlib.contextmanager
+def one_way(starts=cleaner.run_detector.__code__):
+    """A detector that starts any other way than through cleaner.run_detector is refused, and fails the test at the end too: what
+    a test puts in the place of that function does not see it."""
+    strays, real = [], subprocess.Popen
+
+    class Popen(real):
+        def __init__(self, args, *more, **options):
+            if args[0] == sys.executable and ("caged" in args or str(args[-1]).endswith("detect.py")):
+                frame = sys._getframe(1)
+                while frame and frame.f_code is not starts:
+                    frame = frame.f_back
+                if not frame:
+                    strays.append(args[-1])
+                    raise AssertionError("a detector started past run_detector")
+            super().__init__(args, *more, **options)
+    with mock.patch.object(subprocess, "Popen", Popen):
+        yield
+    if strays:
+        raise AssertionError(f"started past run_detector: {strays}")
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -126,13 +148,15 @@ class Factory(Base):
             cleaner.detect("refuses", self.folder, [])
 
     def test_no_error_leaves_a_detector_running(self):
-        """Not the time limit, also after its streams are closed, and not an error in the engine's own wait."""
+        """Not the time limit, also after its streams are closed, and not an error in the engine's own wait or in its kill."""
         self.make("open", "import time; time.sleep(4)")
         self.make("closed", "import os, time; os.close(1); os.close(2); time.sleep(4)")
-        late = cleaner.Refused, "more than 0.5 seconds"
+        from test_fix import once
+        late, injected = (cleaner.Refused, "more than 0.5 seconds"), (OSError, "injected")
         for name, limit, (error, words), place in (
                 ("open", 0.5, late, contextlib.nullcontext()), ("closed", 0.5, late, contextlib.nullcontext()),
-                ("closed", 60, (OSError, "injected"), mock.patch.object(cleaner.select, "poll", side_effect=OSError("injected")))):
+                ("closed", 60, injected, mock.patch.object(time, "sleep", side_effect=OSError("injected"))),
+                ("open", 0.5, injected, mock.patch.object(subprocess.Popen, "kill", once(subprocess.Popen.kill)))):
             with self.subTest(name, words=words), mock.patch.object(cleaner, "TIMEOUT", limit):
                 begun = time.monotonic()
                 with place, self.assertRaisesRegex(error, words):
@@ -143,6 +167,48 @@ class Factory(Base):
             with self.assertRaises(subprocess.TimeoutExpired):
                 cleaner.surely(process).wait(-1)
             process.kill()
+
+    def test_an_error_at_each_call_from_the_start_of_a_detector(self):
+        """It leaves, and no detector is left running and no file open. Popen's __enter__, which Python 3.14 alone names, is not
+        among them: it only returns the process."""
+        import test_sweep  # it skips where Python cannot name each call
+        for name, code, limit in (("prints", "print('a line')", 60), ("refuses", "raise SystemExit('no idea')", 60),
+                                  ("slow", "import os, time; os.close(1); os.close(2); time.sleep(0.3); os._exit(3)", 60),
+                                  ("open", "import time; time.sleep(6)", 0.2),
+                                  ("closed", "import os, time; os.close(1); os.close(2); time.sleep(6)", 0.2)):
+            self.make(name, code)
+
+            def trial(chosen):
+                """How it ends, and the calls in their order, each once before a kill and once after it. The chosen one raises."""
+                seen, started = [], []
+
+                def reach(function, called, place):
+                    if (started or called == "Popen") and called != "__enter__":
+                        call = "kill" in [one[1] for one in seen], called, function, place
+                        if call not in seen:
+                            seen.append(call)
+                            if call == chosen:
+                                raise OSError("injected")
+
+                class Popen(subprocess.Popen):
+                    def __init__(self, *args, **more):
+                        super().__init__(*args, **more)
+                        started.append(self)
+                files, begun = os.listdir("/dev/fd"), time.monotonic()
+                with mock.patch.object(cleaner, "TIMEOUT", limit), mock.patch.object(subprocess, "Popen", Popen):
+                    try:
+                        end = test_sweep.listen(lambda: cleaner.detect(name, self.folder, []), (cleaner,), reach)
+                    except (OSError, cleaner.Refused) as error:
+                        end = str(error)
+                self.assertEqual(os.listdir("/dev/fd"), files)
+                for process in started:
+                    subprocess.Popen.wait(process, 2)  # killed, though nobody may have asked for its end yet
+                self.assertLess(time.monotonic() - begun, 4)
+                return end, seen
+            for call in trial(None)[1]:
+                with self.subTest(name, killed=call[0], call=call[1:]):
+                    end, seen = trial(call)
+                    self.assertTrue(end == "injected" or call not in seen, end)  # a quick one may end before the first pause
 
     def test_a_case_without_a_problem_is_required(self):
         self.make("one-case", "", CARD.split("[cases.b]")[0])
@@ -797,6 +863,7 @@ class Inputs(Base):
     def setUp(self):
         super().setUp()
         self.folder = self.folder.resolve()
+        self.enterContext(one_way())
         self.targets, self.noted, self.found, self.started, self.real_run = 0, 0, None, [], cleaner.run_detector
         self.patch(mock.patch.object(cleaner, "run_detector", self.running))
         (self.folder / "temp").mkdir()
@@ -3268,7 +3335,7 @@ class Fixes(Base):
             asked.append(method)
             return ([{"sha": self.git("rev-parse", "HEAD").strip()}] if "commits" in path else {"number": 7} if payload else [])
         self.git("config", "remote.origin.url", "https://github.com/o/r.git")
-        with mock.patch.object(cleaner, "run_detector", running), mock.patch.dict(os.environ, GH_TOKEN="inert"), \
+        with one_way(), mock.patch.object(cleaner, "run_detector", running), mock.patch.dict(os.environ, GH_TOKEN="inert"), \
                 mock.patch.object(fix, "_start", None), contextlib.redirect_stdout(io.StringIO()):
             entry, _ = cleaner.run_one("look", self.repo, lambda path: False, {"level": level, "outputs": {"issue": 1}}, "rules",
                                        transport=github)
