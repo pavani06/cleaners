@@ -6,7 +6,6 @@ no such file to start from, or this copy lacks a page, which may link the others
 """
 import re
 import sys
-from itertools import product
 from pathlib import Path
 from posixpath import basename, dirname, join, normpath
 from urllib.parse import unquote
@@ -27,34 +26,43 @@ def linked(doc, target):
     return normpath(path.lstrip("/") or "." if path.startswith("/") else join(dirname(doc), path))
 
 
+def pattern(name):
+    """A pattern for name, where a NUL after white space is one more space or tab that may be there."""
+    runs = re.split("([ \t\0]+)", name)  # text, white space, text and so on
+    return "".join(re.escape(run) if at % 2 == 0 else "[ \t]{%d,%d}" % (len(run) - run.count("\0"), len(run))
+                   for at, run in enumerate(runs))
+
+
 docs = {path for path in sys.stdin.read().splitlines() if path.endswith(".md")}
 if missing := sum(not Path(doc).is_file() for doc in docs):
     sys.exit(f"{missing} listed Markdown file(s) are not in this copy, so the pages they link to cannot be told")
 reached = [doc for doc in docs if doc in ("AGENTS.md", "CLAUDE.md") or basename(doc) == "SKILL.md"]
 if docs and not reached:
     sys.exit("the repo has no AGENTS.md, CLAUDE.md or SKILL.md to start from, so every page would be printed")
+longest = max(map(len, docs), default=0)
 for page in reached:  # the list grows as the walk goes
     text = QUOTE.sub("", Path(page).read_text(encoding="utf-8", errors="replace"))
     links = {linked(page, angled or plain) for angled, plain in LINK.findall(text)}
-    names = set()
+    names, wrapped = set(), set()
     for between in re.split("`+", text)[1:-1]:  # what stands between two runs of backticks, in a code span or not
-        # As GitHub shows a span: a line break is one space, and one space leaves each end only when both ends have
-        # one. It drops the next line's indent, but keeps it on a lazy line, one with less indent than its list item's
-        # text or without its quote mark. Nothing here tells which line is lazy, so both readings count, at each line
-        # break by itself. shortcut: under another list item or quote, a lazy line keeps only part of its indent; read
-        # that too if a repo has one.
-        line, *more = re.split("\n([ \t]*)", between)  # the first line, then each next line's indent and its text
-        each = [{"", indent} for indent in more[::2]]  # at each line break, the indent dropped or kept
-        # shortcut: the readings double at each line break, so past three there are two, every indent dropped and every
-        # indent kept; raise the three if a repo's name runs over more than four lines.
-        ways = product(*each) if len(each) <= 3 else ([""] * len(each), more[::2])
-        shown = [re.sub("^ (.*) $", r"\1", line + "".join(" " + kept + text for kept, text in zip(way, more[1::2])))
-                 for way in ways]
+        # As GitHub shows a span: one space leaves each end only when both ends have one, and a line break is one
+        # space. What it keeps of the next line's indent hangs on blocks that nothing here reads: none of it, all of it
+        # on a lazy line, a part of it under another list item or quote. So any part counts, a tab as four spaces: each
+        # NUL below is a space that may be there, and the name is a pattern for the listed paths, not one more name.
+        if "\n" in between and ".md" in between:
+            mark = re.sub("\n([ \t]*)", lambda gap: " " + "\0" * (len(gap[1]) + 3 * gap[1].count("\t")), between)
+            mark = re.sub("^ (.*) $", r"\1", mark.rstrip("\0"))  # a line break that ends the span is one space
+            for name in (normpath(mark), normpath(join(dirname(page), mark))):
+                if name.endswith(".md") and len(name.replace("\0", "")) <= longest:  # else no listed path is that long
+                    wrapped.add(pattern(name))
+        shown = re.sub("^ (.*) $", r"\1", between)  # a span on one line
         between = between.strip(" \t\n")
-        for name in (between, re.sub("[ \t\n]+", " ", between), *shown):  # as it is, for a file with two spaces in its name
+        for name in (between, re.sub("[ \t\n]+", " ", between), shown):  # as it is, for a file with two spaces in its name
             # shortcut: read from both places, a name can reach a page that only shares it; see check_docs.py.
             names |= {normpath(name), normpath(join(dirname(page), name))}
+    wrapped = wrapped and re.compile("|".join(wrapped))  # one pattern for all of them, when the page has any
     # A link to a folder reaches the pages directly in it; a name of a folder reaches nothing.
-    reached += [doc for doc in docs - set(reached) if {doc, dirname(doc) or "."} & links or doc in names]
+    reached += [doc for doc in docs - set(reached)
+                if {doc, dirname(doc) or "."} & links or doc in names or wrapped and wrapped.fullmatch(doc)]
 for doc in sorted(docs - set(reached)):
     print(f"{doc}: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it")
