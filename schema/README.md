@@ -24,11 +24,15 @@ A target repo opts in with `.cleaners.toml` at its root: which cleaners run ther
 
 `inputs` allows and never asks: what a cleaner's own card names may be collected for its detector, and nothing more when the list is longer. When its card names something the list lacks, nothing is collected for it and its run ends `blocked`. That is a refusal, not a suspension: the next run looks at the rules again.
 
+Path globs start at the root of the repo and cover the whole path, in `paths.allow` and in `paths.protected`. `*` and `?` stay inside one name: any run of characters, and exactly one. A whole `**` stands for any number of folders, or at the end for everything below. Letter case counts in `paths.allow`. `paths.protected` ignores it and also compares folded spellings of a name, where one character can count as two: there `??` covers `ß`, as `ss`. Even where `paths.allow` covers it, the runner lets no cleaner write `.cleaners.toml`, anything under `.github/`, or a file that `never_read` or its own list hides. At `propose` today, a match in `paths.protected` refuses nothing: the pull request says which of its files are protected.
+
 ### Levels
 
 A level belongs to one cleaner in one repo. It changes only by a PR to that repo's rules file, which the owner merges.
 
-A cleaner that tries something the rules do not allow is suspended at once, without waiting for the owner. It runs again only after the owner merges a PR to the rules file that sets a lower level; one already in `shadow` comes back in `shadow`. Automatic suspension is not implemented yet. The runner supports `shadow` and the issue option of `report`. The latter requires a positive `outputs.issue` and opens at most one issue per cleaner per run. See the [setup and publication checks](../README.md#report-findings-on-github).
+A cleaner that tries something the rules do not allow is suspended at once, without waiting for the owner. It runs again only after the owner merges a PR to the rules file that sets a lower level; one already in `shadow` comes back in `shadow`. Today the runner sees such an attempt only in what a fixer answers, at `propose`: [what suspends a cleaner and how it returns](../README.md#let-a-cleaner-propose-a-fix).
+
+The runner supports `shadow`, the issue option of `report`, and `propose`. The issue option requires a positive `outputs.issue` and opens at most one issue per cleaner per run. See the [setup and publication checks](../README.md#report-findings-on-github). `propose` opens one pull request, on the clock only, when a finding can be corrected; a run by hand refuses this level. It requires a positive `outputs.pr`, and an allowance of any size gives one for each run. A cleaner has at most one open at a time in a repo. The runner does not support the levels above `propose`.
 
 | Level | The cleaner | Outputs the validator allows |
 |---|---|---|
