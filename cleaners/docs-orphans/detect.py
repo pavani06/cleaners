@@ -6,6 +6,7 @@ no such file to start from, or this copy lacks a page, which may link the others
 """
 import re
 import sys
+from itertools import product
 from pathlib import Path
 from posixpath import basename, dirname, join, normpath
 from urllib.parse import unquote
@@ -39,9 +40,16 @@ for page in reached:  # the list grows as the walk goes
     for between in re.split("`+", text)[1:-1]:  # what stands between two runs of backticks, in a code span or not
         # As GitHub shows a span: a line break is one space, and one space leaves each end only when both ends have
         # one. It drops the next line's indent, but keeps it on a lazy line, one with less indent than its list item's
-        # text or without its quote mark. Nothing here tells which line is lazy, so both readings count. shortcut:
-        # under another list item or quote, a lazy line keeps only part of its indent; read that too if a repo has one.
-        shown = [re.sub("^ (.*) $", r"\1", re.sub(gap, " ", between)) for gap in ("\n[ \t]*", "\n")]
+        # text or without its quote mark. Nothing here tells which line is lazy, so both readings count, at each line
+        # break by itself. shortcut: under another list item or quote, a lazy line keeps only part of its indent; read
+        # that too if a repo has one.
+        line, *more = re.split("\n([ \t]*)", between)  # the first line, then each next line's indent and its text
+        each = [{"", indent} for indent in more[::2]]  # at each line break, the indent dropped or kept
+        # shortcut: the readings double at each line break, so past three there are two, every indent dropped and every
+        # indent kept; raise the three if a repo's name runs over more than four lines.
+        ways = product(*each) if len(each) <= 3 else ([""] * len(each), more[::2])
+        shown = [re.sub("^ (.*) $", r"\1", line + "".join(" " + kept + text for kept, text in zip(way, more[1::2])))
+                 for way in ways]
         between = between.strip(" \t\n")
         for name in (between, re.sub("[ \t\n]+", " ", between), *shown):  # as it is, for a file with two spaces in its name
             # shortcut: read from both places, a name can reach a page that only shares it; see check_docs.py.
