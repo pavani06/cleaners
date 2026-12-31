@@ -49,19 +49,30 @@ expected = ["docs/web.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.m
 "docs/web.md" = "Web."
 "docs/real.md" = "Real."
 
-# Two slashes and a host are a web address without its scheme, so no link to the page: also when a folder has the
-# host's name, or a port, a user name or an unusual character stands with it. Near misses, one per wrong reader:
-# docs/root.md for one that drops every target with a leading slash; docs/encoded.md for one that looks for the
-# slashes after decoding, where "%2F%2F" starts a path; docs/query.md for one that looks past the start of the
-# target; docs/three.md, docs/port-alone.md and docs/user-alone.md for one that asks for no host; docs/escape.md
-# and docs/reference.md for one that reads "\/" and "&sol;" as written, where GitHub reads a third slash. With a
-# third slash, or with only a port or a user name, GitHub does not mark the link as leading elsewhere, so the safe
-# reading stays: the root.
+# Two slashes and a host are a web address without its scheme, so no link to the page, where GitHub marks the link
+# as leading to another site: also when a folder has the host's name, or a port, a user name or an unusual character
+# stands with it. Near misses, one per wrong reader: docs/root.md for one that drops every target with a leading
+# slash; docs/encoded.md for one that looks for the slashes after decoding, where "%2F%2F" starts a path;
+# docs/query.md for one that looks past the start of the target; docs/three.md, docs/port-alone.md and
+# docs/user-alone.md for one that asks for no host; docs/escape.md, docs/reference.md and &/number.md for one that
+# reads "\/", "&sol;" and "&#47;" as written, where GitHub reads a third slash; docs/own.md and docs/own-too.md for
+# one that takes GitHub's own site for another; docs/image.md and docs/image-too.md for one that takes an image for a
+# link. GitHub marks none of these as leading elsewhere, and returns an image with an empty address, so the reading of
+# before stays: from the root, and up to a "#", which leaves the folder "&". Beside them, for a reader that refuses too
+# much: docs/other.md on a site whose name only ends like GitHub's; docs/ampersand.md, docs/unknown.md and
+# docs/backslash.md, where "&", "&nosuch;" and "\b" stand for themselves; docs/after.md behind a link that follows an
+# image, and docs/later.md in the paragraph after one.
 [cases.address_without_a_scheme]
 expected = [
+  "docs/after.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "docs/ampersand.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "docs/backslash.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
   "docs/host.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "docs/later.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "docs/other.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
   "docs/port.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
   "docs/underscore.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "docs/unknown.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
   "docs/user.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
   "docs/web.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
 ]
@@ -69,15 +80,28 @@ expected = [
 "AGENTS.md" = '''
 [plain](//example.org/../docs/web.md) [angle](<//example.org/../docs/web.md>) [host](//docs/host.md)
 [port](//example.org:8080/../docs/port.md) [user](//user@example.org/../docs/user.md)
-[underscore](//exa_mple.org/../docs/underscore.md)
+[underscore](//exa_mple.org/../docs/underscore.md) [other](//notgithub.com/../docs/other.md)
+[ampersand](//a&@example.org/../docs/ampersand.md) [backslash](//a\b@example.org/../docs/backslash.md)
+[unknown](//a&nosuch;@example.org/../docs/unknown.md)
 [root](/docs/root.md) [encoded](%2F%2Fexample.org/../docs/encoded.md) [query](docs/query.md?from=//example.org)
 [three](///docs/three.md) [port alone](//:8080/../docs/port-alone.md) [user alone](//user@/../docs/user-alone.md)
-[escape](//\/../docs/escape.md) [reference](//&sol;docs/../docs/reference.md)'''
+[escape](//\/../docs/escape.md) [reference](//&sol;docs/../docs/reference.md) [number](//&#47;docs/../docs/number.md)
+[own](//github.com/../docs/own.md) [own too](//u@Gist.GitHub.com:443/../docs/own-too.md)
+![image](//example.org/../docs/image.md) [after](//example.org/../docs/after.md)
+![a [b] c](//example.org/../docs/image-too.md)
+
+[later](//example.org/../docs/later.md)'''
 "docs/web.md" = "Web."
 "docs/host.md" = "Host."
 "docs/port.md" = "Port."
 "docs/user.md" = "User."
 "docs/underscore.md" = "Underscore."
+"docs/other.md" = "Other."
+"docs/ampersand.md" = "Ampersand."
+"docs/backslash.md" = "Backslash."
+"docs/unknown.md" = "Unknown."
+"docs/after.md" = "After."
+"docs/later.md" = "Later."
 "docs/root.md" = "Root."
 "docs/encoded.md" = "Encoded."
 "docs/query.md" = "Query."
@@ -86,6 +110,11 @@ expected = [
 "docs/user-alone.md" = "User alone."
 "docs/escape.md" = "Escape."
 "docs/reference.md" = "Reference."
+"&/number.md" = "Number."
+"docs/own.md" = "Own."
+"docs/own-too.md" = "Own too."
+"docs/image.md" = "Image."
+"docs/image-too.md" = "Image too."
 
 # A no-break space is part of a target or a name, so it names another file. Near misses: a tab, which is white space.
 [cases.no_break_space]
