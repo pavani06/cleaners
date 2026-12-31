@@ -213,8 +213,8 @@ expected = [
 "list/SKILL.md" = "- outer\n  - See `red\n   book.md` now."
 "list/red  book.md" = "Named."
 "list/red     book.md" = "One space more."
-"tab/SKILL.md" = "- 1. See `red\n\tbook.md` now."
-"tab/red   book.md" = "Named."
+"tab/SKILL.md" = "> 10. See `red\n   >\tbook.md` now."
+"tab/red    book.md" = "Named."
 "tab/red      book.md" = "One space more."
 
 # Near misses, one per SKILL.md: a span that opens with a space and closes on a line of its own, a name from the
