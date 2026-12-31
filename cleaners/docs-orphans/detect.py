@@ -15,13 +15,17 @@ from urllib.parse import unquote
 # shortcut: one level of parentheses in a path; count deeper ones if a repo has them.
 LINK = re.compile(r"\]\((?=[ \t\n]*(?:<([^<>\n]*)>|((?:[^ \t\n()]|\([^ \t\n()]*\))*)))")
 SCHEME = re.compile(r"[a-z][a-z0-9+.-]*:", re.I)
+# A web address without its scheme: two slashes, a plain host name and its end. It is looked for before the target is
+# decoded, as "%2F%2F" starts a path. shortcut: any other target that starts with two slashes still means the root,
+# also with a third slash, a port or a user name; tell those apart if a repo has one.
+HOST = re.compile(r"//[a-z0-9.-]+(?:[/?#]|$)", re.I)
 QUOTE = re.compile(r"^(?:[ \t]*>)+", re.M)  # the marks of a quote, which can split a target or a name
 
 
 def linked(doc, target):
     """The repo path a link target in doc names, or None for a web address or an anchor of the same page."""
     path = unquote(target.split("#")[0].split("?")[0])
-    if SCHEME.match(target) or not path:
+    if SCHEME.match(target) or HOST.match(target) or not path:
         return None
     return normpath(path.lstrip("/") or "." if path.startswith("/") else join(dirname(doc), path))
 
