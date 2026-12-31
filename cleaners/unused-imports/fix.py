@@ -1,7 +1,7 @@
 """Take one unused name out of its import when the module is Python's own; abstain on any shape with no settled answer.
 It cuts bytes, so every byte that stays is the file's own. The card's fix cases show each shape."""
 import ast
-import io
+import codecs
 import json
 import re
 import sys
@@ -9,7 +9,6 @@ import tokenize
 from pathlib import Path
 from unicodedata import normalize
 
-BLANK, END = rb"[ \t\f]*", rb"[ \t\f]*(?:#.*)?[\r\n]*"
 GLOB = {"**/": "(?:[^/]+/)*", "**": ".+", "*": "[^/]*", "?": "[^/]"}
 
 
@@ -18,16 +17,13 @@ def abstain(why):
     sys.exit()
 
 
-def covers(glob, path):
-    return re.fullmatch(re.sub(r"\*\*/?|.", lambda bit: GLOB.get(bit[0]) or re.escape(bit[0]), glob), path, re.DOTALL)
-
-
-def text_of(data):  # without a byte order mark
-    try:
-        text, declared = data.decode("utf-8-sig"), data.decode(tokenize.detect_encoding(io.BytesIO(data).readline)[0])
+def read(raw, why):  # the encoding, the text and the tree that Python reads in these bytes, which must be UTF-8
+    try:  # without \r, because Python 3.11 misses a last backslash before one
+        codec = codecs.lookup(tokenize.detect_encoding(iter(raw.splitlines(True)).__next__)[0]).name
+        text = raw.decode(codec)
+        return (codec, text, ast.parse(text.replace("\r\n", "\n"))) if text == raw.decode("utf-8-sig") else abstain(why)
     except (SyntaxError, ValueError, LookupError):
-        abstain("the file is not UTF-8, or declares an encoding that does not read it")
-    return text if text == declared else abstain("the file reads otherwise in the encoding it declares")
+        abstain(why)
 
 
 def words(text):
@@ -36,45 +32,49 @@ def words(text):
 
 asked = json.load(sys.stdin)
 path, _, name = asked["finding"].removesuffix(" is imported and never used").rpartition(": ")
-if (not any(covers(glob, path) for glob in asked["allow"]) or re.search(r"[\ud800-\udfff]", path)  # a name not in UTF-8
-        or re.match("\\.gi\u0307?thub/", path, re.IGNORECASE)):  # .github, as loosely as the engine compares it
+allow = [re.sub(r"\*\*/?|.", lambda bit: GLOB.get(bit[0]) or re.escape(bit[0]), glob) for glob in asked["allow"]]
+if (not any(re.fullmatch(glob, path, re.DOTALL) for glob in allow) or re.search(r"[\ud800-\udfff]", path)  # not UTF-8
+        or re.match("[.][gG](?:[iI]\u0307?|[\u0130\u0131])[tT][hH][uU][bB]/", path)):  # .github, as the engine has it
     abstain("the fixer may not write this file")
 data = Path(path).read_bytes()
-text = text_of(data)
-lines = re.findall(rb"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+", text.encode())  # as Python counts: a form feed ends no line
-names = [(alias.asname or alias.name.split(".")[0], alias, node) for node in ast.parse(text).body
+encoding, text, tree = read(data, "the file is not UTF-8, or reads otherwise in the encoding it declares")
+names = [(alias.asname or alias.name.split(".")[0], alias, node) for node in tree.body
          if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names]
 if len(found := [(alias, node) for bound, alias, node in names if bound == name]) != 1:
     abstain("two items bind the name")
 item, node = found[0]
-top = (item.name if isinstance(node, ast.Import) else "." * node.level + (node.module or "")).split(".")[0]
-if top not in sys.stdlib_module_names or any(any(Path().rglob(file)) for file in (f"{top}.py", f"{top}/__init__.py")):
+top, *parts = (item.name if isinstance(node, ast.Import) else "." * node.level + (node.module or "")).split(".")
+own = {part for file in Path().rglob("*.py") for part in (file.stem, file.parent.name)}  # its modules, packages
+if top not in sys.stdlib_module_names or top not in sys.builtin_module_names and own & {top, *parts, item.name}:
     abstain("the module is not the standard library's, or may be the project's own")
+at = tree.body.index(node)
+lines = text.encode().splitlines(True)
 first, last = node.lineno - 1, node.end_lineno
-if (not re.fullmatch(BLANK, lines[first][:node.col_offset]) or first and lines[first - 1].rstrip(b"\r\n").endswith(b"\\")
-        or not re.fullmatch(BLANK + b";?" + END, lines[last - 1][node.end_col_offset:])):
-    abstain("the statement shares a line with something else")
+if [len(read(b"".join(lines[:end]), "a line runs on into the next")[2].body) for end in (first, last)] != [at, at + 1]:
+    abstain("the statement shares a line with another")
 if len(node.names) == 1:
-    if first and lines[last - 1][-1:] not in b"\r\n":
-        abstain("the file has no last line end, and would gain one")
     del lines[first:last]
-elif last - first == 1:
-    one, two = node.names[-2:] if item is node.names[-1] else node.names[(at := node.names.index(item)):at + 2]
-    if not re.fullmatch(b"," + BLANK, lines[first][one.end_col_offset:two.col_offset]):
-        abstain("a blank stands before the comma")
-    start, end = (one.col_offset, two.col_offset) if item is one else (one.end_col_offset, two.end_col_offset)
-    lines[first] = lines[first][:start] + lines[first][end:]
-elif any(re.match(BLANK + b",", line) for line in lines[first:last]) or not all(
-        one.lineno == one.end_lineno and re.fullmatch(BLANK, lines[one.lineno - 1][:one.col_offset])
-        and re.fullmatch(BLANK + b",?" + END, lines[one.lineno - 1][one.end_col_offset:]) for one in node.names):
+elif last - first == 1:  # the last item goes with the comma before it, any other with the one after it
+    start, comma = (node.names[-2].end_col_offset, b"") if item is node.names[-1] else (item.col_offset, rb",[ \t\f]*")
+    lines[first] = lines[first][:start] + re.sub(comma, b"", lines[first][item.end_col_offset:], count=1)
+elif (any(one.end_lineno == two.lineno for one, two in zip(node.names, node.names[1:]))
+        or not re.fullmatch(rb"[^,()\\#]+,?[ \t\f]*(?:#.*)?[\r\n]*", lines[item.lineno - 1])):
     abstain("the names do not stand one on each line")
 else:
     del lines[item.lineno - 1]
-new = data[:len(data) - len(text.encode())] + b"".join(lines)
-old, left = words(text), words(text_of(new))
-for bound, _, other in names:
-    if other is not node and old.count(bound) > left.count(bound) <= words(ast.get_source_segment(text, other)).count(bound):
-        abstain("another import would lose the only mention of its name")
-if len(answer := json.dumps({"files": {path: new.decode()}})) >= 1_000_000:  # the engine takes no more, line end included
+new = data[:len(data) - len(text.encode())] + b"".join(lines)  # a byte order mark is in data and not in text
+if new.endswith((b"\r", b"\n")) and not data.endswith((b"\r", b"\n")):
+    abstain("the file has no last line end, and would gain one")
+coding, now, after = read(new, "without it, the file is no Python")
+node.names.remove(item)
+if ((coding, ast.get_docstring(after)) != (encoding, ast.get_docstring(tree))
+        or node.names and ast.dump(after.body[at]) != ast.dump(node)):
+    abstain("without it, Python would read another encoding, docstring or import")
+old, now = words(text), words(now)
+for bound, _, one in names:
+    if one is not node and old.count(bound) > now.count(bound) <= words(ast.get_source_segment(text, one)).count(bound):
+        abstain("the name of another import would stand nowhere else in the file")
+answer = json.dumps({"files": {path: new.decode()}}, ensure_ascii=False).encode() + b"\n"
+if len(answer) > 1_000_000:  # the engine takes no more
     abstain("the file is too long for an answer")
-print(answer)
+sys.stdout.buffer.write(answer)
