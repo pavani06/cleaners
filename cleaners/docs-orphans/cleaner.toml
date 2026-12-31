@@ -233,6 +233,20 @@ expected = []
 "plain/ leading.md" = "Named."
 "plain/ padded.md" = "Named."
 
+# The spaces before a line break stay, and the break is one more. Near miss: the file with three spaces, as GitHub
+# shows the name. The files with two and with four are one step past each end: a reader that counts the spaces
+# before a break loosely takes the first, and one that lets the break give more than one space takes the second.
+[cases.wrapped_at_three_spaces]
+expected = [
+  "three  spaces.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "three    spaces.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.wrapped_at_three_spaces.files]
+"AGENTS.md" = "See `three  \nspaces.md` now."
+"three   spaces.md" = "Named."
+"three  spaces.md" = "One space fewer."
+"three    spaces.md" = "One space more."
+
 # Near misses of the card: a page named in backticks from the root, a page reached through a folder link, and a page
 # only a skill names, from the skill's own folder. Also a page in double backticks, a name with two spaces,
 # and the root as the linked folder.
