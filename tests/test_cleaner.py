@@ -8,6 +8,7 @@ import multiprocessing
 import os
 import pathlib
 import re
+import resource
 import shutil
 import signal
 import subprocess
@@ -110,6 +111,38 @@ class Factory(Base):
         self.assertEqual(code, 1)
         self.assertIn("silent / a: FAILED", out)
         self.assertIn("silent / b: ok", out)
+
+    def test_a_detector_starts_with_many_files_open(self):
+        """More than 1024, which is all that select.select can take."""
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, limits)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (max(limits[0], 2048), limits[1]))
+        self.make("prints", "print('a line')")
+        self.make("refuses", "raise SystemExit('no idea')")
+        for _ in range(1030):
+            self.addCleanup(os.close, os.open(os.devnull, os.O_RDONLY))
+        self.assertEqual(cleaner.detect("prints", self.folder, []), ["a line"])
+        with self.assertRaisesRegex(cleaner.Refused, "could not check: no idea"):
+            cleaner.detect("refuses", self.folder, [])
+
+    def test_no_error_leaves_a_detector_running(self):
+        """Not the time limit, also after its streams are closed, and not an error in the engine's own wait."""
+        self.make("open", "import time; time.sleep(4)")
+        self.make("closed", "import os, time; os.close(1); os.close(2); time.sleep(4)")
+        late = cleaner.Refused, "more than 0.5 seconds"
+        for name, limit, (error, words), place in (
+                ("open", 0.5, late, contextlib.nullcontext()), ("closed", 0.5, late, contextlib.nullcontext()),
+                ("closed", 60, (OSError, "injected"), mock.patch.object(cleaner.select, "poll", side_effect=OSError("injected")))):
+            with self.subTest(name, words=words), mock.patch.object(cleaner, "TIMEOUT", limit):
+                begun = time.monotonic()
+                with place, self.assertRaisesRegex(error, words):
+                    cleaner.detect(name, self.folder, [])
+                self.assertLess(time.monotonic() - begun, 3)
+        with self.subTest("no time is left"), subprocess.Popen(["sleep", "4"]) as process:
+            self.addCleanup(process.kill)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                cleaner.surely(process).wait(-1)
+            process.kill()
 
     def test_a_case_without_a_problem_is_required(self):
         self.make("one-case", "", CARD.split("[cases.b]")[0])
@@ -764,8 +797,8 @@ class Inputs(Base):
     def setUp(self):
         super().setUp()
         self.folder = self.folder.resolve()
-        self.targets, self.noted, self.found, self.started, self.real_run = 0, 0, None, [], subprocess.run
-        self.patch(mock.patch.object(subprocess, "run", self.running))
+        self.targets, self.noted, self.found, self.started, self.real_run = 0, 0, None, [], cleaner.run_detector
+        self.patch(mock.patch.object(cleaner, "run_detector", self.running))
         (self.folder / "temp").mkdir()
         self.patch(mock.patch.object(tempfile, "tempdir", str(self.folder / "temp")))
         self.git("remote", "add", "origin", "git@github.com:Team/project.git")
@@ -828,7 +861,7 @@ class Inputs(Base):
             log.write(json.dumps([turn, *what]) + "\n")
 
     def running(self, command, *args, **more):
-        """subprocess.run, but a detector that starts on the target is noted, with its file, whole, or None without one.
+        """cleaner.run_detector, but a detector that starts on the target is noted, with its file, whole, or None without one.
 
         started has every detector, on a planted case too, with its stdin.
         When the test has set found, each detector's answer is given here, and no process starts for it.
@@ -965,7 +998,7 @@ class Inputs(Base):
                 given.append([pathlib.Path(command[-1]).parent.name,
                               sorted({*json.loads(file.read_text())} & {*SECTIONS}) if file.exists() else None])
             return real(command, *args, **options)
-        with self.folders() as made, mock.patch.object(subprocess, "run", running):
+        with self.folders() as made, mock.patch.object(cleaner, "run_detector", running):
             left = self.assertLeft(*turns, **more)
         self.assertEqual(given, starts)
         self.assertEqual(len(made), 3 * len({name for name, _ in starts}))
@@ -1076,11 +1109,11 @@ class Inputs(Base):
             detector = f"import os, sys\nif os.path.exists('no.txt'):\n    {ending or 'pass'}\n" \
                        "elif os.path.exists('README.md'): print('README.md')\n"
             # Only the sleeper gets a short time: on a busy machine another detector may need more to start.
-            hasty = lambda command, *, timeout, real=subprocess.run, **more: real(
+            hasty = lambda command, *, timeout, real=cleaner.run_detector, **more: real(
                 command, timeout=1 if "sleep" in ending and more["input"] == "no.txt" else timeout, **more)
             verdict = ["look / refused: ok"] if found is None else \
                 ["look / refused: FAILED", "  expected: a refusal", *f"  found:    {found}".splitlines()]
-            with self.subTest(ending), mock.patch.object(subprocess, "run", hasty):
+            with self.subTest(ending), mock.patch.object(cleaner, "run_detector", hasty):
                 self.assertTested(detector, self.REFUSES, *verdict, "look / a: ok", "look / b: ok")
 
     def test_b6_a_refusal_where_lines_are_due_fails_that_case_alone(self):
@@ -1664,13 +1697,13 @@ class Inputs(Base):
         self.look("look", ["github.pulls"], f"import pathlib\nkept = open({str(kept)!r}, 'w')\nprint(dict(os.environ), file=kept)\n"
                   "for p in pathlib.Path('.').rglob('*'):\n    if p.is_file(): print(p, p.read_text(), file=kept)")
         self.enable("look")
-        seen, real = [], subprocess.run
+        seen, real = [], cleaner.run_detector
 
         def spy(command, **more):
             if command[0] == sys.executable:
                 seen.append(more["env"])
             return real(command, **more)
-        with mock.patch.dict(os.environ, ANOTHER="private-value"), mock.patch.object(cleaner.subprocess, "run", spy):
+        with mock.patch.dict(os.environ, ANOTHER="private-value"), mock.patch.object(cleaner, "run_detector", spy):
             self.assertLeft(Turn("look", "noop", FIRST, ["pulls"]))
         # A failure here must not print the environment of whoever runs the tests, so only a verdict is compared.
         exact = {"PATH": os.environ["PATH"], "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
@@ -3224,7 +3257,7 @@ class Fixes(Base):
     def starts(self, level):
         """The programs that one run at this level starts. It ends reported, with the requests of its level and no fixer."""
         import fix
-        real, seen, asked = subprocess.run, [], []
+        real, seen, asked = cleaner.run_detector, [], []
 
         def running(command, *args, **options):
             if "cwd" in options:
@@ -3235,7 +3268,7 @@ class Fixes(Base):
             asked.append(method)
             return ([{"sha": self.git("rev-parse", "HEAD").strip()}] if "commits" in path else {"number": 7} if payload else [])
         self.git("config", "remote.origin.url", "https://github.com/o/r.git")
-        with mock.patch.object(subprocess, "run", running), mock.patch.dict(os.environ, GH_TOKEN="inert"), \
+        with mock.patch.object(cleaner, "run_detector", running), mock.patch.dict(os.environ, GH_TOKEN="inert"), \
                 mock.patch.object(fix, "_start", None), contextlib.redirect_stdout(io.StringIO()):
             entry, _ = cleaner.run_one("look", self.repo, lambda path: False, {"level": level, "outputs": {"issue": 1}}, "rules",
                                        transport=github)

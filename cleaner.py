@@ -132,7 +132,9 @@ def surely(process):
         if process.returncode is None and hasattr(os, "pidfd_open"):
             if timeout is not None:
                 with open(os.pidfd_open(process.pid), "rb", 0) as end:
-                    if not select.select([end], [], [], max(0, timeout))[0]:
+                    ended = select.poll()  # select.select takes no file above number 1023
+                    ended.register(end, select.POLLIN)
+                    if not ended.poll(max(0, timeout) * 1000):
                         raise subprocess.TimeoutExpired(process.args, timeout)
             process.returncode = os.waitstatus_to_exitcode(os.waitpid(process.pid, 0)[1])
         return wait(timeout)
@@ -140,21 +142,28 @@ def surely(process):
     return process
 
 
+def run_detector(command, *, input, timeout, **options):
+    """What subprocess.run gives for this command and both its streams, but with the wait of surely."""
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          **options) as process:
+        try:
+            printed, said = surely(process).communicate(input, timeout=timeout)
+        except BaseException:
+            process.kill()
+            raise
+    return subprocess.CompletedProcess(command, process.returncode, printed, said)
+
+
 def detect(cleaner, folder, paths):
     """The lines cleaner's detector prints for the files in folder. Raises Refused when it could not check."""
     # Only PATH goes in, so no token of the person's environment reaches a detector.
     env = {"PATH": os.environ.get("PATH", ""), "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     command = [str(ROOT / "cleaner.py"), "caged", cleaner] if CAGED else [str(CLEANERS / cleaner / "detect.py")]
-    popen = subprocess.Popen
-    subprocess.Popen = lambda *args, **more: surely(popen(*args, **more))  # run takes no Popen of its caller's
     try:
-        done = subprocess.run([sys.executable, *command], cwd=folder, env=env,
-                              input="\n".join(paths), capture_output=True, text=True, encoding="utf-8",
-                              errors="surrogateescape", timeout=TIMEOUT)
+        done = run_detector([sys.executable, *command], cwd=folder, env=env, input="\n".join(paths), text=True,
+                            encoding="utf-8", errors="surrogateescape", timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
         raise Refused(f"the detector took more than {TIMEOUT} seconds") from None
-    finally:
-        subprocess.Popen = popen
     if done.returncode:
         reason = done.stderr.strip()
         refused = Refused(f"the detector could not check: {reason}")

@@ -2091,6 +2091,8 @@ def _day(text):
 
 def main(argv):
     try:
+        if argv[1:2] == ["clock"]:  # a parent that ignores it hands that on, and then no failed git, detector or cage is seen
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         match argv[1:]:
             case ["enroll", state, repo, name, schedule]:
                 print(enroll(state, repo, name, schedule, _utc))
