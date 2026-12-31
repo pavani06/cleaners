@@ -17,6 +17,12 @@ Keep the maintainer's repositories healthy with little work from them.
 - Next step: the open [GitHub milestone](https://github.com/pavani06/cleaners/milestones) with the nearest due date; when none has one, the first whose `Starts after:` fact has happened. On a tie, the one with the lowest number. Engine and catalog work proceed in parallel. A milestone's title is an outcome; it has a due date the owner gave, or a `Starts after:` line that names the fact it waits for, and its description has a `Done when:` line and a `Decider:` line, plus an `Evidence:` line with links when it closes.
 - An issue has a `Done when:` line and sits in the milestone it serves; one that serves only the initiative says how in a `Serves:` line.
 
+## T3 conversations
+Keep the next action visible on a phone. In the Cleaners project, use `ACTION · Cleaners · short topic` in pt-BR for owner-facing threads. Lead with `DECIDIR` for an owner choice, `AGIR` for an owner task, `AGUARDAR` for a dependency, `ACOMPANHAR` for progress or a result to read, and `ROTINA` for a scheduled report. Keep the topic recognizable across handovers and leave private details and succession numbers out.
+
+- Check the title at the first reply and when the next action changes. If needed and permitted, rename only this thread with `t3_thread_update`. Respect explicit owner titles and read-only runs. When already authorized to open a successor, pass its title at launch with automatic generation off and keep the required first message intact.
+- Open each work update with the goal, latest verified change, who acts next and when, and what the owner needs to do, if anything. Keep it to a few lines in the existing reply format, with evidence below. Fixed reports, handover lines and scheduled task contracts take precedence.
+
 ## Build and test
 - Setup: nothing to install.
 - Test: `python3 scripts/run_tests.py` (exit 0 before any PR leaves draft). It runs what `python3 -m unittest discover -s tests` finds, side by side, within the limits that [docs/lab.md](docs/lab.md) names; where a contract names that serial command, run that one.
