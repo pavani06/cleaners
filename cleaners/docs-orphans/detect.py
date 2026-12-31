@@ -6,6 +6,7 @@ no such file to start from, or this copy lacks a page, which may link the others
 """
 import re
 import sys
+from html.entities import html5
 from pathlib import Path
 from posixpath import basename, dirname, join, normpath
 from urllib.parse import unquote
@@ -15,18 +16,23 @@ from urllib.parse import unquote
 # shortcut: one level of parentheses in a path; count deeper ones if a repo has them.
 LINK = re.compile(r"\]\((?=[ \t\n]*(?:<([^<>\n]*)>|((?:[^ \t\n()]|\([^ \t\n()]*\))*)))")
 SCHEME = re.compile(r"[a-z][a-z0-9+.-]*:", re.I)
-# A web address without its scheme: two slashes, any user parts ending in "@", then a host, which does not start with
-# ":", up to the path. Looked for before decoding, as "%2F%2F" starts a path, and not with a backslash or "&" before
-# the path, which can stand for another character. shortcut: any other target that starts with two slashes still
-# means the root, as with a third slash or no host, where GitHub marks no other site; read those once that is shown.
-HOST = re.compile(r"//(?:[^/?#@\\&]*@)*[^/?#@:\\&][^/?#@\\&]*(?:[/?#]|$)")
+# A web address without its scheme is what GitHub marks as another site: two slashes and, before the path, any user
+# parts ending in "@" and a host that does not start with ":" and is not github.com or under it. Looked for before
+# decoding, as "%2F%2F" starts a path, and not past a backslash escape or a character reference, which GitHub reads as
+# another character. shortcut: any other target with two slashes still means the root; read it once that is shown.
+PART = r"(?:\\(?![!-/:-@\[-`{-~]|$)|&(?!#[0-9]{1,8};|#[xX][0-9a-fA-F]{1,8};)|[^/?#@\\&])"  # one character, as written
+HOST = re.compile(rf"(?ia)//(?:{PART}*@)*(?!(?:[^/?#]*\.)?github\.com(?::[0-9]*)?(?:[/?#]|$))(?!:){PART}+(?=[/?#]|$)")
+# An image is no link, and GitHub returns one with such an address empty. So what may be an image's target keeps one
+# slash and its old reading: right after "![" and plain text, or anywhere later in the paragraph when the text after
+# a "![" holds a bracket, a backtick, a backslash or "<", which can hide where it ends.
+IMAGE = re.compile(r"!\[(?:[^\]\[`\\<]*\]\([ \t\n]*<?//+|(?![^\]\[`\\<]*\])(?:.|\n(?!\n))*)")
 QUOTE = re.compile(r"^(?:[ \t]*>)+", re.M)  # the marks of a quote, which can split a target or a name
 
 
 def linked(doc, target):
     """The repo path a link target in doc names, or None for a web address or an anchor of the same page."""
-    path = unquote(target.split("#")[0].split("?")[0])
-    if SCHEME.match(target) or HOST.match(target) or not path:
+    path, host = unquote(target.split("#")[0].split("?")[0]), HOST.match(target)
+    if SCHEME.match(target) or not path or host and not any(n + ";" in html5 for n in re.findall(r"&(\w+);", host[0])):
         return None
     return normpath(path.lstrip("/") or "." if path.startswith("/") else join(dirname(doc), path))
 
@@ -39,6 +45,7 @@ if docs and not reached:
     sys.exit("the repo has no AGENTS.md, CLAUDE.md or SKILL.md to start from, so every page would be printed")
 for page in reached:  # the list grows as the walk goes
     text = QUOTE.sub("", Path(page).read_text(encoding="utf-8", errors="replace"))
+    text = IMAGE.sub(lambda found: re.sub(r"(\]\([ \t\n]*<?/)/+", r"\1", found[0]), text)
     links = {linked(page, angled or plain) for angled, plain in LINK.findall(text)}
     names = set()
     for between in re.split("`+", text)[1:-1]:  # what stands between two runs of backticks, in a code span or not
