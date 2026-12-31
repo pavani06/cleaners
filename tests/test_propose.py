@@ -397,6 +397,65 @@ class Slot(Base):
             self.ends(home, "failed", SAID["failed"], words="it fails its own cases (fixes.left)", tokens=False)
             self.assertEqual(OPENED, [])
 
+    def starting(self, number, act):
+        """The detector's start with this number is act(real, command, options)."""
+        real, count = subprocess.run, []
+
+        def run(command, **options):
+            if "cwd" in options:
+                count.append(command)
+                if len(count) == number:
+                    return act(real, command, options)
+            return real(command, **options)
+        return mock.patch.object(subprocess, "run", run)
+
+    def test_r_no_error_passes_for_what_a_planted_case_expects(self):
+        """The detector never runs for that case, whose name the second note has. Near miss: it runs, and refuses."""
+        refuses = CARD + '[cases.c]\nrefuses = true\nfiles = { "src/a.py" = "refuse\\n" }\n'
+
+        def planted(card, *stand, caged=False, fails=None):
+            home = self.home(planted=True)
+            real = home.run
+            home.run = lambda day: real(day, caged=caged)
+            (home.tool / "cleaners/look/cleaner.toml").write_text(card)
+            with mock.patch.object(cleaner, "version", lambda: home.revision), \
+                    self.starting(*stand) if stand else contextlib.nullcontext():
+                if fails:
+                    self.ends(home, "failed", SAID["failed"], words=f"it fails its own cases ({fails})", tokens=False)
+                else:
+                    self.ends(home, "created", CREATED, note=NOTE, writes=WRITES)
+
+        def raising(how, words):
+            def act(*_):
+                raise how(words)
+            return act
+
+        def no_cage(name):
+            """The cage itself cannot be made, because this call of it raises."""
+            code = (f"import os, sys\nsys.path.insert(0, sys.argv.pop(1))\nimport cleaner\ndef fails(*_): raise OSError('no {name}')"
+                    f"\nos.{name} = fails\nsys.exit(cleaner.main(sys.argv))")
+            return lambda real, command, options: real(
+                [sys.executable, "-c", code, str(cleaner.ROOT), "caged", NAME], **options)
+        for how in (cleaner.Refused, cleaner.Occupied):
+            with self.subTest("an abstention", how=how):  # the fifth start is the first look of fixes.left
+                planted(CARD, 5, raising(how, "an abstention"), fails="fixes.left")
+        with tempfile.TemporaryDirectory() as folder:
+            self.home(planted=True)
+            pathlib.Path(folder, "src").mkdir()
+            pathlib.Path(folder, "src/a.py").write_text("refuse\n")
+            with self.assertRaises(cleaner.Refused) as real:
+                cleaner.detect(NAME, folder, ["src/a.py"])
+        for name, how, words in (("the class of a real one alone", type(real.exception), "injected"),
+                                 ("the text alone", cleaner.Refused, "a refusal")):
+            with self.subTest("a refusal", by=name):
+                planted(refuses, 3, raising(how, words), fails="c")
+        for name in ("fork", "execv"):
+            with self.subTest("a refusal", by="a cage that failed", call=name):
+                planted(refuses, 3, no_cage(name), caged=True, fails="c")
+        for caged in (False, True):
+            with self.subTest("a real refusal", caged=caged):
+                planted(refuses, caged=caged)
+
     def test_d_what_the_detector_and_the_fixer_say(self):
         for text, state, reason, words in (
                 ("numbered", "failed", SAID["failed"], "line number"), ("refuse", "failed", SAID["failed"], "private words"),
@@ -616,6 +675,17 @@ class Slot(Base):
                     else:
                         self.resolves(home)
 
+        with self.subTest("whole, and a report that is there and cannot be read"):
+            home = self.home()
+            home.level("report")
+            with mock.patch.object(cleaner, "open_issue", lambda *_: os.kill(os.getpid(), signal.SIGKILL)):
+                sweeping.apart(lambda: home.run(2), home.out)
+            self.assertEqual(home.look()["slot"]["level"], "report")
+            (home.state_folder / f"{home.id}.report").write_text("{")
+            with self.assertRaisesRegex(routine.Refused, "never settled as proposed"):
+                home.release(2, "created")
+            home.release(2)
+
     @unittest.skipUnless(sweeping, "needs Python 3.12")
     def test_l_what_is_on_the_disk_decides_what_a_cut_leaves(self):
         save = routine._save
@@ -778,6 +848,25 @@ class Slot(Base):
             return real(path, mode, *args, **more)
         with mock.patch.object(routine, "open", taken, create=True):
             self.ends(home, "blocked", routine.TAKEN, tokens=False)
+        # Before the exclusive open the same error says nothing about the name.
+        real = routine._propose
+
+        class Named(str):
+            count = 0
+
+            def replace(self, *args):  # called only for a note's name
+                Named.count += 1
+                if Named.count == number:
+                    raise FileExistsError("injected")
+                return str.replace(self, *args)
+
+        def named(folder, id, root, name, slot, rules, clocked, *more):
+            return real(folder, id, root, name, slot, rules, (*clocked[:2], Named(clocked[2])), *more)
+        for number, note, words, tokens in ((1, None, "injected\n", False), (2, BOTH, None, True)):
+            Named.count = 0
+            with self.subTest("an error in the making of the name", note=number), mock.patch.object(routine, "_propose", named):
+                home = self.home({"src/a.py": "bad abstain\n", "src/b.py": "bad\n"})
+                self.ends(home, "failed", SAID["failed"], note=note, words=words, tokens=tokens)
 
 
 class SlotSuspended(Base):
@@ -900,6 +989,26 @@ class SlotSuspended(Base):
                 self.assertIsNone(look["suspended"])
         with self.cut("unlink", "before", OSError):
             self.assertIsNone(self.ends(home, "created", CREATED, day=6, note=NOTE, writes=WRITES)["suspended"])
+
+    def test_a_pair_whose_record_would_have_too_long_a_name(self):
+        """255 bytes is the longest that a file's name may have. The record has another name from there on, in every reader."""
+        fits, long = "a" * 241, "a" * 242
+        self.assertEqual(suspension.place("", fits, SLUG).name, f"{fits},team,one.json")
+        home = self.home({"src/a.py": "fine\n"}, names=(long,))
+        home.push({}, home.rules("shadow", name=long))
+        home.install(name=long)
+        (home.home / "suspended").mkdir()
+        for day, level in enumerate(("shadow", "report"), 2):
+            with self.subTest(level):
+                home.push({}, home.rules(level, name=long))
+                home.pin()
+                self.ends(home, "noop", SAID["noop"], day=day, level=level)
+        with self.subTest("a record of it"):
+            file = suspension.place(home.home, long, SLUG)
+            self.assertNotIn(file, (suspension.place(home.home, long + "a", SLUG), suspension.place(home.home, long, SLUG + "a")))
+            suspension.mark(file, {"level": "report", "time": pilot.slot(3), "revision": home.revision, "rules": home.hash()})
+            self.assertEqual(home.look(3)["suspended"]["cause"], "undecided")
+            self.ends(home, "blocked", UNDECIDED, day=4, level="report")
 
     @unittest.skipUnless(sweeping, "needs Python 3.12")
     def test_s16_to_s19_s24_kills(self):

@@ -43,6 +43,7 @@ CLEANERS = ROOT / "cleaners"
 RUNS = ROOT / "runs"
 CAGED = False  # whether each detector starts in a cage; only `routine.py clock run` and `clock add` set it
 TIMEOUT = 300  # seconds one detector may take
+CAGE_FAILED = 125  # how `cleaner.py caged` ends when the cage itself failed, as fix.py's does; any other code is the detector's
 API_TIMEOUT = 30  # seconds GitHub may stay silent
 ISSUE_LIMIT = 65536  # local cap on characters in one report
 RULES = ".cleaners.toml"
@@ -93,10 +94,10 @@ sys.exit("write the detector")
 
 class Refused(Exception):
     """Something the person must fix before a cleaner can run."""
+    seen = False  # True only when detect saw a detector end with one line that says why it could not check, and print nothing
 
 
-class Declined(Refused):
-    """A detector said in one line why it could not check, and printed nothing."""
+REFUSAL = Refused("a refusal")  # what a case may expect. It prints as its words, and no text of an error equals it
 
 
 class Undelivered(Refused):
@@ -136,7 +137,9 @@ def detect(cleaner, folder, paths):
         raise Refused(f"the detector took more than {TIMEOUT} seconds") from None
     if done.returncode:
         reason = done.stderr.strip()
-        raise (Declined if one_line(reason) and not done.stdout else Refused)(f"the detector could not check: {reason}")
+        refused = Refused(f"the detector could not check: {reason}")
+        refused.seen = one_line(reason) and not done.stdout and not (CAGED and done.returncode == CAGE_FAILED)
+        raise refused
     return done.stdout.splitlines()
 
 
@@ -260,7 +263,7 @@ def load_cases(card):
 def run_cases(name):
     """(case, expected lines, lines found) for each planted case, the lines in one order.
 
-    A refusal is a text in place of the lines, expected or found, and so is what stopped a detector.
+    In place of the lines, a refusal is REFUSAL, expected or found, and what stopped a detector is a text.
     """
     for case, content in load_cases(load_card(name)).items():
         with tempfile.TemporaryDirectory() as folder:
@@ -272,8 +275,8 @@ def run_cases(name):
             try:
                 found = sorted(detect(name, folder, sorted(content["files"])))
             except Refused as error:
-                found = "a refusal" if refuses and isinstance(error, Declined) else str(error)
-        yield case, "a refusal" if refuses else sorted(content["expected"]), found
+                found = REFUSAL if refuses and error.seen else str(error)
+        yield case, REFUSAL if refuses else sorted(content["expected"]), found
 
 
 def every_case(name):
@@ -897,7 +900,7 @@ def main(argv):
         return 0
     except (Refused, OSError) as error:
         print(error, file=sys.stderr)
-        return 1
+        return CAGE_FAILED if argv[1:2] == ["caged"] else 1
     print(__doc__, file=sys.stderr)
     return 2
 

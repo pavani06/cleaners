@@ -688,8 +688,8 @@ def resolve(state, id, slot, disposition, evidence, known_by="person"):
     """Record what a held slot turned out to have done, which frees the id. The slot keeps its own state beside it.
 
     A slot that ended blocked or failed can only be acknowledged as that, and one that sent nothing created nothing. One of the
-    clock is released as failed or blocked alone when its attempt was at `propose`, or when nothing tells its level and it
-    left no report.
+    clock ends otherwise only with its own report of an issue saved, or when its attempt was at `shadow` or `report`, and never
+    while a report is there that cannot be read.
     evidence is a text that says how that is known, such as the address of the report found at the destination. It is
     kept as given: who calls this answers for having looked. known_by is how the report was recognized, when a read did it.
     """
@@ -710,9 +710,10 @@ def resolve(state, id, slot, disposition, evidence, known_by="person"):
             raise Refused(f"the attempt of {slot} sent nothing, so it created nothing")
         if disposition not in ("blocked", "failed") and db.execute(  # only a run of the clock has a revision there
                 "SELECT 1 FROM starts WHERE pair = ? AND slot = ? AND revision IS NOT NULL", (id, slot)).fetchone():
-            level, report = (_levels(folder, id) or {}).get(slot), _saved(folder, f"{id}.report")
-            if level == "propose" or not level and not (
-                    isinstance(report, dict) and report.get("slot") == slot and "expected" in report):
+            report = _saved(folder, f"{id}.report")
+            if report is None and not _absent(folder, f"{id}.report") or not (
+                    isinstance(report, dict) and report.get("slot") == slot and "expected" in report) and (
+                    _levels(folder, id) or {}).get(slot) not in ("shadow", "report"):
                 raise Refused(BY_PERSON)  # whoever calls, and whatever known_by claims
         db.execute("UPDATE starts SET writes = ?, known_by = ? WHERE pair = ? AND slot = ?",
                    (_writes(folder, db, id, slot), known_by, id, slot))
@@ -1170,9 +1171,10 @@ def _propose(folder, id, root, name, slot, rules, clocked, where, github, begun,
 
     def note(ending, lines, mode="x"):
         """Whether the name was free, and these lines are there."""
-        try:  # named as run_one names one, because `judge` finds the first by its ending
-            file = open(runs / f"{now:%Y%m%dT%H%M%S%f}-{clocked[2].replace('/', '-')}-{name}{ending}", mode, encoding="utf-8",
-                        errors="surrogateescape")
+        # Named as run_one names one, because `judge` finds the first by its ending.
+        path = runs / f"{now:%Y%m%dT%H%M%S%f}-{clocked[2].replace('/', '-')}-{name}{ending}"
+        try:
+            file = open(path, mode, encoding="utf-8", errors="surrogateescape")
         except FileExistsError:
             return False
         with file:

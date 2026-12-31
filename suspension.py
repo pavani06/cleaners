@@ -6,6 +6,7 @@ forbidden answer turns it into a record. Whichever a later run finds suspends th
 calls these holds the lock of its pair, which every revision and spelling of the repository shares, so none is taken here.
 """
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -24,8 +25,13 @@ CHECKS = {"cause": validate._one_of(("forbidden", "undecided")), "level": valida
 
 
 def place(home, cleaner, target):
-    """The file of this pair. target is an owner/repo in any letter case. No name in either has a comma."""
-    return Path(home, "suspended", f"{cleaner},{target.lower().replace('/', ',')}.json")
+    """The file of this pair. target is an owner/repo in any letter case. No name in either has a comma.
+
+    A name of more than 255 bytes, which no file may have, gives way to its hash. The notes of such a pair would have too long a
+    name as well, so it runs only while it finds nothing.
+    """
+    name = f"{cleaner},{target.lower().replace('/', ',')}.json"
+    return Path(home, "suspended", name if len(name) <= 255 else f"{hashlib.sha256(name.encode()).hexdigest()}.json")
 
 
 def found(file):
