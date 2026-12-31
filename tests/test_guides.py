@@ -208,6 +208,33 @@ class Guides(unittest.TestCase):
                 for phrase in says:  # a guide that leaves one out is caught, by that phrase
                     self.assertEqual(lacks(section.replace(phrase, "")), [phrase])
 
+    def test_both_guides_give_the_reasons_of_a_judgment_and_the_minutes_of_a_proposal(self):
+        guides = {
+            "README.md": ("Judge and measure", "only with", (
+                "a version from before the reasons refuses all that you recorded for that pair, and changes none of it",
+                "with its reason in parentheses", '`true <code> "right, good fix"`', "Any other text is refused, and nothing is saved",
+                "without a reason, it leaves none", "changes no count in the summary and nothing that a run does",
+                "Merging or closing a pull request records no judgment",
+                "- `triage`: reading and judging its findings, and reading or investigating a fix that it proposed.",
+                "- `recovery`: settling a slot and putting right what went wrong, such as undoing a fix that it proposed.")),
+            "README.pt-BR.md": ("Julgar e medir", "só com", (
+                "uma versão anterior aos motivos recusa tudo o que você anotou daquela dupla, e não muda nada ali",
+                "com o motivo entre parênteses", '`true <code> "right, good fix"`', "Qualquer outro texto é recusado, e nada é salvo",
+                "sem motivo, não sobra nenhum", "não muda nenhuma conta do resumo nem nada do que uma rodada faz",
+                "Fazer o merge de um pull request ou fechá-lo não registra nenhum julgamento",
+                "- `triage`: ler e julgar os achados dela, e ler ou investigar uma correção que ela propôs.",
+                "- `recovery`: resolver um horário preso e consertar o que deu errado, como desfazer uma correção que ela propôs."))}
+        for name, (title, only, says) in guides.items():
+            section = (ROOT / name).read_text(encoding="utf-8").split(f"\n## {title}\n")[1].split("\n## ")[0]
+            lacks = lambda text: [phrase for phrase in says if phrase not in text]
+            with self.subTest(name):
+                self.assertEqual(re.findall(rf"^- `([^`]+)`[^:`]*{only} `(true|false)`: ", section, re.M), [
+                    ("wrong detection", "false"), ("right, nothing to do", "true"), ("right, wrong fix", "true"),
+                    ("right, good fix", "true")])
+                self.assertEqual(lacks(section), [])
+                for phrase in says:  # a guide that leaves one out is caught, by that phrase
+                    self.assertEqual(lacks(section.replace(phrase, "")), [phrase])
+
 
 if __name__ == "__main__":
     unittest.main()

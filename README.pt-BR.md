@@ -346,9 +346,9 @@ O `proof` só conta dias em `report`, então um dia em `propose` nunca completa 
 
 ## Julgar e medir
 
-Você diz quais achados estavam certos e quantos minutos uma dupla do relógio custou e poupou. Dê estes comandos no computador do relógio, a qualquer hora, também durante uma rodada. Eles só escrevem em `<home>/value/`, e nada sai do computador. Uma dupla que você desfaz e instala de novo mantém o que você anotou. Em `<revision>`, informe uma versão instalada que tenha estes comandos: ela lê também as instalações mais antigas.
+Você diz quais achados estavam certos e quantos minutos uma dupla do relógio custou e poupou. Dê estes comandos no computador do relógio, a qualquer hora, também durante uma rodada. Eles só escrevem em `<home>/value/`, e nada sai do computador. Uma dupla que você desfaz e instala de novo mantém o que você anotou. Em `<revision>`, informe uma versão instalada que tenha estes comandos: ela lê também as instalações mais antigas. Depois que você der um motivo a um julgamento, como explicado abaixo, uma versão anterior aos motivos recusa tudo o que você anotou daquela dupla, e não muda nada ali.
 
-Para listar os achados de uma dupla, use `judge`. Cada linha tem um código, o seu veredito, ou `-` quando você não deu nenhum, e o achado. Os que faltam julgar vêm por último:
+Para listar os achados de uma dupla, use `judge`. Cada linha tem um código, o seu veredito, com o motivo entre parênteses quando você deu um, ou `-` quando você não deu veredito, e o achado. Os que faltam julgar vêm por último:
 
 ```sh
 python3 <home>/engine/<revision>/routine.py judge <home> <owner/repo> docs-refs
@@ -362,6 +362,15 @@ Para julgar um achado, dê o mesmo comando com `true` quando o achado está cert
 python3 <home>/engine/<revision>/routine.py judge <home> <owner/repo> docs-refs false <code>
 ```
 
+Você pode acrescentar um motivo no fim desse comando, entre aspas e exatamente como está escrito aqui, como em `true <code> "right, good fix"`. Qualquer outro texto é recusado, e nada é salvo:
+
+- `wrong detection` (detecção errada), só com `false`: não havia problema.
+- `right, nothing to do` (certo, nada a fazer), só com `true`: o problema existe, e você prefere deixar como está.
+- `right, wrong fix` (certo, correção errada), só com `true`: o problema existe, e a correção proposta não é a certa.
+- `right, good fix` (certo, correção boa), só com `true`: o problema existe, e a correção proposta resolve.
+
+Um julgamento novo toma o lugar do anterior inteiro: sem motivo, não sobra nenhum. O motivo é uma anotação para você: não muda nenhuma conta do resumo nem nada do que uma rodada faz. Fazer o merge de um pull request ou fechá-lo não registra nenhum julgamento, então dê o seu aqui.
+
 Linhas idênticas nas notas contam como um achado só, mesmo quando vêm de arquivos diferentes. Quando o texto muda, é um achado novo. Mudar só o número da linha mantém o código, salvo quando o nome do arquivo ou o link impresso contém dois-pontos seguidos de espaço, como em `a: b.md`. Nesse caso o número da linha também conta, e o mesmo link em duas linhas dá dois achados. Julgue antes de apagar uma nota em `runs/`: um achado cujas notas sumiram todas sai da lista.
 
 Para anotar minutos, use `minutes`, com ou sem achado. Cada número é o total da dupla até agora, não o que você gastou hoje, e toma o lugar do anterior, que o comando mostra. Informe todos os tipos ou só alguns:
@@ -371,8 +380,8 @@ python3 <home>/engine/<revision>/routine.py minutes <home> <owner/repo> docs-ref
 ```
 
 - `setup`: instalar a dupla.
-- `triage`: ler e julgar os achados dela.
-- `recovery`: resolver um horário preso e consertar o que deu errado.
+- `triage`: ler e julgar os achados dela, e ler ou investigar uma correção que ela propôs.
+- `recovery`: resolver um horário preso e consertar o que deu errado, como desfazer uma correção que ela propôs.
 - `upkeep`: todo o resto, como aprovar regras novas.
 - `saved`: o que o cleaner poupou, pela sua própria estimativa.
 

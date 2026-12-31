@@ -346,9 +346,9 @@ The next run with a finding reads every pull request before it proposes again.
 
 ## Judge and measure
 
-You say which findings were right and how many minutes a pair of the clock cost and saved you. Give these commands on the computer of the clock, at any time, also while a run goes on. They write in `<home>/value/` alone, and nothing leaves the computer. A pair that you undo and install again keeps what you recorded. For `<revision>`, give an installed version that has these commands: it reads the older installs too.
+You say which findings were right and how many minutes a pair of the clock cost and saved you. Give these commands on the computer of the clock, at any time, also while a run goes on. They write in `<home>/value/` alone, and nothing leaves the computer. A pair that you undo and install again keeps what you recorded. For `<revision>`, give an installed version that has these commands: it reads the older installs too. Once you give a judgment a reason, as below, a version from before the reasons refuses all that you recorded for that pair, and changes none of it.
 
-To list the findings of a pair, use `judge`. Each line has a code, your verdict, or `-` when you gave none, and the finding. The ones still to judge come last:
+To list the findings of a pair, use `judge`. Each line has a code, your verdict, with its reason in parentheses when you gave one, or `-` when you gave no verdict, and the finding. The ones still to judge come last:
 
 ```sh
 python3 <home>/engine/<revision>/routine.py judge <home> <owner/repo> docs-refs
@@ -362,6 +362,15 @@ To judge one finding, give the same command with `true` when the finding is righ
 python3 <home>/engine/<revision>/routine.py judge <home> <owner/repo> docs-refs false <code>
 ```
 
+You may add one reason at the end of that command, in quotes and exactly as written here, such as `true <code> "right, good fix"`. Any other text is refused, and nothing is saved:
+
+- `wrong detection`, only with `false`: there was no problem.
+- `right, nothing to do`, only with `true`: the problem is real, and you choose to leave it.
+- `right, wrong fix`, only with `true`: the problem is real, and the proposed fix is not the right one.
+- `right, good fix`, only with `true`: the problem is real, and the proposed fix solves it.
+
+A new judgment takes the place of the whole earlier one: without a reason, it leaves none. A reason is a note for you: it changes no count in the summary and nothing that a run does. Merging or closing a pull request records no judgment, so give yours here.
+
 Identical lines in the notes count as one finding, even if they came from different files. When the text changes, it is a new finding. A change of line number alone keeps the code unless the file name or the printed link contains a colon followed by a space, as in `a: b.md`. In that case the line number counts too, so the same link on two lines gives two findings. Judge before you delete a note in `runs/`: a finding whose notes are all gone leaves the list.
 
 To record minutes, use `minutes`, with or without a finding. Each number is the total of the pair so far, not what you spent today, and it takes the place of the earlier one, which the command shows. Give all the kinds or only some:
@@ -371,8 +380,8 @@ python3 <home>/engine/<revision>/routine.py minutes <home> <owner/repo> docs-ref
 ```
 
 - `setup`: installing the pair.
-- `triage`: reading and judging its findings.
-- `recovery`: settling a slot and putting right what went wrong.
+- `triage`: reading and judging its findings, and reading or investigating a fix that it proposed.
+- `recovery`: settling a slot and putting right what went wrong, such as undoing a fix that it proposed.
 - `upkeep`: everything else, such as approving new rules.
 - `saved`: what the cleaner spared you, by your own estimate.
 
