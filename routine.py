@@ -1862,14 +1862,14 @@ def _reasons(words):
     return all(word in outcomes.REASONS for word in words)
 
 
-def judge(home, target, name, clock, verdict=None, code=None, *reason):
+def judge(home, target, name, clock, verdict=None, code=None, reason=None):
     """List the pair's findings or, with a verdict, true or false, record it for the one with this code, with the reason when
     there is one. Returns the lines to print. The list has text of the target, so it is for the owner's screen alone."""
     import outcomes
 
     def said(judgment):
         return " ".join(["false" if judgment[1] else "true", *(f"({reason})" for reason in judgment[2:])])
-    if not all(outcomes.fits(one, verdict == "false") for one in reason):
+    if reason is not None and not outcomes.fits(reason, verdict == "false"):
         raise Refused(OTHER_VERDICT)
     installs, end, file = _pair(home, target, name)
     found = _found(home, installs, end)
@@ -1878,7 +1878,7 @@ def judge(home, target, name, clock, verdict=None, code=None, *reason):
             raise Refused(NO_FINDING)
         with _recording(home, file) as entries:
             before = entries["judgments"].pop(code, None)  # one that is given again goes to the end
-            entries["judgments"][code] = [_now(clock).isoformat(), verdict == "false", *reason]
+            entries["judgments"][code] = [_now(clock).isoformat(), verdict == "false", *([] if reason is None else [reason])]
         return [f"{code} {said(entries['judgments'][code])}" + (f", was {said(before)}" if before else "")]
     judged = _recorded(home, file)["judgments"]
     left = [code for code in found if code not in judged]

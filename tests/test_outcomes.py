@@ -590,6 +590,17 @@ class ReasonCommands(values.Case if values else unittest.TestCase):
                 with self.subTest(more, command=number):
                     self.refuses(host, act, routine.NO_ENTRIES)
 
+    def test_j3_a_call_in_python_takes_one_reason_and_no_empty_one(self):
+        host = self.seen()
+        host.good(host.owner("judge", "false", values.GONE, WRONG))
+        kept = (host.home / values.FILE).read_bytes()
+        for more, error in (((OTHER_FIX, GOOD), TypeError), ((GOOD, GOOD), TypeError), (("",), routine.Refused)):
+            with self.subTest(more), values.mock.patch.object(routine, "_pair", wraps=routine._pair) as reads:
+                with self.assertRaises(error):
+                    routine.judge(host.home, *values.PAIR, values.pilot.at(2, "21:05"), "true", values.GONE, *more)
+                reads.assert_not_called()  # it is the first to read
+            self.assertEqual((host.home / values.FILE).read_bytes(), kept)
+
     def test_j5_a_finding_judged_under_two_revisions_has_the_later_judgment(self):
         home = values.propose.Home({"src/a.py": "bad\n"})
         self.addCleanup(home.close)
