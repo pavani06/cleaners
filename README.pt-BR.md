@@ -296,7 +296,7 @@ Em `propose`, uma dupla do [relógio](#rodar-por-agendamento) transforma um acha
 
 Para ligar, com o relógio já instalado como acima:
 
-1. Proteja a branch padrão no GitHub. O token do passo 3 consegue escrever em qualquer branch sem proteção. O relógio nunca faz isso, mas outra pessoa que pegasse o token poderia.
+1. Proteja a branch padrão no GitHub. O token do passo 3 consegue escrever em qualquer branch sem proteção. O relógio nunca escreve na branch padrão, mas outra pessoa que pegasse o token poderia.
 
 2. No `.cleaners.toml`, por um PR em que você faz o merge, diga quais arquivos o cleaner pode escrever e dê a ele o nível e um pull request por rodada. Um caminho começa na raiz do repositório. `*` e `?` ficam dentro de um nome, e um `**` inteiro vale por quaisquer pastas. O pull request diz quais dos arquivos dele estão em `protected`.
 

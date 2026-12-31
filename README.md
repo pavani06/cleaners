@@ -296,7 +296,7 @@ At `propose`, a pair of the [clock](#run-on-a-schedule) turns one finding into o
 
 To turn it on, with the clock installed as above:
 
-1. Protect the default branch on GitHub. The token of step 3 can write to any branch without protection. The clock never does, but somebody else who got the token could.
+1. Protect the default branch on GitHub. The token of step 3 can write to any branch without protection. The clock never writes to the default branch, but somebody else who got the token could.
 
 2. In `.cleaners.toml`, by a PR that you merge, say which files the cleaner may write and give it the level and one pull request for each run. A path starts at the root of the repository. `*` and `?` stay inside one name, and a whole `**` stands for any folders. The pull request says which of its files are in `protected`.
 
