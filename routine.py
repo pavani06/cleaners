@@ -687,7 +687,9 @@ def _writes(folder, db, id, slot):
 def resolve(state, id, slot, disposition, evidence, known_by="person"):
     """Record what a held slot turned out to have done, which frees the id. The slot keeps its own state beside it.
 
-    A slot that ended blocked or failed can only be acknowledged as that, and one that sent nothing created nothing.
+    A slot that ended blocked or failed can only be acknowledged as that, and one that sent nothing created nothing. One of the
+    clock is released as failed or blocked alone when its attempt was at `propose`, or when nothing tells its level and it
+    left no report.
     evidence is a text that says how that is known, such as the address of the report found at the destination. It is
     kept as given: who calls this answers for having looked. known_by is how the report was recognized, when a read did it.
     """
@@ -706,6 +708,12 @@ def resolve(state, id, slot, disposition, evidence, known_by="person"):
             raise Refused(f"a refused or failed check can only be acknowledged as {row['state']}")
         if row["transmission"] == "not_sent" and disposition == "created":
             raise Refused(f"the attempt of {slot} sent nothing, so it created nothing")
+        if disposition not in ("blocked", "failed") and db.execute(  # only a run of the clock has a revision there
+                "SELECT 1 FROM starts WHERE pair = ? AND slot = ? AND revision IS NOT NULL", (id, slot)).fetchone():
+            level, report = (_levels(folder, id) or {}).get(slot), _saved(folder, f"{id}.report")
+            if level == "propose" or not level and not (
+                    isinstance(report, dict) and report.get("slot") == slot and "expected" in report):
+                raise Refused(BY_PERSON)  # whoever calls, and whatever known_by claims
         db.execute("UPDATE starts SET writes = ?, known_by = ? WHERE pair = ? AND slot = ?",
                    (_writes(folder, db, id, slot), known_by, id, slot))
         db.execute("UPDATE slots SET state = replace(state, 'started', 'interrupted'), hold = 0, resolution = ?,"
@@ -803,6 +811,8 @@ GATED = "the card, its inputs or the globs of paths do not let this cleaner prop
 NO_CREDENTIAL = "this pair has no credential to propose, or a malformed one; store it with clock token"
 TAKEN = "the name of the next note is taken"
 QUOTE = " ("  # where a reason of proposal stops being fixed text
+BY_PERSON = ("this slot left no report to confirm, and a proposal is never settled as proposed; look at the repository and"
+             " acknowledge the slot as failed or blocked")
 LINES = {"noop": "noop", "local_only": "reported", "reused": "reported", "created": "proposed", "blocked": "blocked",
          "failed": "failed", "uncertain": "failed"}  # what the ledger's line says of each end at `propose`
 USAGE = """usage, with the time of this machine in UTC:
@@ -1172,8 +1182,18 @@ def _propose(folder, id, root, name, slot, rules, clocked, where, github, begun,
     def request(method, path, payload=None):
         return github(method, path, token, payload)
 
+    def record(data):
+        try:
+            _save(folder, f"{id}.report", {"slot": slot, "destination": where, "proposal": data})
+        except BaseException as error:  # as _attempt's record: the save may have got as far as the rename
+            if data["step"] == "intent":
+                with contextlib.suppress(OSError):
+                    os.unlink(f"{id}.report", dir_fd=folder)
+            late.append(f"{error}" or error.__class__.__name__)
+            raise
+
     receipt = failed = {"disposition": "failed", "transmission": "not_sent", "reason": REASONS["failed"], "number": None}
-    end, entry, words = None, None, []
+    end, entry, words, late = None, None, [], []  # the second note gets words before a send, and late after it
     try:
         now, target = datetime.now().astimezone(), f"github.com/{clocked[2]}"
         line = {"cleaner": name, "repo": target, "version": clocked[0], "level": "propose", "cost_usd": 0,
@@ -1219,12 +1239,16 @@ def _propose(folder, id, root, name, slot, rules, clocked, where, github, begun,
                 words.append(end.reason)
         if words and not note(".abstained.txt", words):
             receipt = receipt if forbidden else failed | {"disposition": "blocked", "reason": TAKEN}
+        elif end and end.change:
+            receipt = proposal.send(root, name, target, branches[end.change.finding], end.change, clocked[0], request, record)
     except Exception:
         if end and not forbidden:
             receipt = failed
     said, receipt = receipt["reason"], receipt | {"reason": REASONS[receipt["disposition"]]}
     try:
         receipt = receipt | {"reason": said.partition(QUOTE)[0]}
+        if end and end.change and (late := late + _quoted(said)):
+            note(".abstained.txt", late, "a" if words else "x")
     except Exception:  # the end is known, and matters more than its words
         pass
     if entry:
@@ -1242,6 +1266,8 @@ def _propose(folder, id, root, name, slot, rules, clocked, where, github, begun,
     facts["writes"] = github.writes
     if receipt["disposition"] == "noop":
         facts["at_tip"] = 1
+    if receipt["disposition"] == "created":  # only when the reply and the later read agree
+        facts["known_by"] = "reply"
     number = receipt["number"]
     return receipt | {"reason": receipt["reason"] + (f": pull request {number}" if number else "")}
 
@@ -1683,6 +1709,8 @@ def reconcile(state, id, clock, destination=None):
         report = _saved(folder, f"{id}.report")
         if not isinstance(report, dict) or report.get("slot") != slot:
             raise Refused(NO_REPORT)
+        if "proposal" in report:
+            raise Refused(BY_PERSON)
         if report.get("destination") != where:
             raise Refused("the report of this slot was for another destination")
         if "transmission" not in report:
@@ -1714,12 +1742,12 @@ def value(state, id, clock, repo, records):
             "without_attempt": dict(without)}
 
 
-def _tried(folder, id, clock):
+def _tried(folder, id, clock, pairs=None):
     """(the cleaner of this id, its attempts as outcomes takes them, the repositories of the simulated ones, its slots without
-    an attempt by state, how many of its slots a person settled)."""
+    an attempt by state, how many of its slots a person settled). pairs is as _attempts takes it."""
     import outcomes
     pair = _shown(folder, id, clock)  # before the attempts, so one that starts later is left out
-    rows = _attempts(folder, id)
+    rows = _attempts(folder, id, pairs)
     with contextlib.closing(_load(folder)) as db:
         starts = {row["slot"]: dict(row) for row in
                   db.execute("SELECT slot, at_tip, known_by FROM starts WHERE pair = ?", (id,))}
@@ -1865,7 +1893,8 @@ def worth(home, target, name, clock):
     pair, tried, without, settled = {"cleaner": name, "repo": f"github.com/{target.lower()}"}, [], Counter(), 0
     for revision, id in installs:
         with _state(Path(home, "state", revision)) as folder:
-            _, attempts, _, others, persons = _tried(folder, id, clock)
+            # Of a level that is there twice nobody knows which one the attempt had.
+            _, attempts, _, others, persons = _tried(folder, id, clock, _once_each)
         tried += [attempt | pair for attempt in attempts]
         without, settled = without + others, settled + persons
     entries = _recorded(home, file)

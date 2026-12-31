@@ -303,6 +303,24 @@ FORBIDDEN, UNDECIDED = suspension.REASONS["forbidden"], suspension.REASONS["unde
 
 
 class Slot(Base):
+    def test_a_the_ends_of_a_run(self):
+        home = self.home()
+        look = self.ends(home, "created", CREATED, note=NOTE, writes=WRITES)
+        self.assertEqual((look["ledger"][-1]["pr"], *(look["start"][key] for key in ("writes", "known_by", "allowed"))),
+                         (1, 5, "reply", None))
+        self.assertEqual(look["saved"]["step"], "pull")
+        self.ends(home, "reused", "a proposal of this cleaner is open: pull request 1", day=3, note=NOTE, tokens=True)
+        pulls = home.read()["pulls"]
+        home.change(pulls=[pulls[0] | {"state": "closed"}])
+        self.ends(home, "local_only", proposal.REFUSED, day=4, note=NOTE, tokens=True)
+        home.change(pulls=[pulls[0] | {"state": "closed", "merged_at": "2026-01-01T00:00:00Z"}])
+        self.ends(home, "created", "a later read shows the pull request: pull request 2", day=5, note=NOTE, writes=WRITES)
+        self.assertIn(branch(n=2), home.read()["refs"])
+        home.push({"src/a.py": "fine\n"})
+        OPENED.clear()
+        look = self.ends(home, "noop", SAID["noop"], day=6, tokens=False)
+        self.assertEqual((OPENED, look["start"]["at_tip"], look["start"]["writes"]), ([], 1, 0))
+
     def refused(self, home, reason, day=2, state="blocked", **more):
         """A gate refused: one fetch and nothing else, not even a look at the credential."""
         OPENED.clear()
@@ -319,6 +337,9 @@ class Slot(Base):
             with self.subTest(state):
                 home.level(outputs=outputs)
                 self.refused(home, routine.NO_ALLOWANCE, day)
+        home.level(outputs="{ pr = 3 }")
+        self.ends(home, "created", CREATED, day=6, note=NOTE, writes=WRITES)
+        home.change(pulls=[], refs={"main": home.base})
         for day, more in enumerate(({"allow": None}, {"allow": "[]"}, {"allow": '["src/[ab].py"]'},
                                      {"allow": '["src/**"]\nprotected = ["!x"]'}), 7):
             with self.subTest(more):
@@ -376,6 +397,91 @@ class Slot(Base):
                                  tokens=text.startswith("bad"))
                 self.assertEqual(look["suspended"] is not None, text == "bad forbidden")
                 self.assertEqual(look["saved"], None)
+        home = self.home({"src/a.py": "bad abstain\n", "src/b.py": "bad\n"})
+        self.ends(home, "created", CREATED, note=BOTH, words=ABSTAINED, writes=WRITES)
+
+    def test_e_the_history_and_the_send(self):
+        home = self.home()
+        two = [hub.remote_pull(n, branch(f"x{n}")) for n in (1, 2)]
+        home.start(*two)
+        self.ends(home, "failed", proposal.HISTORY, note=NOTE, words="two proposals of this cleaner are open", tokens=True)
+        home.start(refs={branch(): "9" * 40})
+        reason = f"the branch {branch()} holds another commit; delete it to go on"
+        self.ends(home, "blocked", reason, day=3, note=NOTE, tokens=True)
+        moved = {"object": {"type": "commit", "sha": "8" * 40}}
+        home.start(twist=hub.replying("/git/ref/heads/main", lambda data: data | moved))
+        self.ends(home, "blocked", proposal.MOVED, day=4, note=NOTE, tokens=True)
+        home.start(twist=hub.replying("/git/trees", (422, {})))
+        self.ends(home, "failed", proposal.CONTENT, day=5, note=NOTE, words="GitHub answered POST with status 422",
+                  writes=WRITES[:2])
+        home.start(twist=hub.replying("/pulls", (None, {})))
+        look = self.ends(home, "uncertain", proposal.PULL, day=6, note=NOTE,
+                         words="no usable answer from GitHub to POST (TimeoutError)", writes=WRITES, hold=True)
+        self.assertEqual((look["saved"]["step"], look["start"]["writes"]), ("branch", 5))
+        # Held: nothing settles it but a person, and never as proposed.
+        for call in (lambda: routine.clock_settle(home.home, home.id, pilot.at(6, "18:15")),
+                     *(lambda one=one: home.release(6, one) for one in ("created", "reused", "noop", "local_only"))):
+            with self.assertRaisesRegex(routine.Refused, "never settled as proposed"):
+                call()
+        with contextlib.redirect_stderr(io.StringIO()):
+            asked = ["routine.py", "resolve", str(home.state_folder), home.id, pilot.slot(6), "created", "x"]
+            self.assertEqual(routine.main(asked), 1)
+        self.ends(home, "blocked", "an earlier slot is unresolved", day=7, line=None, level="no attempt", tokens=False)
+        home.release(6)
+        self.ends(home, "reused", f"{proposal.OPEN}: pull request 1", day=8, note=NOTE, tokens=True)
+
+    def test_f_no_slot_of_a_proposal_is_a_good_day_of_the_proof(self):
+        home = self.home()
+        self.ends(home, "created", CREATED, note=NOTE, writes=WRITES)
+        home.push({"src/a.py": "fine\n"})
+        self.ends(home, "noop", SAID["noop"], day=3)
+        lines, whole = routine.proof(home.home, datetime.date(2026, 12, 2), home.revision, [home.id], pilot.at(3, "18:05"))
+        self.assertFalse(whole)
+        self.assertIn("0 of 7 complete", lines[-1])
+        self.assertIn("writes 5 of -: not complete, created", lines[0])
+        lines = routine.worth(home.home, SLUG, NAME, pilot.at(3, "18:05"))
+        self.assertIn(f"level propose, revision {home.revision}: 2 attempts", lines)
+        self.assertIn("  support: created 1, noop 1", lines)
+        listed = routine.judge(home.home, SLUG, NAME, pilot.at(3, "18:05"))
+        self.assertEqual(listed[-1], "0 still to judge")  # ends() took the note away
+        home.push({"src/a.py": "bad abstain\n"})
+        self.ends(home, "reused", f"{proposal.OPEN}: pull request 1", day=4, note=NOTE, tokens=True)
+        listed = routine.judge(home.home, SLUG, NAME, pilot.at(4, "18:05"))
+        self.assertEqual((len(listed), listed[0][12:]), (2, " - src/a.py: bad"))
+
+    def test_h_what_is_known_stays_when_the_copy_or_the_ledger_fails_after_it(self):
+        real, opens, how = fix.opened, open, OSError
+
+        @contextlib.contextmanager
+        def opened(*args):
+            with real(*args) as run:
+                yield run
+            raise how("the copy stays")
+
+        def broken(path, mode="r", *args, **more):
+            if mode == "a":
+                raise OSError("no ledger")
+            return opens(path, mode, *args, **more)
+        for text, state, reason, writes, without in (
+                ("bad", "created", CREATED, WRITES, "created"),
+                ("bad forbidden", "blocked", FORBIDDEN, (), "blocked"), ("fine", "noop", SAID["noop"], (), "failed"),
+                ("bad abstain", "local_only", SAID["local_only"], (), "failed")):
+            words = ABSTAINED if state == "local_only" else None
+            for how in HOWS:
+                with self.subTest(text, how=how), mock.patch.object(fix, "opened", opened):
+                    home = self.home({"src/a.py": text + "\n"})
+                    self.ends(home, state, reason, note=NOTE if "bad" in text else None, writes=writes, tokens="bad" in text,
+                              words=words)
+            with self.subTest(text, ledger="fails"), mock.patch.object(routine, "open", broken, create=True):
+                home = self.home({"src/a.py": text + "\n"})
+                self.ends(home, without, reason if without == state else SAID["failed"], line=None,
+                          note=NOTE if "bad" in text else None, writes=writes, tokens="bad" in text, words=words)
+
+        for how in HOWS:  # J4: what look said stays too
+            with self.subTest("reused", how=how), mock.patch.object(fix, "opened", opened):
+                home = self.home()
+                home.start(hub.remote_pull(7, branch("x")))
+                self.ends(home, "reused", f"{proposal.OPEN}: pull request 7", note=NOTE, tokens=True)
 
     def test_i_no_class_of_an_error_passes_for_a_gate(self):
         for how in HOWS:
@@ -388,6 +494,208 @@ class Slot(Base):
                         mock.patch.object(*where, side_effect=how("private words")):
                     self.ends(home, "failed", SAID["failed"], note=note, words="private words", tokens=tokens)
 
+    def test_j_the_second_notes_name_is_taken(self):
+        real = open
+
+        def taken(path, mode="r", *args, **more):
+            if mode == "x" and str(path).endswith(".abstained.txt"):
+                raise FileExistsError
+            return real(path, mode, *args, **more)
+        both = {"src/a.py": "bad abstain\n", "src/b.py": "bad\n"}
+        with mock.patch.object(routine, "open", taken, create=True):
+            for name, files, state, reason, tokens in (
+                    ("a change after an abstention", both, "blocked", routine.TAKEN, True),
+                    ("only abstentions", {"src/a.py": "bad abstain\n"}, "blocked", routine.TAKEN, True),
+                    ("the fixer failed", {"src/a.py": "bad exit\n"}, "blocked", routine.TAKEN, True),
+                    ("a forbidden answer after an abstention", both | {"src/b.py": "bad forbidden\n"}, "blocked", FORBIDDEN,
+                     True),
+                    ("the detector refused", {"src/a.py": "refuse\n"}, "blocked", routine.TAKEN, False)):
+                with self.subTest(name):
+                    home = self.home(files)
+                    note = "".join(f"{path}: bad\n" for path in files) if tokens else None
+                    look = self.ends(home, state, reason, note=note, tokens=tokens)
+                    self.assertEqual(look["suspended"] is not None, reason == FORBIDDEN)
+            with self.subTest("a gate"):
+                home = self.home()
+                home.level(allow=None)
+                self.ends(home, "blocked", routine.TAKEN, tokens=False)
+            with self.subTest("an unknown history"):
+                home = self.home()
+                home.start(*[hub.remote_pull(n, branch(f"x{n}")) for n in (1, 2)])
+                self.ends(home, "blocked", routine.TAKEN, note=NOTE, tokens=True)
+            with self.subTest("only after the send"):  # the end is known, and its words are lost
+                home = self.home()
+                home.start(twist=hub.replying("/pulls", (None, {})))
+                self.ends(home, "uncertain", proposal.PULL, note=NOTE, writes=WRITES, hold=True)
+
+        def broken(path, mode="r", *args, **more):
+            if mode == "x" and str(path).endswith(".abstained.txt"):
+                raise OSError
+            return real(path, mode, *args, **more)
+        with mock.patch.object(routine, "open", broken, create=True):
+            home = self.home(both | {"src/b.py": "bad forbidden\n"})
+            look = self.ends(home, "blocked", FORBIDDEN, note=BOTH, tokens=True)
+            self.assertEqual(look["suspended"]["cause"], "forbidden")
+            self.ends(self.home(both), "failed", SAID["failed"], note=BOTH, tokens=True)
+
+    def resolves(self, home, day=2):
+        """No caller settles this slot as sent, whatever it claims."""
+        for one in ("created", "reused", "noop", "local_only"):
+            for known_by in ("person", "reply", "text"):
+                with self.subTest(one, known_by=known_by), \
+                        self.assertRaisesRegex(routine.Refused, "never settled as proposed"):
+                    routine.resolve(home.state_folder, home.id, pilot.slot(day), one, "manual", known_by)
+        self.assertTrue(home.look(day)["slot"]["hold"])
+        home.release(day)
+        if home.look(day)["slot"]["level"] != routine.NO_RECORD:
+            lines = routine.worth(home.home, SLUG, NAME, pilot.at(day, "18:05"))
+            self.assertIn("settled by a person: 1", lines)
+            self.assertFalse([line for line in lines if line.startswith("  support: ") and line != "  support: none"])
+
+    @unittest.skipUnless(sweeping, "needs Python 3.12")
+    def test_k_a_held_slot_ends_as_created_by_nobody(self):
+        for where, reply in (("/pulls/1", lambda data: data | {"number": 2}), ("/pulls", (None, {}))):
+            with self.subTest(where):
+                home = self.home()
+                home.start(twist=hub.replying(where, reply))
+                self.ends(home, "uncertain", proposal.PULL, note=NOTE, words="GitHub", writes=WRITES, hold=True)
+                self.resolves(home)
+        save = routine._save
+
+        def dies(folder, name, *args):
+            if name.endswith(".attempts"):
+                os.kill(os.getpid(), signal.SIGKILL)
+            save(folder, name, *args)
+        with self.subTest("killed before the attempt's row"):
+            home = self.home()
+            with mock.patch.object(routine, "_save", dies):
+                self.assertEqual(sweeping.apart(lambda: home.run(2), home.out), ("killed",))
+            self.assertEqual((home.look()["slot"]["state"], home.look()["slot"]["level"]), ("interrupted", "no attempt"))
+            self.resolves(home)
+        # The near miss, a slot at report that a kill leaves: with its own saved report it is released as today, whatever the
+        # record of the attempt says.
+        for left, text in (("no attempt", None), ("unreadable", "{"), ("propose twice", '"propose", "level": "report"'),
+                           ("whole", "")):
+            for report in ({"slot": pilot.slot(2), "expected": {}}, {"slot": pilot.slot(1), "expected": {}},
+                           {"slot": pilot.slot(2), "proposal": {}}, None):
+                with self.subTest(left, report=report):
+                    home = self.home()
+                    home.level("report")
+                    with mock.patch.object(cleaner, "detect", lambda *_: os.kill(os.getpid(), signal.SIGKILL)):
+                        sweeping.apart(lambda: home.run(2), home.out)
+                    row = {"repo": f"github.com/{SLUG}", "level": "report", "version": home.revision, "evidence": True,
+                           "simulated": False}
+                    whole, file = json.dumps({pilot.slot(2): row}), home.state_folder / f"{home.id}.attempts"
+                    if text is not None:
+                        file.write_text(text if text == "{" else whole.replace('"report"', text or '"report"'))
+                    if report:
+                        (home.state_folder / f"{home.id}.report").write_text(json.dumps(report))
+                    if left == "whole" or report and "expected" in report and report["slot"] == pilot.slot(2):
+                        home.release(2, "created")
+                    else:
+                        self.resolves(home)
+
+    @unittest.skipUnless(sweeping, "needs Python 3.12")
+    def test_l_what_is_on_the_disk_decides_what_a_cut_leaves(self):
+        save = routine._save
+
+        def cut(ending, act):
+            def call(folder, name, *args):
+                save(folder, name, *args)
+                if name.endswith(ending):
+                    act()
+            return mock.patch.object(routine, "_save", call)
+
+        def flush():
+            raise OSError("flush")
+        with self.subTest("T23, an error after the rename"):
+            home = self.home()
+            with cut(".attempts", flush):
+                self.ends(home, "failed", SAID["failed"], line=None, words="flush", tokens=False)
+        with self.subTest("T25, a kill after the intent's rename"):
+            home = self.home()
+            with cut(".report", lambda: os.kill(os.getpid(), signal.SIGKILL)):
+                self.assertEqual(sweeping.apart(lambda: home.run(2), home.out), ("killed",))
+            home.release(2)
+            self.assertIsNone(home.look()["start"]["writes"])
+            self.ends(home, "created", CREATED, day=3, note=NOTE, writes=WRITES)
+        with self.subTest("T26, the branch's request does not arrive; G1 again"):
+            home, real = self.home(), hub.Connection.request
+
+            def lost(connection, method, path, *args):
+                if path.endswith("/git/refs"):
+                    raise ConnectionError
+                return real(connection, method, path, *args)
+            with mock.patch.object(hub.Connection, "request", lost):
+                look = self.ends(home, "uncertain", proposal.BRANCH, note=NOTE, words="GitHub", writes=WRITES[:3], hold=True)
+            home.release(2)
+            look = self.ends(home, "created", CREATED, day=3, note=NOTE, writes=WRITES)
+            self.assertEqual(look["start"]["writes"], 5)
+        with self.subTest("T26, the branch's reply is lost; G2"):
+            home = self.home()
+            home.start(twist=hub.replying("/git/refs", (None, {})))
+            self.ends(home, "uncertain", proposal.BRANCH, note=NOTE, words="GitHub", writes=WRITES[:4], hold=True)
+            home.release(2)
+            home.twist = lambda rest, status, data: (status, data)
+            look = self.ends(home, "created", CREATED, day=3, note=NOTE, writes=["/pulls"])
+            self.assertEqual(look["start"]["writes"], 1)
+        with self.subTest("T29, an error in closing the notes"):
+            home, real = self.home(), routine._propose
+
+            def then(*args):
+                done = real(*args)
+                self.enterContext(mock.patch.object(routine, "os", routines.Cut("close", "after", OSError)))
+                return done
+            with mock.patch.object(routine, "_propose", then):
+                self.ends(home, "created", CREATED, note=NOTE, writes=WRITES)
+
+    def test_m_what_fails_between_the_gates_and_the_intent(self):
+        home = self.home()
+        home.level(more='inputs = ["github.pulls"]\n')
+        with mock.patch.object(cleaner, "version", lambda: home.revision):
+            (home.tool / "cleaners/look/cleaner.toml").write_text('inputs = ["github.pulls"]\n' + CARD)
+            OPENED.clear()
+            with mock.patch.object(cleaner, "collect", side_effect=OSError("private")):
+                self.ends(home, "failed", SAID["failed"], words="could not be collected", tokens=False)
+            (home.tool / "cleaners/look/cleaner.toml").write_text(CARD)
+            with mock.patch.object(cleaner, "copy_commit", side_effect=OSError("private")):
+                self.ends(home, "failed", SAID["failed"], day=3, words="private", tokens=False)
+        self.assertEqual(OPENED, [])
+        for day, (where, reply, words) in enumerate((
+                ("", (404, {}), "status 404"), ("", (200, []), None),
+                (f"/git/matching-refs/heads/{branch()}", (200, {}), "list of branches"),
+                ("/git/ref/heads/main", (500, {}), "status 500")), 4):
+            with self.subTest(where, reply=reply):
+                home.start(twist=hub.replying(where, reply))
+                self.ends(home, "failed", proposal.PREPARING, day=day, note=NOTE, words=words, tokens=True)
+        home.start()
+        for day, how in enumerate((OSError, cleaner.Undelivered), 8):
+            with self.subTest(how=how), mock.patch.object(proposal, "prepare", side_effect=how("src/a.py: bad")):
+                self.ends(home, "failed", proposal.PREPARING, day=day, note=NOTE, tokens=True,
+                          words="src/a.py" if how != OSError else None)
+
+    def test_n_no_word_of_a_local_error_is_in_the_slot(self):
+        save = routine._save
+        for number, (reason, state, writes) in enumerate((
+                (proposal.UNSAVED, "blocked", ()), (proposal.BRANCH, "uncertain", WRITES[:4]),
+                (proposal.PULL, "uncertain", WRITES)), 1):
+            for how in (cleaner.Undelivered, OSError, RuntimeError):
+                for files in ({"src/a.py": "bad\n"}, {"src/a.py": "bad abstain\n", "src/b.py": "bad\n"}):
+                    count = []
+
+                    def fails(folder, name, *args):
+                        save(folder, name, *args)
+                        if name.endswith(".report"):
+                            count.append(name)
+                            if len(count) == number:
+                                raise how("src/a.py: bad")
+                    with self.subTest(reason, how=how, files=len(files)), mock.patch.object(routine, "_save", fails):
+                        home = self.home(files)
+                        two = len(files) > 1
+                        look = self.ends(home, state, reason, note=BOTH if two else NOTE, writes=writes, tokens=True,
+                                         words=(ABSTAINED if two else "") + "src/a.py: bad\n", hold=state == "uncertain")
+                        self.assertEqual(look["saved"] is None, number == 1)
+
     @unittest.skipUnless(sweeping, "needs Python 3.12")
     def test_o_a_kill_leaves_the_targets_text_in_a_temporary_folder_alone(self):
         home = self.home()
@@ -397,6 +705,36 @@ class Slot(Base):
                  if file.is_file() and b"bad" in file.read_bytes()}
         self.assertEqual(holds, {"tmp"})
         self.assertNotIn("src/", json.dumps([home.look()["slot"], home.look()["ledger"], home.look()["saved"]]))
+
+    def test_p_a_protected_path_a_higher_ceiling_and_both_kinds_of_no(self):
+        home = self.home()
+        home.level(allow='["src/**"]\nprotected = ["SRC/a.py"]')
+        self.ends(home, "created", CREATED, note=NOTE, writes=WRITES)
+        self.assertIn("This repository protects these of them:\n\n    src/a.py", home.read()["pulls"][0]["body"])
+        for ceiling in ("merge-delayed", "merge-silent"):
+            with self.subTest(ceiling):
+                home = self.home()
+                with mock.patch.object(cleaner, "version", lambda: home.revision):
+                    (home.tool / "cleaners/look/cleaner.toml").write_text(CARD.replace('"propose"', f'"{ceiling}"'))
+                    self.ends(home, "created", CREATED, note=NOTE, writes=WRITES)
+        home = self.home({"src/a.py": "bad\n", "src/b.py": "bad abstain\n"})
+        home.start(hub.remote_pull(1, branch(), "closed"))
+        self.ends(home, "local_only", SAID["local_only"], note=BOTH, tokens=True,
+                  words="src/b.py: bad\n    private: two candidates\n")
+
+    def test_q_an_attempt_with_its_level_twice_is_credited_to_no_level(self):
+        for text, state in (("bad", "created"), ("fine", "noop")):
+            home = self.home({"src/a.py": text + "\n"})
+            self.assertEqual(home.run(2)["state"], state)
+            file = home.state_folder / f"{home.id}.attempts"
+            whole = file.read_text()
+            self.assertIn(f"  support: {state} 1", routine.worth(home.home, SLUG, NAME, pilot.at(2, "18:05")))
+            for level in ("report", "shadow"):
+                with self.subTest(state, level=level):
+                    file.write_text(whole.replace('"level": "propose"', f'"level": "propose", "level": "{level}"'))
+                    with self.assertRaises(routine.Refused) as refused:
+                        routine.worth(home.home, SLUG, NAME, pilot.at(2, "18:05"))
+                    self.assertEqual(f"{refused.exception}", routine.NO_RECORD)
 
     def test_g_the_notes_name_is_taken(self):
         home = self.home()
@@ -416,12 +754,57 @@ class SlotSuspended(Base):
     def cut(self, name, side, how, number=1):
         return mock.patch.object(suspension, "os", routines.Cut(name, side, how, number))
 
+    def killed(self, home, *patches, day=2):
+        """The run dies there: held, nothing sent."""
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            self.assertEqual(sweeping.apart(lambda: home.run(day), home.out), ("killed",))
+        look = home.look(day)
+        self.assertEqual((look["slot"]["state"], look["slot"]["hold"], look["slot"]["level"], look["writes"], look["ledger"]),
+                         ("interrupted", True, look["slot"]["level"], [], []))
+        with self.assertRaises(routine.Refused):
+            home.release(day, "created")
+        with self.assertRaises(routine.Refused):
+            routine.clock_settle(home.home, home.id, pilot.at(day, "18:15"))
+        home.release(day)
+        self.assertEqual(home.look(day)["start"]["writes"], 0)
+        return look["suspended"] and look["suspended"]["cause"]
+
     def suspended(self, home, reason, day):
         """Blocked under the same rules, and lifted at report, at shadow."""
         self.ends(home, "blocked", reason, day=day, tokens=False)
         home.level("shadow")
         self.ends(home, "local_only", SAID["local_only"], day=day + 1, level="shadow", note=NOTE)
         self.assertIsNone(home.look(day + 1)["suspended"])
+
+    def test_s1_to_s9(self):
+        home = self.home({"src/a.py": "bad forbidden\n"})
+        self.ends(home, "blocked", FORBIDDEN, note=NOTE, tokens=True)
+        file, = (home.home / "suspended").iterdir()
+        self.assertEqual((file.name, file.stat().st_mode & 0o777, file.parent.stat().st_mode & 0o777),
+                         ("look,team,one.json", 0o600, 0o700))
+        self.assertEqual(json.loads(file.read_text()), {"cause": "forbidden", "level": "propose", "time": pilot.slot(2),
+                                                        "revision": home.revision, "rules": home.hash()})
+        self.ends(home, "blocked", FORBIDDEN, day=3, tokens=False)
+        home.level("report", pinned=False)
+        self.ends(home, "blocked", routine.UNPINNED, day=4, line=None, level="no attempt", tokens=False)
+        home.level("report", outputs="{ issue = 1, pr = 1 }")
+        self.ends(home, "blocked", "invalid rules file", day=5, line=None, level="no attempt", tokens=False)
+        home.level(outputs="{ pr = 2 }")
+        self.ends(home, "blocked", FORBIDDEN, day=6, tokens=False)
+        home.level("report")
+        home.level()
+        self.ends(home, "blocked", FORBIDDEN, day=7, tokens=False)
+        home.level("shadow")
+        self.ends(home, "local_only", SAID["local_only"], day=8, level="shadow", note=NOTE)
+        home.level()
+        home.push({"src/a.py": "bad\n"})
+        self.ends(home, "created", CREATED, day=9, note=NOTE, writes=WRITES)
+        file.write_text("{")
+        for day, level in ((10, "propose"), (11, "shadow")):
+            home.level(level)
+            self.ends(home, "blocked", suspension.REASONS["unreadable"], day=day, level=level, tokens=False)
 
     def test_s10_s11_s13(self):
         home = self.home({"src/a.py": "bad forbidden\n"})
@@ -443,6 +826,25 @@ class SlotSuspended(Base):
         home.install(day=5, slug="team/ONE")
         self.ends(home, "blocked", FORBIDDEN, day=6, tokens=False)
 
+    def test_two_pairs_each_with_its_own_credential_and_one_suspended(self):
+        home = self.home({"src/a.py": "bad\n"}, names=("wide",))
+        first = home.id
+        home.push({}, home.rules() + home.rules(name="wide").partition("allow")[2].partition("\n")[2])
+        home.pin()
+        home.install(name="wide")
+        home.credential("token-of-wide", name="wide")
+        home.run(2)
+        self.assertEqual({*home.requests.read_text().split()}, {"token-of-wide"})
+        home.requests.write_text("")
+        wide, home.id = home.id, first
+        home.push({"src/a.py": "bad forbidden\n"})
+        self.assertEqual(home.run(2)["state"], "blocked")
+        self.assertEqual({*home.requests.read_text().split()}, {OWN})
+        home.id = wide
+        self.assertEqual((home.run(3)["state"], home.look(3)["suspended"]), ("reused", None))
+        home.id = first
+        self.assertEqual(home.run(3)["reason"], FORBIDDEN)
+
     def test_a_private_repository_is_fetched_with_the_homes_credential_and_then_a_gate_refuses(self):
         home, real, asked = self.home(), routine._copy_git, []
 
@@ -455,6 +857,44 @@ class SlotSuspended(Base):
         with mock.patch.object(routine, "_copy_git", git):
             self.ends(home, "blocked", routine.NO_ALLOWANCE, tokens=False)
         self.assertEqual((asked, OPENED), ([f"x-access-token:{HOMES}"], []))
+
+    def test_s15_s22_errors_around_the_mark(self):
+        home = self.home()
+        for day, (name, side) in enumerate((
+                ("mkdir", "before"), ("mkdir", "after"), ("replace", "before"), ("replace", "after")), 2):
+            with self.subTest(name, side=side), self.cut(name, side, OSError), \
+                    mock.patch.object(fix, "_start", side_effect=AssertionError("a fixer")):
+                look = self.ends(home, "failed", SAID["failed"], day=day, note=NOTE, words="injected", tokens=True)
+                self.assertIsNone(look["suspended"])
+        with self.cut("unlink", "before", OSError):
+            self.assertIsNone(self.ends(home, "created", CREATED, day=6, note=NOTE, writes=WRITES)["suspended"])
+
+    @unittest.skipUnless(sweeping, "needs Python 3.12")
+    def test_s16_to_s19_s24_kills(self):
+        def dies(*_):
+            os.kill(os.getpid(), signal.SIGKILL)
+        rows = {"s16": (("replace", "before", KILL), "bad", None), "s17 saved": (("replace", "after", KILL), "bad", UNDECIDED),
+                "s17 allowed": (("unlink", "before", KILL), "bad", UNDECIDED),
+                "s18": (("replace", "before", KILL, 2), "bad forbidden", UNDECIDED),
+                "s19": (("replace", "after", KILL, 2), "bad forbidden", FORBIDDEN)}
+        for row, (cut, text, reason) in rows.items():
+            with self.subTest(row):
+                home = self.home({"src/a.py": text + "\n"})
+                cause = self.killed(home, self.cut(*cut))
+                self.assertEqual(cause and suspension.REASONS[cause], reason)
+                if reason:
+                    self.suspended(home, reason, 3)
+                else:
+                    self.ends(home, "created", CREATED, day=3, note=NOTE, writes=WRITES)
+        with self.subTest("s17, while the fixer runs"):
+            home = self.home()
+            self.assertEqual(self.killed(home, mock.patch.object(fix, "_start", dies)), "undecided")
+            self.suspended(home, UNDECIDED, 3)
+        with self.subTest("s24"):
+            home, real, count = self.home({"src/a.py": "bad abstain\n", "src/b.py": "bad\n"}), fix._start, []
+            self.assertEqual(self.killed(home, mock.patch.object(
+                fix, "_start", lambda *args: count.append(1) or (dies() if len(count) == 2 else real(*args)))), "undecided")
+            self.ends(home, "blocked", UNDECIDED, day=3, tokens=False)
 
     def test_s20_s21_s29(self):
         for side, reason in (("before", UNDECIDED), ("after", FORBIDDEN)):
@@ -520,6 +960,19 @@ class ByHand(Base):
 
 
 class Credential(Base):
+    def test_a_absent_empty_malformed(self):
+        home = self.home()
+        for day, text in enumerate((None, "", "two words", OWN + "\n", "x\0y"), 2):
+            with self.subTest(text):
+                home.credential(text)
+                self.ends(home, "blocked", routine.NO_CREDENTIAL, day=day, note=NOTE, tokens=False)
+        home.credential(None)
+        home.own().mkdir()
+        self.ends(home, "failed", SAID["failed"], day=7, note=NOTE, tokens=False, words="tokens")
+        home.own().rmdir()
+        home.credential(OWN)
+        self.ends(home, "created", CREATED, day=8, note=NOTE, writes=WRITES)
+
     def test_b_a_pair_back_at_report_never_opens_it(self):
         home, sent = self.home(), []
         issue = {"number": 1, "id": 1, "node_id": "I", "state": "open", "title": "Cleaner look: findings",
