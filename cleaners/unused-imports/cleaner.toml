@@ -572,6 +572,14 @@ finding = "app.py: os is imported and never used"
 allow = ["**/*.py"]
 abstains = true
 
+# Left alone: `import logging` alone does not bring logging.handlers, which is a part of logging with a file of its own.
+# The second line brings it, and the last line uses it. With the second line gone, this program would stop with an error.
+[fixes.stdlib-that-brings-a-part]
+files = { "app.py" = "import logging\nfrom logging.handlers import SysLogHandler\nprint(logging.handlers)\n" }
+finding = "app.py: SysLogHandler is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
 # Left alone: the project allows the files right inside src, and this one is in a folder further down.
 [fixes.not-allowed]
 files = { "src/lib/app.py" = "import os\n" }
