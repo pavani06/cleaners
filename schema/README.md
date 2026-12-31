@@ -24,7 +24,7 @@ A target repo opts in with `.cleaners.toml` at its root: which cleaners run ther
 
 `inputs` allows and never asks: what a cleaner's own card names may be collected for its detector, and nothing more when the list is longer. When its card names something the list lacks, nothing is collected for it and its run ends `blocked`. That is a refusal, not a suspension: the next run looks at the rules again.
 
-Path globs start at the root of the repo and cover the whole path, in `paths.allow` and in `paths.protected`. `*` and `?` stay inside one name: any run of characters, and exactly one. A whole `**` stands for any number of folders, or at the end for everything below. Letter case counts in `paths.allow` and not in `paths.protected`. Even where `paths.allow` covers it, the runner lets no cleaner write `.cleaners.toml`, anything under `.github/`, or a file that `never_read` or its own list hides. At `propose` today, a match in `paths.protected` refuses nothing: the pull request says which of its files are protected.
+Path globs start at the root of the repo and cover the whole path, in `paths.allow` and in `paths.protected`. `*` and `?` stay inside one name: any run of characters, and exactly one. A whole `**` stands for any number of folders, or at the end for everything below. Letter case counts in `paths.allow`. `paths.protected` ignores it and also compares folded spellings of a name, where one character can count as two: there `??` covers `ß`, as `ss`. Even where `paths.allow` covers it, the runner lets no cleaner write `.cleaners.toml`, anything under `.github/`, or a file that `never_read` or its own list hides. At `propose` today, a match in `paths.protected` refuses nothing: the pull request says which of its files are protected.
 
 ### Levels
 
