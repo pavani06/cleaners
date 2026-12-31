@@ -320,7 +320,7 @@ Para ligar, com o relógio já instalado como acima:
 
 4. Aprove as regras novas, como no passo 4 de Instalar. Se o relógio ainda não tinha essa dupla, ligue também o timer dela, como no passo 5 de lá.
 
-O relógio só abre esse token quando há um achado para propor e todas as checagens anteriores passaram. Nenhum detector ou corretor chega até ele. Uma dupla que volta para `report` nunca o abre, mas o arquivo fica lá até você tirar, o que também pode ser feito antes de desfazer a dupla. Depois, revogue o token no GitHub:
+O relógio só abre esse token quando há um achado e todas as checagens anteriores passaram. Numa rodada do relógio, nenhum detector ou corretor chega até ele. Uma dupla que volta para `report` nunca o abre, mas o arquivo fica lá até você tirar, o que também pode ser feito antes de desfazer a dupla. Depois, revogue o token no GitHub:
 
 ```sh
 python3 <home>/engine/<revision>/routine.py clock token --remove <home> <owner/repo> unused-imports

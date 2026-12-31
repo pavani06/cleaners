@@ -320,7 +320,7 @@ To turn it on, with the clock installed as above:
 
 4. Approve the new rules, as in step 4 of Install. A pair that the clock did not have yet also needs its timer turned on, as in step 5 there.
 
-The clock opens that token only when there is a finding to propose and every check before that has passed. No detector or fixer can reach it. A pair that goes back to `report` never opens it, but the file stays until you take it away, which you can also do before you undo the pair. Then revoke the token on GitHub:
+The clock opens that token only when there is a finding and every check before that has passed. In a run of the clock, no detector or fixer can reach it. A pair that goes back to `report` never opens it, but the file stays until you take it away, which you can also do before you undo the pair. Then revoke the token on GitHub:
 
 ```sh
 python3 <home>/engine/<revision>/routine.py clock token --remove <home> <owner/repo> unused-imports
