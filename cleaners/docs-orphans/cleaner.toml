@@ -118,22 +118,34 @@ expected = ["  padded page.md: no page reached from AGENTS.md, CLAUDE.md or a SK
 " padded page.md" = "Named."
 "  padded page.md" = "Two spaces before the name."
 
-# The next line's indent is no part of a wrapped name: GitHub drops it in a list item, after a quote mark and as a tab.
-# Near misses: each two  spaces.md. The files with four and with three spaces catch a reader that keeps the indent.
+# GitHub drops the next line's indent, in a list item, after a quote mark and as a tab, so it is no part of the name.
+# Near misses: each two  spaces.md. The files with three spaces under list/ and with four under quote/ catch a reader
+# that takes the indent for any run of spaces.
 [cases.wrapped_and_indented]
 expected = [
-  "list/two    spaces.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
-  "quote/two   spaces.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "list/two   spaces.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "quote/two    spaces.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
 ]
 [cases.wrapped_and_indented.files]
 "list/SKILL.md" = "- See `two \n  spaces.md` now."
 "list/two  spaces.md" = "Named."
-"list/two    spaces.md" = "Four spaces."
+"list/two   spaces.md" = "Three spaces."
 "quote/SKILL.md" = "> See `two \n> spaces.md` now."
 "quote/two  spaces.md" = "Named."
-"quote/two   spaces.md" = "Three spaces."
+"quote/two    spaces.md" = "Four spaces."
 "tab/SKILL.md" = "See `two \n\tspaces.md` now."
 "tab/two  spaces.md" = "Named."
+
+# GitHub keeps the next line's indent on a lazy line, one with less indent than its list item's text or without its
+# quote mark. Nothing tells the detector which line is lazy, so the name with the indent kept counts too. Near miss:
+# the file with four spaces, as GitHub shows the name here. The file with three catches a reader that takes the
+# indent for any run of spaces.
+[cases.wrapped_on_a_lazy_line]
+expected = ["two   spaces.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.wrapped_on_a_lazy_line.files]
+"AGENTS.md" = "1. See `two \n  spaces.md` now."
+"two    spaces.md" = "Named."
+"two   spaces.md" = "Three spaces."
 
 # Near misses of the card: a page named in backticks from the root, a page reached through a folder link, and a page
 # only a skill names, from the skill's own folder. Also a page in double backticks, a name with two spaces,
