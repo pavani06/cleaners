@@ -1140,5 +1140,94 @@ class Credential(Base):
         self.assertEqual(list(home.own().parent.iterdir()), [])
 
 
+class Status(Base):
+    def test_a_levels_and_a_suspended_pair(self):
+        home = self.home({"src/a.py": "bad forbidden\n"})
+        home.level("shadow")
+        home.push({"src/a.py": "fine\n"})
+        self.ends(home, "noop", SAID["noop"], day=2, level="shadow")
+        home.push({"src/a.py": "bad forbidden\n"})
+        home.level("propose")
+        self.ends(home, "blocked", FORBIDDEN, day=3, note=NOTE, tokens=True)
+        look = home.look(5)
+        self.assertEqual(look["slot"]["level"], "no attempt")
+        self.assertEqual({key: look["suspended"][key] for key in ("cause", "level", "time", "lifted_by", "reason")}, {
+            "cause": "forbidden", "level": "propose", "time": pilot.slot(3), "reason": FORBIDDEN,
+            "lifted_by": "a run under approved rules at the level shadow or report"})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(routine, "_utc", pilot.at(5, "18:05")):
+            self.assertEqual(routine.main(["routine.py", "status", os.path.relpath(home.state_folder)]), 0)
+        pair, = json.loads(out.getvalue())
+        self.assertEqual([slot["level"] for slot in pair["slots"]], ["shadow", "propose", "no attempt", "no attempt"])
+        self.assertEqual(pair["suspended"]["cause"], "forbidden")
+        file = suspension.place(home.home, NAME, SLUG)
+        file.write_text("{")
+        self.assertIn("you alone", home.look(5)["suspended"]["lifted_by"])
+        (home.state_folder / f"{home.id}.attempts").write_text("{")
+        self.assertEqual(home.look(5)["slot"]["level"], routine.NO_RECORD)
+
+    def test_c_a_pair_whose_attempts_cannot_be_read_says_so_and_the_other_is_shown(self):
+        home = self.home({"src/a.py": "fine\n"}, names=("wide",))
+        first = home.id
+        home.push({}, home.rules() + home.rules(name="wide").partition("allow")[2].partition("\n")[2])
+        home.pin()
+        home.install(name="wide")
+        wide, home.id = home.id, first
+        for id in (first, wide):
+            home.id = id
+            self.assertEqual(home.run(2)["state"], "noop")
+        home.id = first
+        file = home.state_folder / f"{first}.attempts"
+        whole, real = file.read_text(), os.stat
+
+        def levels():
+            shown = routine.overview(home.state_folder, pilot.at(2, "18:05"))
+            return {pair["id"]: pair["slots"][0]["level"] for pair in shown}
+        self.assertEqual(levels(), {first: "propose", wide: "propose"})
+        file.write_text(whole.replace('"level": "propose"', '"level": "propose", "level": "shadow"'))
+        self.assertEqual(levels(), {first: routine.NO_RECORD, wide: "propose"})
+        self.assertEqual(home.run(3)["reason"], routine.NO_RECORD)  # the run and `status` read it alike
+        file.write_text("{")
+        self.assertEqual((levels(), home.run(4)["reason"]), ({first: routine.NO_RECORD, wide: "propose"}, routine.NO_RECORD))
+        file.write_text(whole)
+
+        def failing(how):
+            def stat(path, *args, **more):
+                if path == file.name:
+                    raise how("src/a.py: bad")
+                return real(path, *args, **more)
+            return mock.patch.object(os, "stat", stat)
+        for day, how in enumerate((PermissionError, RuntimeError), 5):
+            with self.subTest(how=how):
+                with failing(how):
+                    self.assertEqual(levels(), {first: routine.NO_RECORD, wide: "propose"})
+                self.assertEqual(home.run(day)["state"], "noop")  # it says nothing about the next run
+        with self.subTest("a refusal in the run itself"):
+            with failing(routine.Refused):
+                done = home.run(7)
+            self.assertEqual((done["state"], done["reason"]), ("blocked", routine.NO_RECORD))
+            self.ends(home, "blocked", routine.NO_RECORD, day=7, line=None, level="no attempt", tokens=False, run=False)
+        for day, how in enumerate((PermissionError, RuntimeError), 8):
+            with self.subTest("in the run itself", how=how):
+                with failing(how), self.assertRaises(how):
+                    home.run(day)
+                look = home.look(day)
+                self.assertEqual((look["slot"]["state"], look["slot"]["hold"], look["slot"]["level"], look["writes"]),
+                                 ("interrupted", True, "no attempt", []))
+                home.release(day)
+
+    def test_b_a_live_run_is_no_suspension(self):
+        home = self.home()
+        seen, real = [], fix._start
+
+        def start(*args):
+            seen.append(routine.overview(home.state_folder, pilot.at(2, "18:01"))[0])
+            return real(*args)
+        with mock.patch.object(fix, "_start", start):
+            home.run(2)
+        slot = seen[0]["slots"][0]
+        self.assertEqual((seen[0]["suspended"], slot["state"], slot["level"]), (None, "running", "propose"))
+
+
 if __name__ == "__main__":
     unittest.main()

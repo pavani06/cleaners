@@ -2839,14 +2839,7 @@ class Observation(Base):
 KILL = "kill"
 ENGINE, NEXT = "a" * 40, "b" * 40  # two approved revisions
 FACTS = {"level": "propose", "time": slot(25), "revision": ENGINE, "rules": "c" * 64}
-REFUSAL = routine._refusal
 FORBIDDEN, UNDECIDED, UNREADABLE = (suspension.REASONS[cause] for cause in ("forbidden", "undecided", "unreadable"))
-
-
-def allowing_propose(*args):
-    """What the rules allow, with the level that item 3.7 adds."""
-    reason = REFUSAL(*args)
-    return "" if reason == "unsupported level" else reason
 
 
 class Cut:
@@ -2923,8 +2916,7 @@ def one_slot(home, id, day, target, pin, answers, revision, die_at=None, cut=Non
             disposition, reason = "failed", type(error).__name__
         return {"disposition": disposition, "transmission": "not_sent", "reason": reason}
 
-    with mock.patch.object(routine, "_refusal", allowing_propose), \
-            mock.patch.object(suspension, "os", Cut(*cut) if cut else os):
+    with mock.patch.object(suspension, "os", Cut(*cut) if cut else os):
         return routine.run_due(home / "state" / revision, id, at(day), callback, run=(revision, "simulated"))
 
 
@@ -2935,9 +2927,6 @@ class Suspension(Base):
         super().setUp()
         self.home, self.slug = self.folder / "home", "team/one"
         (self.home / "state").mkdir(parents=True)
-        patch = mock.patch.object(routine, "_refusal", allowing_propose)
-        patch.start()
-        self.addCleanup(patch.stop)
         self.install()
 
     def install(self, revision=ENGINE, slug=None, day=24):

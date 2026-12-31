@@ -3550,11 +3550,11 @@ class Commands(Rows):
         """All that Q7 lists on a whole state, on day 3 at 18:00: docs-refs ran on day 2, and no run took look's slot of that day."""
         def pair(id, name, schedule, observed, *slots):
             slots = [{"slot": slot, "state": state, "reason": SAID.get(state, ""), "hold": False,
-                      "transmission": "not_sent" if state == "noop" else None, "resolution": None, "evidence": None}
-                     for slot, state in slots]
+                      "transmission": "not_sent" if state == "noop" else None, "resolution": None, "evidence": None,
+                      "level": "report" if state == "noop" else "no attempt"} for slot, state in slots]
             return {"id": id, "repo": f"<root>/home/pairs/{name}/{SLUG}/<version>", "cleaner": name, "schedule": schedule,
                     "retired": None, "paused": False, "held": False, "last_expected": slots[-1],
-                    "last_observed": slots[0] if observed else None, "slots": slots}
+                    "last_observed": slots[0] if observed else None, "slots": slots, "suspended": None}
         return [pair("<id>", "docs-refs", "0 18 * * *", True, ("2026-12-02T18:00:00+00:00", "noop"),
                      ("2026-12-03T18:00:00+00:00", "due")),
                 pair("<look 1>", "look", "0 19 * * *", False, ("2026-12-02T19:00:00+00:00", "missed"))]

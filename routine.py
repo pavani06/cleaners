@@ -2099,7 +2099,7 @@ def main(argv):
             case ["clock", "remove", home, units, id]:
                 clock_remove(home, units, id, _utc)
             case ["status", state]:
-                print(json.dumps(status(state, _utc), indent=2))
+                print(json.dumps(overview(state, _utc), indent=2))
             case ["value", state, id, repo, records]:
                 print(json.dumps(value(state, id, _utc, repo, json.loads(Path(records).read_text(encoding="utf-8"))), indent=2))
             case ["value", home, target, name]:
