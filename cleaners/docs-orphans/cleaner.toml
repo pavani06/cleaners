@@ -89,6 +89,52 @@ expected = [
 "app/rules.md" = "Rules."
 "app/skills/demo/SKILL.md" = "A skill."
 
+# A name that wraps is read as GitHub shows it: the line break is one space, beside the space before it. Near miss:
+# two  spaces.md, named so. The file with three spaces catches a reader that takes a line break for any run of spaces.
+[cases.wrapped_at_two_spaces]
+expected = ["two   spaces.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.wrapped_at_two_spaces.files]
+"AGENTS.md" = "See `two \nspaces.md` now."
+"two  spaces.md" = "Named."
+"two   spaces.md" = "Three spaces."
+
+# Two spaces elsewhere in a wrapped name stay two, and its line break is one space. Near miss: two  spaces here.md,
+# named so. The file with two spaces in both places catches a reader that takes a line break for any run of spaces.
+[cases.wrapped_after_two_spaces]
+expected = ["two  spaces  here.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.wrapped_after_two_spaces.files]
+"AGENTS.md" = "See `two  spaces\nhere.md` now."
+"two  spaces here.md" = "Named."
+"two  spaces  here.md" = "Two spaces twice."
+
+# One space leaves each end of a span, and only when both ends have one, so each span names a file that starts with one
+# space. Near misses: those two files. The file that starts with two spaces, as the second span is written, catches a
+# reader that trims every space from the ends of both names before it compares them.
+[cases.starts_with_a_space]
+expected = ["  padded page.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it"]
+[cases.starts_with_a_space.files]
+"AGENTS.md" = "See ` leading\npage.md` and `  padded\npage.md ` now."
+" leading page.md" = "Named."
+" padded page.md" = "Named."
+"  padded page.md" = "Two spaces before the name."
+
+# The next line's indent is no part of a wrapped name: GitHub drops it in a list item, after a quote mark and as a tab.
+# Near misses: each two  spaces.md. The files with four and with three spaces catch a reader that keeps the indent.
+[cases.wrapped_and_indented]
+expected = [
+  "list/two    spaces.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+  "quote/two   spaces.md: no page reached from AGENTS.md, CLAUDE.md or a SKILL.md links to it",
+]
+[cases.wrapped_and_indented.files]
+"list/SKILL.md" = "- See `two \n  spaces.md` now."
+"list/two  spaces.md" = "Named."
+"list/two    spaces.md" = "Four spaces."
+"quote/SKILL.md" = "> See `two \n> spaces.md` now."
+"quote/two  spaces.md" = "Named."
+"quote/two   spaces.md" = "Three spaces."
+"tab/SKILL.md" = "See `two \n\tspaces.md` now."
+"tab/two  spaces.md" = "Named."
+
 # Near misses of the card: a page named in backticks from the root, a page reached through a folder link, and a page
 # only a skill names, from the skill's own folder. Also a page in double backticks, a name with two spaces,
 # and the root as the linked folder.
