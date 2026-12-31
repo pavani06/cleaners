@@ -1,5 +1,7 @@
 # What this cleaner looks for, in one sentence.
 problem = "A name that an import at the top level of a Python file binds and that stands nowhere else in that file."
+# The highest level it may hold: it proposes a fix, and the owner merges.
+ceiling = "propose"
 
 # Near miss: os, imported on the next line and used.
 [cases.never_used]
@@ -350,3 +352,246 @@ refuses = true
 [cases.warning_before_the_reason.files]
 "app.py" = 'digits = "\d"'
 "broken.py" = "def f(:\n"
+
+# The fix cases: what the fixer does with one unused name at a time. It takes a name out only when it comes from the
+# standard library, the modules that Python brings with it. In each case `files` is the project before, `finding` is
+# the name to take out, `allow` says which files the project lets a cleaner change, and `expected_files` is the file
+# after. `abstains = true` means that the fixer leaves the file as it is. In the texts, \n is the end of a line.
+
+# The import of os goes, the whole line with its comment. The blank lines around it stay.
+[fixes.stdlib]
+files = { "app.py" = "import sys\n\nimport os.path  # old page\n\nprint(sys.argv)\n" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+expected_files = { "app.py" = "import sys\n\n\nprint(sys.argv)\n" }
+
+# One import written over three lines: all three go. The lines above and below stay.
+[fixes.stdlib-in-brackets]
+files = { "src/app.py" = "x = 1\nfrom os import (\n    path as p,  # old page\n)\nprint(x)\n" }
+finding = "src/app.py: p is imported and never used"
+allow = ["src/**"]
+expected_files = { "src/app.py" = "x = 1\nprint(x)\n" }
+
+# Only the import goes. What an editor does not show stays: the mark that some editors put at the start of a file
+# (\ufeff), a page break (\f), and the last line that ends without a line end. The accented letter (\u00e9) stays too.
+[fixes.stdlib-bytes-that-stay]
+files = { "app.py" = "\ufeffimport os\r\n\fname = '\u00e9'" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+expected_files = { "app.py" = "\ufeff\fname = '\u00e9'" }
+
+# The import goes. The backslash above it is only the end of a comment, and the comment stays.
+[fixes.stdlib-under-a-comment]
+files = { "app.py" = "# the pages were in C:\\\nimport os\nprint(1)\n" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+expected_files = { "app.py" = "# the pages were in C:\\\nprint(1)\n" }
+
+# The import goes, though the project has a sys.py of its own: sys is inside Python itself, so `import sys` never
+# takes the project's file.
+[fixes.stdlib-inside-python]
+files = { "app.py" = "import sys\nprint(1)\n", "lib/sys.py" = "x = 1\n" }
+finding = "app.py: sys is imported and never used"
+allow = ["**/*.py"]
+expected_files = { "app.py" = "print(1)\n" }
+
+# Neither name is used, and each has its own fix. This one takes out path, with the short name p that it was given,
+# and leaves sep.
+[fixes.one-of-several]
+files = { "app.py" = "from os import path as p, sep  # old page\n" }
+finding = "app.py: p is imported and never used"
+allow = ["**/*.py"]
+expected_files = { "app.py" = "from os import sep  # old page\n" }
+
+# The last name of the line goes, with the comma before it and the blanks on both sides of that comma. The other
+# name stays. (\u00e9 is an accented letter: Python takes such letters in a name.)
+[fixes.one-of-several-last]
+files = { "app.py" = "from os import sep as \u00e9 , path as caf\u00e9\nprint(\u00e9)\n" }
+finding = "app.py: caf\u00e9 is imported and never used"
+allow = ["**/*.py"]
+expected_files = { "app.py" = "from os import sep as \u00e9\nprint(\u00e9)\n" }
+
+# os goes, with its comma and the blank after the comma. The blank before the comma stays, so two blanks are left
+# before sys. Python does not mind them.
+[fixes.one-of-several-blank-before-comma]
+files = { "app.py" = "import os , sys\nprint(sys.argv)\n" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+expected_files = { "app.py" = "import  sys\nprint(sys.argv)\n" }
+
+# One name on each line: the line of path goes, with the comment beside it. The other names stay, and so does the
+# comment that has a line of its own. (\r\n is how Windows ends a line.)
+[fixes.one-of-several-own-line]
+files = { "app.py" = "from os import (\r\n    getcwd,\r\n    path,  # old page\r\n    # kept\r\n    sep,\r\n)\r\ngetcwd(sep)\r\n" }
+finding = "app.py: path is imported and never used"
+allow = ["docs/*", "a?p.py"]
+expected_files = { "app.py" = "from os import (\r\n    getcwd,\r\n    # kept\r\n    sep,\r\n)\r\ngetcwd(sep)\r\n" }
+
+# The line of sep goes, because sep is alone there. The names that stand beside a bracket stay.
+[fixes.one-of-several-between-brackets]
+files = { "app.py" = "from os import (getcwd,\n                sep,\n                path)\nprint(getcwd(), path)\n" }
+finding = "app.py: sep is imported and never used"
+allow = ["**/*.py"]
+expected_files = { "app.py" = "from os import (getcwd,\n                path)\nprint(getcwd(), path)\n" }
+
+# Left alone: requests does not come with Python, and importing it may do something the program needs.
+[fixes.other-module]
+files = { "app.py" = "from requests import get, post\nget()\n" }
+finding = "app.py: post is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: the dot before json says that it is the project's own json, not Python's.
+[fixes.other-module-relative]
+files = { "app.py" = "from .json import dumps, loads\nloads()\n" }
+finding = "app.py: dumps is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: Python has a queue and the project has a queue.py. Which of the two is imported cannot be told.
+[fixes.other-module-same-name]
+files = { "app.py" = "from queue import Empty, Queue\nQueue()\n", "lib/queue.py" = "class Queue: pass\n" }
+finding = "app.py: Empty is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: email comes with Python, but my_plugin is a folder of the project. A program can tell Python to look for
+# parts of email in the folder plugins too, and then my_plugin, inside it, is imported as if it were a part of email. It
+# is the project's own also when its only Python file is in a folder further down.
+[fixes.other-module-added-folder]
+files = { "app.py" = "from email.my_plugin import start, stop\nstop()\n", "plugins/my_plugin/first/__init__.py" = "x = 1\n" }
+finding = "app.py: start is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: the name taken from os is path, and the project has a path.py. It may have nothing to do with os, but
+# that cannot be told.
+[fixes.other-module-imported-name]
+files = { "app.py" = "from os import path, sep\nprint(sep)\n", "lib/path.py" = "x = 1\n" }
+finding = "app.py: path is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: the same line also prints.
+[fixes.shared-line]
+files = { "app.py" = "import os; print(1)\n" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: the backslash tells Python to read the two lines as one, so the import shares it with print. The # is
+# inside a text here, so it starts no comment.
+[fixes.shared-line-by-backslash]
+files = { "app.py" = "print('#'); \\\nimport os\nprint(1)\n" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: xml.dom and xml.sax both give the program the one name xml, so the finding does not say which to take out.
+[fixes.dotted]
+files = { "app.py" = "import xml.dom, xml.sax\n" }
+finding = "app.py: xml is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: os and os.path both give the program the one name os, also when only one of them has a dot.
+[fixes.dotted-and-plain]
+files = { "app.py" = "import os, os.path\n" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: sep has a line of its own, but getcwd and path share theirs. A name goes from such a list only when each
+# name has its own line.
+[fixes.one-of-several-mixed-lines]
+files = { "app.py" = "from os import (\n    getcwd, path,\n    sep,\n)\ngetcwd(path)\n" }
+finding = "app.py: sep is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: this list goes over three lines by backslashes, not in brackets, and no rule says how to cut such a list.
+[fixes.one-of-several-by-backslash]
+files = { "app.py" = "from os import getcwd, \\\n    sep, \\\n    path\nprint(getcwd(), path)\n" }
+finding = "app.py: sep is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: path shares its line with the bracket that closes the list, so the whole line cannot go.
+[fixes.one-of-several-beside-a-bracket]
+files = { "app.py" = "from os import (\n    sep,\n    path)\nprint(sep)\n" }
+finding = "app.py: path is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: this file ends without a line end, right after the import. With the import gone it would end with one,
+# and a fix changes nothing but the import.
+[fixes.stdlib-last-line-without-end]
+files = { "app.py" = "import sys\nprint(sys.argv)\nimport os" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: a comment like this one, on line 1 or 2, tells Python which alphabet the file is written in. On line 3
+# it says nothing. With the import gone it would move up to line 2 and start to count.
+[fixes.stdlib-above-an-encoding]
+files = { "app.py" = "import os\n\n# coding: latin-1\nprint('ok')\n" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: a text that stands first in a file is its description, which a program can read and show. With the
+# import gone, 'example' would become that description.
+[fixes.stdlib-above-a-text]
+files = { "app.py" = "import os\n'example'\nprint(__doc__)\n" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: the word json stands in both imports. With the second one gone, the name json would stand nowhere in the
+# file but in its own import. The first import would then look unused too: the fix would bring a new problem.
+[fixes.stdlib-with-the-only-mention]
+files = { "app.py" = "import json\nfrom json import dumps\n" }
+finding = "app.py: dumps is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: नमस्ते is one word, the short name that the second line gives to math, and the comment beside os is the
+# only other place that holds it. With the import of os gone, the word would stand nowhere but in its own import. That
+# stops the fix also here, where the mark noqa already says that the import of math is kept on purpose.
+[fixes.stdlib-with-the-only-mention-in-signs]
+files = { "app.py" = "import os  # नमस्ते\nimport math as नमस्ते  # noqa\n" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: \r is an old way to end a line. Python's own tools do not agree on whether a line ends there when no \n
+# comes after it, so a file that holds such an \r anywhere is not touched.
+[fixes.stdlib-with-an-old-line-end]
+files = { "app.py" = "import os\nprint(1)\rprint(2)\n" }
+finding = "app.py: os is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: `import logging` alone does not bring logging.handlers, which is a part of logging with a file of its own.
+# The second line brings it, and the last line uses it. With the second line gone, this program would stop with an error.
+# The fixer cannot tell such a part from a class, or a use from a comment, and does not see another import of the part
+# when it is not the first of its line. So it also leaves alone some imports that could go.
+[fixes.stdlib-that-brings-a-part]
+files = { "app.py" = "import logging\nfrom logging.handlers import SysLogHandler\nprint(logging.handlers)\n" }
+finding = "app.py: SysLogHandler is imported and never used"
+allow = ["**/*.py"]
+abstains = true
+
+# Left alone: the project allows the files right inside src, and this one is in a folder further down.
+[fixes.not-allowed]
+files = { "src/lib/app.py" = "import os\n" }
+finding = "src/lib/app.py: os is imported and never used"
+allow = ["src/*.py"]
+abstains = true
+
+# Left alone: no cleaner may write in the folder .github, whatever the project allows.
+[fixes.under-github]
+files = { ".github/app.py" = "import os\n" }
+finding = ".github/app.py: os is imported and never used"
+allow = ["**"]
+abstains = true
