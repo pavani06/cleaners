@@ -28,14 +28,14 @@ pull request disagree, the live record wins and this page is stale.
   ([#81](https://github.com/pavani06/cleaners/pull/81)); at this check, its
   live acceptance ([#46](https://github.com/pavani06/cleaners/issues/46)) is
   running: the clock has run in the maintainer's three enrolled repositories
-  since 2026-12-31. How many of the seven real days are complete stays in
-  that live record, not here.
+  since 2026-12-31. How many of the seven real days are complete is in the
+  records the owner keeps, not here and not yet in that issue.
   [Mission 3](https://github.com/pavani06/cleaners/issues/60) is approved
   and being built in slices, in
   [milestone 5](https://github.com/pavani06/cleaners/milestone/5) (A cleaner
   proposes a real fix that the owner merges, and a second cleaner needs no
-  engine change): its first slice
-  ([#95](https://github.com/pavani06/cleaners/pull/95)) and the scheduled run
+  engine change): its first slice (completed by
+  [#95](https://github.com/pavani06/cleaners/pull/95)) and the scheduled run
   at `propose` ([#97](https://github.com/pavani06/cleaners/pull/97)) are on
   `main` since 2026-12-31, and no repository has that level enabled. Later
   slices are still open in that milestone. Re-read both before citing their
